@@ -367,6 +367,8 @@ def _node_directives(db: DB, node: dict) -> dict:
             **coordmove.directives(db), **owner.directives(db),
             # inbound listeners: the kill switch, dial-back probes, reachability, the observed address (listeners.py)
             **_listener_directives(db, node),
+            # the open network kill switch (D64, opennet.py)
+            **_open_network_directives(db, node),
             # what this node runs of the modules' workloads, with each seat's fence and lease (docs/design/workloads.md)
             "workloads": workloads.directives(db, node),
             # the modules the owner purged there (modcleanup.py)
@@ -376,6 +378,11 @@ def _node_directives(db: DB, node: dict) -> dict:
 def _cleanup_directives(db: DB, node: dict) -> dict:
     from . import modcleanup
     return modcleanup.directives(db, node)
+
+
+def _open_network_directives(db: DB, node: dict) -> dict:
+    from . import opennet
+    return opennet.directives(db, node)
 
 
 def _listener_directives(db: DB, node: dict) -> dict:

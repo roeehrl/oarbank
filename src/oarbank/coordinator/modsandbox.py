@@ -195,7 +195,9 @@ def requests(manifest, bundle) -> dict:
     if sb is None or not sb.requests():
         return {}
     from . import modimages
-    out = {"contract": sb.contract, "net": {"mode": sb.net.mode, "allow": sorted(sb.net.allow)},
+    out = {"contract": sb.contract, "net": {"mode": sb.net.mode, "allow": sorted(sb.net.allow),
+                                            # open network (D64): a full-trust grant of its own, only when requested
+                                            **({"open": sorted(sb.net.open)} if getattr(sb.net, "open", None) else {})},
            "tools": sorted(({"id": t.id, "trust": t.trust, **({"version": t.version} if t.version else {}),
                              **({"arch": t.arch} if t.arch != "any" else {})} for t in sb.tools), key=lambda t: t["id"]),
            "devices": {"gpu": sb.devices.gpu}, "exec_writable": sb.exec_writable,
@@ -268,6 +270,8 @@ def describe(req: dict) -> str:
         out.append("network egress to ANY public address (full trust)")
     elif net.get("mode") not in (None, "none"):
         out.append(f"network mode {net['mode']}")
+    for scope in net.get("open") or []:          # D64 (docs/design/open-network.md)
+        out.append(OPEN_TEXT.get(scope, f"OPEN network for its {scope} (full trust)"))
     if req.get("tools"):
         out.append("host tools " + ", ".join(
             t["id"] + (f" {t['version']}" if t.get("version") else "") + "".join(
@@ -290,6 +294,17 @@ def describe(req: dict) -> str:
         out.append(f"reads folder {f['id']} (on Windows its files are executable)" if f["access"] == "read" else
                    f"writes into folder {f['id']} (files it creates may replace files there)")
     return "; ".join(out)
+
+
+OPEN_TEXT = {"containers": "OPEN network for its containers: any address, including this computer's local network and its "
+                           "loopback services through the container VM (full trust)"}
+
+
+def full_trust(req: dict) -> list[str]:
+    """The full-trust grants a version requests (the approval page marks each): egress to any public address, and each
+    open network scope (D64)."""
+    net = req.get("net") or {}
+    return (["egress-any"] if net.get("mode") == "egress-any" else []) + [f"open:{s}" for s in net.get("open") or []]
 
 
 def _listener_text(x: dict) -> str:

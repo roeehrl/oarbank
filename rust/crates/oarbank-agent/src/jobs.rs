@@ -428,7 +428,10 @@ async fn execute(ctx: &Ctx, grant: &Value, ws: &Path, hard_deadline: Option<Inst
             .filter_map(|i| i.as_str().map(str::to_string)).collect();
         let grant = crate::broker::BrokerGrant { attempt_id: aid, module: module.to_string(), approved_images: images, sets,
             job_images, gpu,
-            workdir: ws.to_path_buf(), module_data: data.clone(), network_granted: net != "none",
+            workdir: ws.to_path_buf(), module_data: data.clone(),
+            // D64: open container network only with the approved `open` grant for containers, never from net.mode
+            network_granted: entry["sandbox"]["net"]["open"].as_array().is_some_and(|o| o.iter().any(|s| s == "containers")),
+            open_network: crate::opennet::flag(),
             #[cfg(windows)]
             sandbox_id: entry["module_id"].as_str().unwrap_or(module).to_string(),
             cpus: res["cpu"].as_f64().unwrap_or(1.0), mem_gb: res["mem_gb"].as_f64().unwrap_or(1.0) };

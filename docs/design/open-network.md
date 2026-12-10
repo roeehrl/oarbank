@@ -51,7 +51,7 @@ open  = ["containers"]              # full trust: the module's containers get op
   digest like every other grant (modsandbox.requests). The approval reads, for `containers`: *"OPEN network for its
   containers: any address, including this computer's local network and its loopback services through the container
   VM (full trust)"*. The console's approval page draws it with the full-trust marker `egress-any` already has.
-- **Kill switch.** `open_network.disable` (T0, for a node or the fleet; reversed by `open_network.resume`, T1) turns
+- **Kill switch.** `network.disable_open` (T0, for a node or the fleet; reversed by `network.resume_open`, T1) turns
   open networking off at the next heartbeat: the broker refuses `network = true` with `network_disabled`, and a
   container already running with open networking is stopped (its `container.run` answers `network_disabled`). The CLI is
   `oarbank open-network disable --node <node> | --all` and `oarbank open-network resume …`; the node page shows the
@@ -71,7 +71,7 @@ and no kill switch is engaged for the node or the fleet. Otherwise:
 | Refusal | When |
 |---|---|
 | `network_not_granted` | the module version has no `open = ["containers"]` grant (any `mode`) |
-| `network_disabled` | the grant exists, but the owner turned open networking off here: the kill switch (`open_network.disable`) or the `open_network` setting (possibly forced by managed policy) |
+| `network_disabled` | the grant exists, but the owner turned open networking off here: the kill switch (`network.disable_open`) or the `open_network` setting (possibly forced by managed policy) |
 
 A container started with open networking carries the label `oarbank.network=open`. While it runs, the broker watches
 the switch; when it turns off, the container is stopped like a timed-out one and the answer is `network_disabled`.
@@ -128,7 +128,7 @@ Until then the safe behaviour is the refusal above. Prior art:
 A host-session process (host-sessions.md) declares `network = "allowlist" | "open" | "none"`. `allowlist` uses the
 module's `allow` list through the agent's proxy; `none` is no network; **`open` requires `host_sessions` in
 `sandbox.net.open`**, approved, shown and switched exactly as above: the same approval wording ("OPEN network for its
-host sessions …"), the same kill switch (`open_network.disable` stops open networking for host sessions too), the same
+host sessions …"), the same kill switch (`network.disable_open` stops open networking for host sessions too), the same
 `open_network` setting and managed key, and the same refusal codes. The two features share one grant list, one switch
 and one setting so that an owner has one place to see and stop open networking on a node.
 

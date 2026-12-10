@@ -658,6 +658,7 @@ impl Agent {
         self.hooks.on_directives(d);
         self.observe_cleanup(d);
         self.directives = d.clone();
+        crate::opennet::configure(d);           // the open network kill switch and setting (D64)
         self.configure_gate();
         // the coordinator's hint for an on-demand runtime: container work this node could run waits (containers_gate.rs)
         self.gate.wanted = d["containers_wanted"].as_bool().unwrap_or(false);

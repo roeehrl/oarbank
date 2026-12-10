@@ -51,7 +51,7 @@ pub fn mem_arg(gb: f64) -> String {
 }
 
 /// Exactly: `--session S container run --rm --network none|bridge --cpus C --memory <MiB>m --label
-/// oarbank.attempt_id=<id> --label oarbank.module=<name> [--gpus all] [-v host:dst[:ro]]... [--workdir W] [--entrypoint
+/// oarbank.attempt_id=<id> --label oarbank.module=<name> [--label oarbank.network=open] [--gpus all] [-v host:dst[:ro]]... [--workdir W] [--entrypoint
 /// E] [-e K=V]... image args...`. wslc has no `--platform` (a session runs its host's architecture; the broker already
 /// checked the platform against the runtime's), and everything after the image goes to the container.
 pub fn run_args(session: &str, spec: &RunSpec, image: &str) -> Vec<String> {
@@ -61,6 +61,9 @@ pub fn run_args(session: &str, spec: &RunSpec, image: &str) -> Vec<String> {
         "--cpus".into(), fmt_num(spec.cpus), "--memory".into(), mem_arg(spec.mem_gb),
         "--label".into(), format!("{ATTEMPT_LABEL}={}", spec.attempt_id), "--label".into(), format!("{MODULE_LABEL}={}", spec.module),
     ];
+    if spec.network {
+        a.extend(["--label".into(), format!("{}=open", crate::container_runtime::NETWORK_LABEL)]);   // D64
+    }
     if spec.gpu_device.as_deref().is_some_and(|k| !k.is_empty()) {
         a.extend(["--gpus".into(), "all".into()]);
     }

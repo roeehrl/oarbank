@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 /// removed, by it.
 pub const ATTEMPT_LABEL: &str = "oarbank.attempt_id";
 pub const MODULE_LABEL: &str = "oarbank.module";
+/// On a container started with open network (D64, docs/design/open-network.md): `oarbank.network=open`.
+pub const NETWORK_LABEL: &str = "oarbank.network";
 
 /// Whether the runtime can run containers now.
 #[derive(Debug, Clone, PartialEq)]
@@ -71,7 +73,7 @@ pub fn fmt_num(v: f64) -> String {
 
 impl RunSpec {
     /// Exactly: `run --rm --platform P --network none|bridge --cpus C --memory Mg --label oarbank.attempt_id=<id>
-    /// --label oarbank.module=<name> [--device <gpu device>]... [-v src:dst[:ro]]... [--workdir W] [--entrypoint E]
+    /// --label oarbank.module=<name> [--label oarbank.network=open] [--device <gpu device>]... [-v src:dst[:ro]]... [--workdir W] [--entrypoint E]
     /// [-e K=V]... image args...`.
     /// Nothing from the request reaches a flag position except through these fields.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -87,6 +89,10 @@ impl RunSpec {
             "--cpus".into(), fmt_num(self.cpus), "--memory".into(), format!("{}g", fmt_num(self.mem_gb)),
             "--label".into(), format!("{ATTEMPT_LABEL}={}", self.attempt_id), "--label".into(), format!("{MODULE_LABEL}={}", self.module),
         ];
+        if self.network {
+            // D64: a container with open network carries it in a label (what the owner's switch stops)
+            a.extend(["--label".into(), format!("{NETWORK_LABEL}=open")]);
+        }
         for dev in self.gpu_device.as_deref().unwrap_or("").split(',').filter(|d| !d.is_empty()) {
             a.extend(["--device".into(), dev.to_string()]);
         }
@@ -2431,6 +2437,67 @@ exit 2
         assert!(text.contains("compute: ok 65536"), "{text}");
         g.remove_attempt(-4243);
         let _ = std::fs::remove_dir_all(ws);
+    }
+
+    /// D64 with a real runtime (macOS: the agent's own `oarbank` Colima profile, opt-in with OARBANK_LIVE_COLIMA=1;
+    /// Linux: the host's engine, OARBANK_LIVE_ENGINE=1; both also `--ignored`): a test server on this machine is
+    /// unreachable from a container run with the broker's `--network none` (what every container gets without the open
+    /// grant) and reachable with `--network bridge` (the grant), so the test can tell. Nothing leaves the machine.
+    #[test]
+    #[ignore]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn live_a_container_without_the_open_grant_reaches_no_local_server() {
+        #[cfg(target_os = "macos")]
+        let (var, host) = ("OARBANK_LIVE_COLIMA", "host.lima.internal");
+        // Linux: the bridge's gateway (the host); OARBANK_LIVE_HOST_ADDR names another address of this machine
+        #[cfg(target_os = "linux")]
+        let (var, host) = ("OARBANK_LIVE_ENGINE", "$(ip route | awk '/default/ {print $3}')");
+        let host = std::env::var("OARBANK_LIVE_HOST_ADDR").unwrap_or_else(|_| host.to_string());
+        if std::env::var(var).as_deref() != Ok("1") {
+            eprintln!("set {var}=1 to run containers on this machine's runtime");
+            return;
+        }
+        let layout = crate::paths::Layout::new(crate::paths::agent_home());
+        #[cfg(target_os = "macos")]
+        let rt = {
+            let mut c = ColimaRuntime::new(&layout, Profile::Cpu);
+            (c.vm_cpus, c.vm_mem_gb) = (2, 2.0);
+            c
+        };
+        #[cfg(target_os = "linux")]
+        let rt = NativeRuntime::detect(&layout, 8.0, Caps::default()).expect("a container engine");
+        rt.ensure_started().unwrap();
+        let platform = if cfg!(target_arch = "aarch64") { "linux/arm64" } else { "linux/amd64" };
+        rt.pull(PROBE_IMAGE, platform).unwrap();
+        let l = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut b = [0u8; 512];
+                let _ = std::io::Read::read(&mut c, &mut b);
+                let _ = std::io::Write::write_all(&mut c, b"HTTP/1.0 200 OK\r\n\r\nsecret");
+            }
+        });
+        let ws = layout.work().join(format!("livenet-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut reach = |network: bool| {
+            let out = ws.join(format!("out-{network}"));
+            let spec = RunSpec {
+                image: PROBE_IMAGE.into(), platform: platform.into(),
+                args: vec!["sh".into(), "-c".into(), format!("wget -q -T 5 -O - http://{host}:{port}/ || echo unreachable")],
+                entrypoint: None, mounts: vec![], env: vec![], workdir: None, network, cpus: 1.0, mem_gb: 0.5, attempt_id: -4343,
+                module: "livetest".into(), timeout_s: 60.0, stdout: Some(std::fs::File::create(&out).unwrap()), stderr: None,
+                gpu_device: None,
+            };
+            rt.run(&spec, &AtomicBool::new(false)).unwrap();
+            std::fs::read_to_string(&out).unwrap()
+        };
+        let closed = reach(false);
+        let open = reach(true);
+        rt.remove_attempt(-4343);
+        let _ = std::fs::remove_dir_all(&ws);
+        assert!(closed.contains("unreachable") && !closed.contains("secret"), "{closed}");
+        assert!(open.contains("secret"), "with the open grant the container reaches the host: {open}");
     }
 
     /// Starts (never stops) the agent's own `oarbank` profile with this agent's real directories and runs a tiny

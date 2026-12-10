@@ -896,7 +896,7 @@ def module_store(r) -> dict:
                                       r.home / row.pop("path"))
         except Exception:
             req = {}
-        row["sandbox"] = {"requests": modsandbox.describe(req) if req else "",
+        row["sandbox"] = {"requests": modsandbox.describe(req) if req else "", "full_trust": modsandbox.full_trust(req),
                           "approved": not req or grants.get((row["name"], row["version"])) == modsandbox.digest(req)}
     digest_of = {(i["name"], i["version"]): i["content_digest"] for i in inst}
     chans = {c["name"]: {**c, "canary_nodes": jl(c["canary_nodes_json"], []) or []} for c in r.q("SELECT * FROM module_channels")}

@@ -175,7 +175,9 @@ def module_entry(name: str, version: str, digest: str, path, platform: str = pla
                         # inbound listeners (docs/design/inbound-listeners.md; only when declared, so other entries keep
                         # their bytes): the module's ceilings; the owner's per-node entries are in the node statement
                         "net": {"mode": sb.net.mode, "allow": list(sb.net.allow),
-                                **({"inbound": inbound_entries(sb)} if getattr(sb.net, "inbound", None) else {})},
+                                **({"inbound": inbound_entries(sb)} if getattr(sb.net, "inbound", None) else {}),
+                                # open network (D64): the scopes approved for it, only when declared
+                                **({"open": list(sb.net.open)} if getattr(sb.net, "open", None) else {})},
                         "tools": [{"id": t.id, "trust": t.trust, "version": t.version, "arch": t.arch} for t in sb.tools],
                         "devices": {"gpu": sb.devices.gpu}, "exec_writable": sb.exec_writable,
                         "containers": [{"image": c.image, "platform": c.platform} for c in sb.containers],

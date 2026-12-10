@@ -2,7 +2,7 @@
 
 Generated from the registries and the sources by `python -m oarbank.contracts.docs`. Every operation must be reachable from the API (`POST /api/v1/ops/<id>` or its own route), the CLI (its own `oarbank` command, or `oarbank op <id>`) and the console (a form for it in a template); every explain kind from all three; every reason code's remedies must be operations.
 
-**0 gaps.** 125 operations, 2 explain kinds, 198 reason codes. Module operations (`mod.<module>.<verb>`) are generic: the API endpoint, `oarbank mod <module> <verb>`, and the module's own pages and panels (rendered by the host from the module's declarations).
+**0 gaps.** 127 operations, 2 explain kinds, 202 reason codes. Module operations (`mod.<module>.<verb>`) are generic: the API endpoint, `oarbank mod <module> <verb>`, and the module's own pages and panels (rendered by the host from the module's declarations).
 
 ## Operations
 
@@ -117,6 +117,8 @@ Generated from the registries and the sources by `python -m oarbank.contracts.do
 | `listeners.remove` | T1 | yes | `oarbank listener remove <node> <key>` | yes |
 | `listeners.disable` | T0 | yes | `oarbank listener disable --node <node>`<br>`oarbank listener disable --all` | yes |
 | `listeners.resume` | T1 | yes | `oarbank listener resume --node <node>`<br>`oarbank listener resume --all` | yes |
+| `network.disable_open` | T0 | yes | `oarbank open-network disable --node <node>`<br>`oarbank open-network disable --all` | yes |
+| `network.resume_open` | T1 | yes | `oarbank open-network resume --node <node>`<br>`oarbank open-network resume --all` | yes |
 | `listeners.probe` | T0 | yes | `oarbank listener probe <node> <key>` | yes |
 | `access.accounts.create` | T2 | yes | `oarbank account create <name>` | yes |
 | `access.accounts.update` | T2 | yes | `oarbank op access.accounts.update` | yes |

@@ -17,6 +17,15 @@
     {% if L.disabled.node %}{{ m.op_form("listeners.resume", n.node_id, "Resume listeners", confirm="Allow listeners on " ~ n.hostname ~ " again?", return_to=back) }}
     {% else %}{{ m.op_form("listeners.disable", n.node_id, "Disable listeners", cls="danger", return_to=back) }}{% endif %}
   </div>
+  {% set O = d.open_network %}{# the open network kill switch (docs/design/open-network.md, D64) #}
+  {% if O %}<div class="row" style="margin-top:6px">
+    <span class="small">{% if O.fleet %}<span class="chip bad">open container network disabled for the fleet</span>
+      {% elif O.node %}<span class="chip bad">open container network disabled on this node</span>
+      {% else %}<span class="chip ok">open container network allowed</span> <span class="mut">for modules approved for it (full trust)</span>{% endif %}</span>
+    <span class="sp"></span>
+    {% if O.node %}{{ m.op_form("network.resume_open", n.node_id, "Resume open network", confirm="Allow open container networking on " ~ n.hostname ~ " again?", return_to=back) }}
+    {% else %}{{ m.op_form("network.disable_open", n.node_id, "Disable open network", cls="danger", return_to=back) }}{% endif %}
+  </div>{% endif %}
   {% set net = L.network %}
   {% if net %}<div class="kv small" style="margin-top:6px">
     <span class="mut">gateway</span><span class="mono">{{ net.gateway or '?' }}{% if net.local %} · this machine {{ net.local }}{% endif %}{% if net.local_v6 %} · {{ net.local_v6 }}{% endif %}</span>
