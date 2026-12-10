@@ -51,6 +51,8 @@ Generated from `oarbank.contracts.reason_codes`. Module codes use `<module-short
 | `DATASETS_NOT_STAGED` | The node has not staged {missing} yet | P1 | – | – | – |
 | `SITE_UPLINK_BUSY` | Network-heavy: site {site} holds such work while {why} | P1 | – | – | – |
 | `SITE_UPLINK_BUDGET` | Network-heavy: site {site} already runs {running} of its {max} network-heavy jobs | P1 | – | `sites.update` | – |
+| `WAITING_FOR_FULL_SPEED` | Run to completion: waits for a node at full speed (here: {why}) | P1 | – | – | – |
+| `EXCLUSIVE_CLASS_BUSY` | Run to completion: {running} job(s) of class {exclusive} already run here | P1 | – | – | – |
 
 ## node_admission
 
@@ -90,6 +92,7 @@ Generated from `oarbank.contracts.reason_codes`. Module codes use `<module-short
 | `PROTECTION_EVICT` | Evicted by rule {rule}; requeued | P1 | no / no | – | `preempt_protection` |
 | `PROTECTION_PAUSE` | Fleet attempts paused by rule {rule} | P1 | no / no | – | – |
 | `PROTECTION_LOWER` | Fleet attempts lowered by rule {rule} | P1 | no / no | – | – |
+| `RTC_STOP` | Run-to-completion attempts {attempts} released instead of being slowed ({why}) | P1 | no / no | – | – |
 | `PROTECTION_RESUME` | Paused attempts resumed | P1 | no / no | – | – |
 | `PROTECTION_RESTORE` | Lowered attempts restored | P1 | no / no | – | – |
 | `MEMORY_CLEAR` | Memory guard clear (free {free_pct}%) | P1 | – | – | – |
@@ -199,6 +202,7 @@ Generated from `oarbank.contracts.reason_codes`. Module codes use `<module-short
 | `OOM` | Killed for memory | P1 | no / yes | – | `oom` |
 | `SANDBOX_ESCAPE` | A process of the attempt ran outside the module sandbox; the attempt was killed | P1 | no / yes | – | `sandbox_escape` |
 | `PREEMPT_MEMORY` | Preempted by the memory guard | P1 | no / no | – | `preempt_memory` |
+| `PREEMPT_RTC` | Released: a run-to-completion job that host protection would have slowed or paused; requeued | P1 | no / no | – | `preempt_rtc` |
 | `PREEMPT_SITE` | Released: a network-heavy job that cannot pause, or paused too long, while its site was in an uplink phase; requeued | P1 | no / no | – | `preempt_site` |
 | `RELEASED_CAP_CPU` | Released: the CPU cap was lowered | P1 | no / no | – | `limit_cpu` |
 | `RELEASED_CAP_MEM` | Released: over its declared memory under a memory floor, or the memory cap was lowered | P1 | no / no | – | `limit_mem` |

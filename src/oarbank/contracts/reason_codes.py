@@ -104,6 +104,9 @@ CODES: list[ReasonCode] = [
     C("SITE_UPLINK_BUSY", "job_pending", "Network-heavy: site {site} holds such work while {why}"),
     C("SITE_UPLINK_BUDGET", "job_pending", "Network-heavy: site {site} already runs {running} of its {max} network-heavy jobs",
       remedies=["sites.update"]),
+    # run-to-completion stages (D65, docs/design/run-to-completion.md)
+    C("WAITING_FOR_FULL_SPEED", "job_pending", "Run to completion: waits for a node at full speed (here: {why})"),
+    C("EXCLUSIVE_CLASS_BUSY", "job_pending", "Run to completion: {running} job(s) of class {exclusive} already run here"),
 
     # ---------------------------------------------------------------- why a node is not admitting work
     C("NODE_PAUSED_BY_ADMIN", "node_admission", "Paused by {actor}: {reason}", remedies=["nodes.resume"]),
@@ -152,6 +155,8 @@ CODES: list[ReasonCode] = [
     C("PROTECTION_EVICT", "protection", "Evicted by rule {rule}; requeued", wire=["preempt_protection"], node=False, job=False),
     C("PROTECTION_PAUSE", "protection", "Fleet attempts paused by rule {rule}", node=False, job=False),
     C("PROTECTION_LOWER", "protection", "Fleet attempts lowered by rule {rule}", node=False, job=False),
+    C("RTC_STOP", "protection", "Run-to-completion attempts {attempts} released instead of being slowed ({why})",
+      node=False, job=False),
     C("PROTECTION_RESUME", "protection", "Paused attempts resumed", node=False, job=False),
     C("PROTECTION_RESTORE", "protection", "Lowered attempts restored", node=False, job=False),
     C("MEMORY_CLEAR", "protection", "Memory guard clear (free {free_pct}%)"),
@@ -286,6 +291,8 @@ CODES: list[ReasonCode] = [
     C("SANDBOX_ESCAPE", "attempt_end", "A process of the attempt ran outside the module sandbox; the attempt was killed",
       wire=["sandbox_escape"], node=False, job=True),
     C("PREEMPT_MEMORY", "attempt_end", "Preempted by the memory guard", wire=["preempt_memory"], node=False, job=False),
+    C("PREEMPT_RTC", "attempt_end", "Released: a run-to-completion job that host protection would have slowed or "
+      "paused; requeued", wire=["preempt_rtc"], node=False, job=False),
     C("PREEMPT_SITE", "attempt_end", "Released: a network-heavy job that cannot pause, or paused too long, while its "
       "site was in an uplink phase; requeued", wire=["preempt_site"], node=False, job=False),
     C("RELEASED_CAP_CPU", "attempt_end", "Released: the CPU cap was lowered", wire=["limit_cpu"], node=False, job=False),

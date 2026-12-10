@@ -1691,7 +1691,13 @@ impl Agent {
         let body = json!({"free_cpu": cpu, "free_mem_gb": mem, "modules": self.offered, "release_id": rel.id,
                           "ready_datasets": staging::ready(&self.layout), "pool_jobs_only": cap.is_some_and(|c| c.pool_jobs_only),
                           "gpu_jobs": cap.and_then(|c| c.gpu_jobs), "paused": cap.map(|c| c.paused.clone()).unwrap_or_default(),
-                          "paused_by": cap.and_then(|c| c.paused_by.clone())});
+                          "paused_by": cap.and_then(|c| c.paused_by.clone()),
+                          // D65: run-to-completion jobs are granted only while fleet work runs at full speed here
+                          "full_speed": cap.is_some_and(|c| c.full_speed),
+                          "full_speed_why": match cap {
+                              Some(c) => json!(c.full_speed_why),
+                              None => json!("protection has not run yet"),
+                          }});
         let r = self.api().map_err(io_err)?.post("/v1/agent/claim", &body).await?;
         let received = std::time::Instant::now();
         let grants = r["grants"].as_array().cloned().unwrap_or_default();
@@ -1727,7 +1733,8 @@ impl Agent {
                 usage: Default::default(), log_bytes: 0, started_at: doctor::now(),
                 caps: runner["capabilities"].as_array().cloned().unwrap_or_default().iter().filter_map(|c| c.as_str().map(str::to_string)).collect(),
                 bandwidth: runner["bandwidth_class"].as_str().map(str::to_string), threads: None, gpu_duty: None,
-                needs, wake: Default::default(), stop_by: None });
+                needs, wake: Default::default(), stop_by: None,
+                rtc: jobs::is_rtc(g, &rel.module(module).cloned().unwrap_or(Value::Null)) });
             if res["network"].as_str() == Some("heavy") {
                 crate::uplink::global().mark_heavy(aid);              // paused with its site (docs/design/sites.md)
             }

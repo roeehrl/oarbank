@@ -326,6 +326,9 @@ pub struct CapacityInputs {
     /// Σ spec.resources.cpu / mem_gb of live attempts.
     pub used_cpu: f64,
     pub used_mem_gb: f64,
+    /// D65: why host protection keeps fleet work from full speed now (`ProtectionController::full_speed_block`), None
+    /// when nothing does.
+    pub full_speed_block: Option<String>,
 }
 
 impl CapacityInputs {
@@ -357,6 +360,7 @@ impl CapacityInputs {
             live_attempts: 0,
             used_cpu: 0.0,
             used_mem_gb: 0.0,
+            full_speed_block: None,
         }
     }
 }
@@ -405,6 +409,11 @@ pub struct CapacityResult {
     pub paused: Vec<String>,
     /// The first rule pausing it (`rule:<id>`).
     pub paused_by: Option<String>,
+    /// D65 (docs/design/run-to-completion.md): fleet work would run at full speed here now (the node admits work,
+    /// nothing in protection limits or acts on it, thermal state nominal); run-to-completion jobs are granted only then.
+    pub full_speed: bool,
+    /// Why not (the first reason), when not.
+    pub full_speed_why: Option<String>,
 }
 
 impl CapacityResult {
@@ -422,6 +431,7 @@ impl CapacityResult {
             "mem_in_use_gb": self.mem_in_use_gb.map_or(Value::Null, |v| rounded(v, 2)),
             "mem_margin_gb": rounded(self.mem_margin_gb, 2), "user_present": self.user_present,
             "idle_cpu_slots": self.idle_cpu_slots, "paused": self.paused, "paused_by": opt_str(self.paused_by.as_deref()),
+            "full_speed": self.full_speed, "full_speed_why": opt_str(self.full_speed_why.as_deref()),
         })
     }
 }
@@ -629,7 +639,17 @@ impl CapacityModel {
                 .map(|(k, v)| (k.clone(), v.min(allow.get(&k).copied().unwrap_or(0))))
                 .collect();
         }
+        // D65: full speed needs a node that admits work, nominal thermal state and nothing in protection acting
+        let full_speed_why = if !admit {
+            Some(because.clone().unwrap_or_else(|| binding.clone()))
+        } else if i.thermal > 0 {
+            Some("thermal".to_string())
+        } else {
+            i.full_speed_block.clone()
+        };
         CapacityResult {
+            full_speed: full_speed_why.is_none(),
+            full_speed_why,
             cpu_slots,
             auto_cpu_slots,
             mem_gb_free,

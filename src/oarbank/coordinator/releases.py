@@ -130,6 +130,9 @@ def module_entry(name: str, version: str, digest: str, path, platform: str = pla
                "platforms": list(st.requires.platforms), **({"bootstrap": True} if st.bootstrap else {}),
                **({"checkpoint": {"max_mb": st.checkpoint.max_mb, "min_interval_s": st.checkpoint.min_interval_s}}
                   if st.checkpoint else {}),
+               # run-to-completion (D65): the agent releases such a job (preempt_rtc) instead of slowing it
+               **({"run_to_completion": True, **({"exclusive": st.exclusive} if st.exclusive else {})}
+                  if getattr(st, "run_to_completion", False) else {}),
                # the cleanup stage: the agent runs it before it deletes the module's data on the node (cleanup.rs)
                **({"cleanup": True, "timeout_s": st.for_platform(platform).timeout_s,
                    "cpu": st.for_platform(platform).requires.resources.cpu,

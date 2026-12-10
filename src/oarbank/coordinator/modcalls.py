@@ -606,6 +606,17 @@ def stage_secrets(name: str, stage: str | None) -> list[str]:
     return i.manifest.secrets_of(stage or i.single_stage) if i else []
 
 
+def stage_rtc(name: str, stage: str | None) -> tuple[bool, str | None]:
+    """(run_to_completion, exclusive class) of a job's stage (oarbank-sdk stages[].run_to_completion and exclusive;
+    docs/design/run-to-completion.md): such a job runs only on a node at full speed, never beside another job of its
+    exclusive class there, and protection releases it (`preempt_rtc`) instead of slowing it."""
+    i = CATALOG.get(name)
+    st = next((s for s in i.manifest.stages if s.name == (stage or i.single_stage)), None) if i else None
+    if not st or not getattr(st, "run_to_completion", False):
+        return False, None
+    return True, getattr(st, "exclusive", None)
+
+
 def stage_bootstrap(name: str, stage: str | None) -> bool:
     """Whether a job of this stage is a bootstrap job (oarbank-sdk stages[].bootstrap): it runs where the module's runner
     starts, before its goldens pass, with the bootstrap grants, and its result must be exactly pinned datasets."""

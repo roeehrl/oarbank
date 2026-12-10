@@ -60,6 +60,10 @@ Safety (must hold after every committed transaction):
       later ring was told `go` before every earlier ring of its rollout finished and baked
   S31 every `go` was granted while the node was eligible: online, inside its window, not held, not pinned to another
       version (from the rollout journal: each grant with the eligibility recorded beside it)
+  S32 a run-to-completion attempt is never lowered, throttled or paused: no `attempt_lowered`, `attempt_paused` or GPU
+      duty record names an attempt whose stage (at the attempt's module version) is run-to-completion, and every
+      `attempt_rtc_stopped` record's attempts ended within a minute (from the decision journal; reads the catalogue's
+      manifests; docs/design/run-to-completion.md)
 Liveness (checked by the simulator at the end of a run under bounded faults):
   L1  every job reaches done, cancelled, quarantined or failed
 """
@@ -460,6 +464,45 @@ def s28_gpu_duty_within_ceiling_and_enforced(db: DB, since: float = 0.0, now: fl
     return out
 
 
+S32_RELEASE_S = 60.0     # a released run-to-completion attempt ends within this (the runner's stop grace plus slack)
+
+
+def _rtc_attempt(db: DB, aid, cache: dict) -> bool:
+    """Whether attempt `aid` runs a run-to-completion stage (at its module version)."""
+    if aid not in cache:
+        r = db.one("SELECT j.module, j.stage, a.module_version FROM attempts a JOIN jobs j ON j.job_id=a.job_id "
+                   "WHERE a.attempt_id=?", (aid,))
+        man = _manifest(r["module"], r["module_version"]) if r else None
+        st = None
+        if man is not None:
+            name = r["stage"] or man.default_stage()
+            st = next((x for x in man.stages if x.name == name), None)
+        cache[aid] = bool(st is not None and getattr(st, "run_to_completion", False))
+    return cache[aid]
+
+
+def s32_run_to_completion_never_slowed(db: DB, since: float = 0.0, now: float | None = None):
+    """S32: a run-to-completion attempt is never in a lowered, throttled or paused state (D65)."""
+    t_now = time.time() if now is None else now
+    out, cache = [], {}
+    for r in db.q("SELECT node_id, seq, t, kind, record_json FROM protection_decisions WHERE t>=? AND kind IN "
+                  "('attempt_lowered','attempt_paused','gpu_compliance','attempt_rtc_stopped')", (since,)):
+        rec = json.loads(r["record_json"] or "{}")
+        named = rec.get("attempts") or ([rec["attempt"]] if rec.get("attempt") is not None else [])
+        if r["kind"] == "attempt_rtc_stopped":
+            for aid in named:
+                a = db.one("SELECT state, ended_at FROM attempts WHERE attempt_id=?", (aid,))
+                if a is not None and a["state"] == "live" and t_now - (r["t"] or 0) > S32_RELEASE_S:
+                    out.append(f"S32 node {r['node_id']} journal #{r['seq']}: run-to-completion attempt {aid} was released "
+                               f"but is still live {t_now - (r['t'] or 0):.0f} s later")
+            continue
+        for aid in named:
+            if _rtc_attempt(db, aid, cache):
+                what = {"attempt_lowered": "lowered", "attempt_paused": "paused"}.get(r["kind"], "given a GPU duty")
+                out.append(f"S32 node {r['node_id']} journal #{r['seq']}: run-to-completion attempt {aid} was {what}")
+    return out
+
+
 def s20_units_stay_in_their_class(db: DB):
     bound = {r["unit"]: r for r in db.q("SELECT unit, parent, mix, class FROM placement_bindings")}
 
@@ -605,7 +648,7 @@ SAFETY = [s1_single_canonical, s2_done_has_canonical, s3_canonical_current_gener
           s22_bootstrap_results_are_pinned, s23_resume_from_own_checkpoint, s24_listeners_granted_and_assigned,
           s25_immediate_phases_pause_at_once, s26_single_seat,
           s28_gpu_duty_within_ceiling_and_enforced, s27_site_uplink_budget, s29_rollout_cap,
-          s30_no_node_ahead_of_coordinator, s31_go_only_when_eligible]
+          s30_no_node_ahead_of_coordinator, s31_go_only_when_eligible, s32_run_to_completion_never_slowed]
 
 
 def check_all(db: DB) -> list[str]:
