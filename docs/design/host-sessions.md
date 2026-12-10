@@ -37,7 +37,7 @@ else is confined.
   1. the version's requests, `host_session` included, are approved by digest (`modules.approve`); the approval reads
      **HIGHEST TRUST** and says what it means;
   2. the owner assigned host sessions of that module to the node: the node's **owner-signed statement** lists
-     `host_sessions: {"<module>": {"pool": "<pool>"}}` (operation `host_sessions.assign`, T2; `host_sessions.unassign`,
+     `host_sessions: {"<module>": {"pool": "<pool>"}}` (operation `hostsessions.assign`, T2; `hostsessions.unassign`,
      T1);
   3. the node has a pool of that name (an administrator made it on the node, `oarbank-node host-session-pool create`),
      its root helper is running, and the pool's own `modules` list, when set, names the module;
@@ -239,7 +239,7 @@ enforcement gains the capability `host_session` (`enforced` when the helper runs
   `HOST_SESSION_NETWORK_UNENFORCED`, then `HOST_SESSION_BUSY` (every slot is held: the job waits). Explain shows each.
 - An attempt the agent cannot give a slot (a race with cleaning, a helper that stopped) is released with
   `host_session_unavailable` (`HOST_SESSION_UNAVAILABLE`, requeued, charged to nobody).
-- Operations `host_sessions.assign` and `host_sessions.unassign`; CLI `oarbank host-session assign|unassign|list`; the
+- Operations `hostsessions.assign` and `hostsessions.unassign`; CLI `oarbank host-session assign|unassign|list`; the
   node page shows the pools, their slots and network modes, and the modules assigned.
 
 ## Threat model

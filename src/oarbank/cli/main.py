@@ -1886,6 +1886,36 @@ def cmd_folders(a):
     print(json.dumps(res, indent=1, default=str))
 
 
+# ------------------------------------------------------------------ host sessions (docs/design/host-sessions.md)
+
+def cmd_host_session(a):
+    """oarbank host-session list|assign|unassign: let a module's jobs run commands as a pooled local account (outside
+    the sandbox, the highest trust) on a node. The pools themselves are made on the node (oarbank-node
+    host-session-pool create)."""
+    from urllib.parse import quote
+    if a.action == "list":
+        node = a.node or a.target
+        v = api("GET", "/api/v1/host-sessions" + (f"?node={quote(node)}" if node else ""))
+        if a.json:
+            print(json.dumps(v, indent=1, default=str))
+            return
+        if not v["nodes"]:
+            print("no node reports a host-session pool or has an assignment (oarbank host-session assign <node> <module>)")
+        for d in v["nodes"]:
+            off = "" if d["enabled"] else " (host_sessions is off here)"
+            print(f"{d['hostname']} ({d['node_id']}){off}: {d['summary']}")
+            for x in d["assignments"]:
+                state = "applied" if x["applied"] else "in the statement, not applied yet" if x["in_statement"] else \
+                    "assigned, not in the statement (grants not approved)"
+                print(f"  {x['module']:<24} pool {x['pool']:<16} {state}")
+        return
+    if not a.target or not a.module:
+        sys.exit(f"oarbank host-session {a.action} <node> <module>")
+    params = {"module": a.module, **({"pool": a.pool} if a.pool else {})}
+    res = run_op(f"host_sessions.{a.action}", a.target, params, a.reason, a.yes)
+    print(json.dumps(res.get("result"), indent=1, default=str))
+
+
 # ------------------------------------------------------------------ inbound listeners (docs/design/inbound-listeners.md)
 
 def _listener_lines(row: dict) -> list[str]:
@@ -2300,6 +2330,17 @@ def parser() -> argparse.ArgumentParser:
     fo.add_argument("--reason")
     fo.add_argument("--yes", "-y", action="store_true")
     fo.set_defaults(fn=cmd_folders)
+    hs = sub.add_parser("host-session", help="host sessions (commands outside the sandbox as a pooled local account): list, "
+                                              "assign <node> <module>, unassign <node> <module>")
+    hs.add_argument("action", choices=["list", "assign", "unassign"])
+    hs.add_argument("target", nargs="?", help="a node (list: optional)")
+    hs.add_argument("module", nargs="?", help="the module")
+    hs.add_argument("--node", help="list: one node")
+    hs.add_argument("--pool", help="assign: the pool (the module's request names it; given, it must match)")
+    hs.add_argument("--json", action="store_true")
+    hs.add_argument("--reason")
+    hs.add_argument("--yes", "-y", action="store_true")
+    hs.set_defaults(fn=cmd_host_session)
     li = sub.add_parser("listener", help="inbound listeners: list, show <node> <key>, mappings (router mappings), set <node> "
                                          "<key> (the node's entry; signing mode: oarbank node sign), remove, probe (check "
                                          "from outside now), disable|resume --node N | --all (the kill switch)")

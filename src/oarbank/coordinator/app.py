@@ -1066,6 +1066,12 @@ def admin_app(db: DB, bus: "EventBus | None" = None, console_secret: str | None 
         if row is None:
             raise core.ApiError(404, "not_found", f"{n['hostname']} has no listener {key}")
         return {**{k: v for k, v in doc.items() if k != "listeners"}, "listener": row}
+    # ---------------- host sessions (docs/design/host-sessions.md): what `oarbank host-session list` prints
+    @app.get("/api/v1/host-sessions")
+    def api_host_sessions(node: str | None = None, actor=Depends(who)):
+        """Every node's host-session report and the owner's assignments (or one node's)."""
+        from . import hostsessions
+        return hostsessions.fleet_doc(db, node)
     # ---------------- sites (docs/design/sites.md; `oarbank sites`)
     @app.get("/api/v1/sites")
     def api_sites(actor=Depends(who)):

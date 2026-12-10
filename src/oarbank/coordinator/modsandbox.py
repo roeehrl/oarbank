@@ -6,8 +6,8 @@ the SDK read-only; `<home>/modules/data/<name>` and `<home>/tmp/modules/<name>` 
 paths, no GPU (verbs are pure and reach state only through host callbacks). The module host refuses a process that
 is not confined after its handshake.
 
-Node-side grants (`[sandbox]`: network, host tools, GPU, written-file execution, containers, folders, inbound listeners)
-are approved per module version by an operator.
+Node-side grants (`[sandbox]`: network, host tools, GPU, written-file execution, containers, folders, inbound listeners,
+host sessions) are approved per module version by an operator.
 A version that requests anything cannot be enabled, canaried, pinned or promoted until its exact requests (by digest)
 are approved. Releases then carry the approved grants to agents, which enforce them.
 """
@@ -209,7 +209,26 @@ def requests(manifest, bundle) -> dict:
     if getattr(sb.net, "inbound", None):              # inbound listeners (docs/design/inbound-listeners.md): a grant of its own
         from .releases import inbound_entries
         out["inbound"] = sorted(inbound_entries(sb), key=lambda x: x["name"])
+    hs = getattr(sb, "host_session", None)
+    if hs is not None:                                # host sessions (docs/design/host-sessions.md): the highest trust
+        out["host_session"] = {"pool": hs.pool, "network": hs.network}
+        if hs.network == "open":
+            add_network_open(out, "host_session")
     return out
+
+
+NETWORK_OPEN_SURFACES = ("containers", "host_session")    # D66: one open-network grant family, each surface named
+
+
+def add_network_open(req: dict, surface: str):
+    """The separately approved open-network grant (D66): `network_open` lists every surface of the version that asks for
+    a network the agent does not filter (host sessions; containers, from the change that adds them)."""
+    req["network_open"] = sorted(set(req.get("network_open") or []) | {surface})
+
+
+def highest_trust(req: dict) -> bool:
+    """A request the approval UI marks as the highest trust: commands outside the sandbox (host sessions)."""
+    return bool(req.get("host_session"))
 
 
 def digest(req: dict) -> str:
@@ -261,6 +280,16 @@ def describe(req: dict) -> str:
     if not req:
         return "nothing"
     out = []
+    hs = req.get("host_session")
+    if hs:
+        net = {"none": "no network", "allowlist": "network only to the module's allow list, through the agent's proxy",
+               "open": "network to ANY address but loopback and link-local"}.get(hs.get("network"), hs.get("network"))
+        out.append(f"HIGHEST TRUST: runs commands OUTSIDE the sandbox as a local account of pool {hs['pool']} on nodes the "
+                   f"owner assigns ({net}; ICMP and virtual machines' own traffic unfiltered)")
+    if req.get("network_open"):
+        names = {"host_session": "host sessions", "containers": "containers"}
+        out.append("OPEN NETWORK (any address, not filtered by the agent) for: "
+                   + ", ".join(names.get(s, s) for s in req["network_open"]))
     net = req.get("net") or {}
     if net.get("mode") == "egress-allowlist":
         out.append("network egress to " + ", ".join(net.get("allow") or []))

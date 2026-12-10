@@ -15,6 +15,7 @@ from oarbank_sdk import platform as pf
 from oarbank_sdk import runner_protocol as rp
 
 from ..contracts.explain import PredicateResult
+from . import hostsessions
 
 PASS, FAIL, UNKNOWN = "pass", "fail", "unknown"
 # module states (core._lifecycle_step) in which a node runs a module's certification-exempt stages, given that its runner
@@ -340,6 +341,14 @@ def placement(job: dict, nv: NodeView, now: float, *, dep_done: bool, campaign_s
             out.append(R(f"pool({p}) exists", "POOL_ABSENT", int(nv.pool_cap.get(p, 0)) > 0, nv.pool_cap.get(p, 0), "> 0"))
         for p, k in (res.get("pools") or {}).items():
             free = int(nv.pool_cap.get(p, 0)) - nv.pool_use.get(p, 0)
+            hs = hostsessions.pool_of(p)
+            if hs is not None:                             # a host session (docs/design/host-sessions.md)
+                why = hostsessions.check(nv.node, mod, hs, (job.get("host_session") or {}).get("network") or "none")
+                if why:
+                    out.append(R(f"host session ({hs})", why[0], False, why[1], why[2]))
+                    return out
+                out.append(R(f"host session slot free ({hs}) >= {k}", "HOST_SESSION_BUSY", free >= int(k), free, int(k)))
+                continue
             out.append(R(f"pool({p}) >= {k}", "POOL_EXHAUSTED", free >= int(k), free, int(k)))
         return out
 

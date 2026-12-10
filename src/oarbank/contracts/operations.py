@@ -502,6 +502,13 @@ OPS: list[Operation] = [
     Operation(id="nodes.sign_statement", area="nodes", summary="Attach the owner's signature to a node's statement: its folders, added tool paths and listeners (signing mode)",
               tier="T1", min_role="admin", category="modify", idempotency="natural",
               routes=OPR("nodes.sign_statement"), cli=["oarbank node sign <node>"], gui=CON("nodes.sign_statement")),
+    # ------------------------------------------------------------------ host sessions (docs/design/host-sessions.md)
+    Operation(id="hostsessions.assign", area="nodes", summary="Let a module's jobs run commands as a host-session account (outside the sandbox, the highest trust) on a node, in the account pool its version requests (the node statement; signing mode: oarbank node sign)",
+              tier="T2", preview=True, min_role="admin", category="modify", reverses="hostsessions.unassign", idempotency="declarative",
+              routes=OPR("hostsessions.assign"), cli=["oarbank host-session assign <node> <module>"], gui=CON("hostsessions.assign")),
+    Operation(id="hostsessions.unassign", area="nodes", summary="Take a module's host sessions away from a node: once the node applies its new statement, no new session starts and running ones end",
+              tier="T1", min_role="admin", category="remove", idempotency="natural",
+              routes=OPR("hostsessions.unassign"), cli=["oarbank host-session unassign <node> <module>"], gui=CON("hostsessions.unassign")),
     # ------------------------------------------------------------------ inbound listeners (docs/design/inbound-listeners.md)
     Operation(id="listeners.configure", area="nodes", summary="Assign a module's inbound listener to a node, or change its entry: external port, fallback, mapping, IPv6, bind, internal port, lowered limits, allowed addresses (the node statement; signing mode: oarbank node sign)",
               tier="T2", preview=True, min_role="admin", category="modify", reverses="listeners.remove", idempotency="declarative",

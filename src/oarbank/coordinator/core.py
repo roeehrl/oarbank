@@ -35,7 +35,7 @@ AWAIT_MODULE_TTL = 600.0     # lease held for a completion waiting on a module f
 
 
 NON_FAILURE_RELEASES = {"preempt_memory", "preempt_protection", "user_cancel", "limit_mem", "limit_cpu", "limit_schedule",
-                        "transient", "agent_stop", "preempt_site"}
+                        "transient", "agent_stop", "preempt_site", "host_session_unavailable"}
 HOST_FAILURES = {"doctor", "mode_mismatch", "oom", "no_metrics"}   # failures that implicate the host first
 
 
@@ -1108,6 +1108,7 @@ def _job_facts(db: DB, j: dict, cache: dict | None = None, cmp: dict | None = No
             "gpu_apis": modcalls.stage_gpu_apis(j["module"], j["stage"]),
             "secrets": modcalls.stage_secrets(j["module"], j["stage"]),
             "bootstrap": modcalls.stage_bootstrap(j["module"], j["stage"]),
+            "host_session": modcalls.host_session_request(j["module"]),
             # golden jobs are certification itself: never exempt from it, whatever their stage
             "exempt": j["kind"] != "golden" and modcalls.stage_exempt(j["module"], j["stage"]),
             "placement": placement.facts(db, j, cache)}

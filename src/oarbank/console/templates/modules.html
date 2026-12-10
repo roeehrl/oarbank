@@ -47,7 +47,7 @@
   {% for v in s.versions %}<tr><td class="mono">{{ v.version }}</td><td class="mono" title="{{ v.content_digest }}">{{ v.content_digest[:15] }}…</td>
     <td class="nowrap">{{ v.bundle_files }} files ({{ (v.bundle_bytes / 1e6) | round(1) }} MB)</td>
     <td class="mut">{{ v.installed_at | ago }} by {{ v.installed_by }}
-      {% if v.sandbox.requests %}<div class="small">sandbox: {{ v.sandbox.requests }}
+      {% if v.sandbox.requests %}<div class="small">{% if v.sandbox.highest %}<span class="chip bad" title="Host sessions: commands outside the module sandbox, as a pooled local account (docs: host sessions)">highest trust</span> {% endif %}sandbox: {{ v.sandbox.requests }}
         {% if v.sandbox.approved %}<span class="chip ok">approved</span>{% else %}<span class="chip warn">needs approval</span>
         {{ m.op_form("modules.approve", s.name ~ "@" ~ v.version, "Review grants…", cls="pri") }}{% endif %}</div>{% endif %}</td>
     <td class="actions">

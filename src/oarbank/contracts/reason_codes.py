@@ -53,6 +53,18 @@ CODES: list[ReasonCode] = [
       "elsewhere; set containers to on_demand or always there to run them", remedies=["settings.apply"]),
     C("CONTAINERS_STOPPED", "job_pending", "The node's container runtime is stopped (containers = on_demand): it starts when "
       "container work waits for it and the fleet's running runtimes are busy, in about {seconds} s"),
+    # host sessions (docs/design/host-sessions.md): first failure wins, in this order
+    C("HOST_SESSION_DISABLED", "job_pending", "Host sessions are off on this node (host_sessions = off, or the machine's "
+      "managed policy): its host-session stages run elsewhere", remedies=["settings.apply"]),
+    C("HOST_SESSION_NOT_ASSIGNED", "job_pending", "Module {module} is not assigned host sessions on this node (or the node "
+      "has not applied the signed statement yet)", remedies=["hostsessions.assign", "nodes.sign_statement"]),
+    C("HOST_SESSION_UNSUPPORTED", "job_pending", "This node runs no host sessions ({detail}): they need a macOS system "
+      "install of core 2.12 or later"),
+    C("HOST_SESSION_POOL_MISSING", "job_pending", "This node has no host-session pool {pool} for {module}, or its root "
+      "helper is not running (oarbank-node host-session-pool create on the node)"),
+    C("HOST_SESSION_NETWORK_UNENFORCED", "job_pending", "This node cannot enforce the host-session network {network} for "
+      "pool {pool} (its packet filter did not prove it): the job runs only where it can"),
+    C("HOST_SESSION_BUSY", "job_pending", "Every slot of host-session pool {pool} is in use ({free} free): the job waits"),
     C("INSUFFICIENT_CPU", "job_pending", "Needs {need} cores, {free} allocatable"),
     C("INSUFFICIENT_MEM", "job_pending", "Needs {need} GB, {free} GB allocatable"),
     C("USER_CAP_BINDING", "job_pending", "Owner cap {cap} is binding", remedies=["settings.apply"]),
@@ -286,6 +298,8 @@ CODES: list[ReasonCode] = [
     C("SANDBOX_ESCAPE", "attempt_end", "A process of the attempt ran outside the module sandbox; the attempt was killed",
       wire=["sandbox_escape"], node=False, job=True),
     C("PREEMPT_MEMORY", "attempt_end", "Preempted by the memory guard", wire=["preempt_memory"], node=False, job=False),
+    C("HOST_SESSION_UNAVAILABLE", "attempt_end", "Released: the node's host-session pool could give it no slot (being "
+      "cleaned, or its helper stopped); requeued", wire=["host_session_unavailable"], node=False, job=False),
     C("PREEMPT_SITE", "attempt_end", "Released: a network-heavy job that cannot pause, or paused too long, while its "
       "site was in an uplink phase; requeued", wire=["preempt_site"], node=False, job=False),
     C("RELEASED_CAP_CPU", "attempt_end", "Released: the CPU cap was lowered", wire=["limit_cpu"], node=False, job=False),

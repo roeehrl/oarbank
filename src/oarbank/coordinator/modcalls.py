@@ -70,7 +70,8 @@ class ModuleInfo:
               for k, v in st.variants.items() if v.requires and v.requires.resources}
         if any(by.values()):
             out["by_platform"] = {k: p for k, p in sorted(by.items()) if p}
-        return out
+        from . import hostsessions                  # host_session -> host_session:<pool> (docs/design/host-sessions.md)
+        return hostsessions.translate(out, self.manifest)
 
     def stage_timeout(self, stage: str | None, platform: str | None) -> float:
         """The stage's timeout on a node of `platform` (its variant applied)."""
@@ -604,6 +605,13 @@ def stage_secrets(name: str, stage: str | None) -> list[str]:
     """The secrets a job's stage receives (oarbank-sdk stages[].secrets): its grant carries them, resolved for the node."""
     i = CATALOG.get(name)
     return i.manifest.secrets_of(stage or i.single_stage) if i else []
+
+
+def host_session_request(name: str) -> dict | None:
+    """The module's host-session request, {pool, network} (docs/design/host-sessions.md), or None."""
+    from . import hostsessions
+    i = CATALOG.get(name)
+    return hostsessions.request_of(i.manifest) if i else None
 
 
 def stage_bootstrap(name: str, stage: str | None) -> bool:

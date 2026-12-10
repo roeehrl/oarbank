@@ -3,7 +3,7 @@ value that grants access on one node, which the owner signs in signing mode befo
 
 Releases are per platform; paths are per node. So each node gets its own statement: canonical JSON
 `{"type": "oarbank.node/v1", "fleet_id", "node_id", "seq", "folders": {id: {access, path}}, "tools": [{id, module,
-path}], "listeners": {"<module>/<listener>": entry}, "signed_at"}`, rebuilt with a rising seq whenever its content
+path}], "listeners": {"<module>/<listener>": entry}, "host_sessions": {"<module>": {"pool"}}, "signed_at"}`, rebuilt with a rising seq whenever its content
 changes, and sent in directives with its signature.
 
 - `folders`: the folder registry's mapping on this node (folders.py).
@@ -13,6 +13,9 @@ changes, and sent in directives with its signature.
 - `listeners`: the owner's assignment of inbound listeners to this node, each entry resolved with explicit values
   (listeners.py; docs/design/inbound-listeners.md), only for listeners the module version the node runs requests with
   approved grants. A statement issued before listeners existed has no `listeners` and stands for none.
+- `host_sessions`: the owner's assignment of host sessions to this node, per module, with the account pool its
+  version requests (hostsessions.py; docs/design/host-sessions.md), only while that version's grants are approved. A
+  statement issued before host sessions existed has none and stands for none.
 
 In signing mode (docs/release-signing.md) the agent applies a statement only with a valid signature by the release key
 and a seq above the last it accepted (`oarbank node sign <node>`, operation `nodes.sign_statement`); until then it keeps
@@ -26,7 +29,7 @@ from .db import DB
 
 TYPE = "oarbank.node/v1"
 KEY = "node_statements"                    # {node_id: {"seq", "statement", "signature"}}
-SIGNED_FIELDS = {"type", "node_id", "seq", "folders", "tools", "listeners"}
+SIGNED_FIELDS = {"type", "node_id", "seq", "folders", "tools", "listeners", "host_sessions"}
 
 
 class StatementError(ValueError):
@@ -34,9 +37,13 @@ class StatementError(ValueError):
 
 
 def content(db: DB, node_id: str) -> dict:
-    from . import folders, listeners, tools
-    return {"folders": folders.mapping_for(db, node_id), "tools": tools.statement_tools(db, node_id),
-            "listeners": listeners.statement_listeners(db, node_id)}
+    from . import folders, hostsessions, listeners, tools
+    out = {"folders": folders.mapping_for(db, node_id), "tools": tools.statement_tools(db, node_id),
+           "listeners": listeners.statement_listeners(db, node_id)}
+    hs = hostsessions.statement_host_sessions(db, node_id)
+    if hs:                                        # only when assigned, so a statement without any keeps its bytes
+        out["host_sessions"] = hs
+    return out
 
 
 def statements(db) -> dict:
@@ -58,7 +65,8 @@ def refresh(db: DB, node_ids=None) -> list[str]:
         if cur:
             have = json.loads(cur["statement"])
             have.setdefault("listeners", {})       # issued before listeners existed: none (no new seq for that alone)
-            if have.get("type") == TYPE and {k: have.get(k) for k in want} == want:
+            if have.get("type") == TYPE and {k: have.get(k) for k in want} == want and \
+                    ("host_sessions" in want or not have.get("host_sessions")):
                 continue
         elif not any(want.values()):
             continue
@@ -84,7 +92,8 @@ def sign(db: DB, node_id: str, stmt: str, signature: str) -> dict:
     if not key:
         raise StatementError("no release key is pinned (oarbank owner set): nothing can verify the signature")
     # a statement issued before listeners existed lacks the field and is still signable as it is
-    fields = SIGNED_FIELDS if "listeners" in json.loads(stmt) else SIGNED_FIELDS - {"listeners"}
+    have = json.loads(stmt)
+    fields = {f for f in SIGNED_FIELDS if f in have or f not in ("listeners", "host_sessions")}
     try:
         signing._verify_fields(stmt, signature, key, "node", fields)
     except ValueError as e:

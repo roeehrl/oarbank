@@ -281,7 +281,28 @@ def node_page(r, nid: str, now: float, manifest_for) -> dict | None:
     return {"n": nv, "d": detail.node(r, nid, now, manifest_for), "attempts": atts, "fails": fails, "events": events,
             "history": history, "series": json.dumps(series), "decisions": decisions,
             "conditions": node_conditions(nv) + listener_conditions(n), "node_secrets": secrets,
-            "listener_choices": listener_choices(r, nv, manifest_for)}
+            "listener_choices": listener_choices(r, nv, manifest_for),
+            "host_sessions": host_sessions_card(r, n, nv, manifest_for)}
+
+
+def host_sessions_card(r, n: dict, nv: dict, manifest_for) -> dict:
+    """The node page's Host sessions card (docs/design/host-sessions.md): the node's report (its root helper, pools,
+    slots and enforced network modes), the owner's assignments, and the enabled modules that request a host session
+    (the assign form offers them)."""
+    from ..coordinator import hostsessions
+    try:
+        doc = hostsessions.node_doc(r, n)
+    except Exception:                            # noqa: BLE001 (a module's grants that cannot be read: show the report)
+        doc = {"report": hostsessions.facts(n), "summary": hostsessions.describe_node(n), "assignments": [],
+               "enabled": hostsessions.enabled(n)}
+    assigned = {x["module"] for x in doc["assignments"]}
+    choices = []
+    enabled = {x["name"] for x in r.q("SELECT name FROM module_channels WHERE current IS NOT NULL")}
+    for m in sorted(enabled | set(nv.get("mods") or {})):
+        req = hostsessions.request_of(manifest_for(m)) if manifest_for(m) is not None else None
+        if req and m not in assigned:
+            choices.append({"module": m, **req})
+    return {**doc, "choices": choices}
 
 
 def listener_conditions(n: dict) -> list[dict]:
@@ -896,7 +917,7 @@ def module_store(r) -> dict:
                                       r.home / row.pop("path"))
         except Exception:
             req = {}
-        row["sandbox"] = {"requests": modsandbox.describe(req) if req else "",
+        row["sandbox"] = {"requests": modsandbox.describe(req) if req else "", "highest": modsandbox.highest_trust(req),
                           "approved": not req or grants.get((row["name"], row["version"])) == modsandbox.digest(req)}
     digest_of = {(i["name"], i["version"]): i["content_digest"] for i in inst}
     chans = {c["name"]: {**c, "canary_nodes": jl(c["canary_nodes_json"], []) or []} for c in r.q("SELECT * FROM module_channels")}

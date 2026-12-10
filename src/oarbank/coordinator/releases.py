@@ -182,7 +182,11 @@ def module_entry(name: str, version: str, digest: str, path, platform: str = pla
                         # image sets with their keys (only when declared, so other entries keep their bytes)
                         **({"container_sets": modimages.release_sets(m, path)} if sb.container_sets else {}),
                         # folders: ids only; where they are on each node is the node's signed statement
-                        **({"folders": [{"id": f.id, "access": f.access} for f in sb.folders]} if sb.folders else {})}}
+                        **({"folders": [{"id": f.id, "access": f.access} for f in sb.folders]} if sb.folders else {}),
+                        # a host session (docs/design/host-sessions.md; only when requested, so other entries keep their
+                        # bytes): the pool's name, never account names; which nodes is the node statement's
+                        **({"host_session": {"pool": sb.host_session.pool, "network": sb.host_session.network}}
+                           if getattr(sb, "host_session", None) is not None else {})}}
 
 
 def inbound_entries(sb) -> list[dict]:

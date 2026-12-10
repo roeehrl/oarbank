@@ -937,6 +937,12 @@ def _approve_impact(db, r):
             "gpu": (st["requests"].get("devices") or {}).get("gpu", "none"),
             "exec_writable": bool(st["requests"].get("exec_writable")),
             "containers": [f"{c['image']} ({c['platform']})" for c in st["requests"].get("containers") or []],
+            # host sessions (docs/design/host-sessions.md): commands outside the sandbox, the highest trust
+            **({"host_session": st["requests"]["host_session"], "trust": "highest",
+                "host_session_note": "Commands run outside the module sandbox as a pooled local account on nodes you "
+                                     "assign (hostsessions.assign); every process of the account ends with the job."}
+               if st["requests"].get("host_session") else {}),
+            **({"network_open": st["requests"]["network_open"]} if st["requests"].get("network_open") else {}),
             "already_approved": bool(st["approval"] and st["approved"]),
             "note": "Jobs of this version may use exactly these on every node; nothing else outside their own directories."}
 
@@ -2210,6 +2216,82 @@ def _sign_statement(db, req):
         return statements.sign(db, req.target or "", req.params.get("statement") or "", req.params.get("signature") or "")
     except statements.StatementError as e:
         raise core.ApiError(422, "bad_statement_signature", str(e))
+
+
+# ------------------------------------------------------------------ host sessions (docs/design/host-sessions.md)
+
+def _hs_req(db, req) -> tuple[dict, str]:
+    node = _node(db, req.target)
+    module = (req.params or {}).get("module")
+    if not isinstance(module, str) or not module.strip():
+        raise core.ApiError(400, "missing_module", "params.module: the module whose jobs may use host sessions here")
+    return node, module.strip()
+
+
+def _hs_err(fn):
+    def run(*a, **kw):
+        from . import hostsessions
+        try:
+            return fn(*a, **kw)
+        except hostsessions.HostSessionError as e:
+            raise core.ApiError(e.status, e.code, e.detail)
+    return run
+
+
+def _hs_snap(db, req):
+    from . import hostsessions
+    n = db.one("SELECT node_id FROM nodes WHERE node_id=? OR hostname=?", (req.target, req.target))
+    return {"assignments": hostsessions.node_assignments(db, n["node_id"]) if n else {}}
+
+
+@_hs_err
+def _hs_assign_impact(db, r):
+    from . import hostsessions
+    node, module = _hs_req(db, r)
+    req, ver = hostsessions.check_assign(db, node, module, (r.params or {}).get("pool"))
+    approved = hostsessions.granted(db, node["node_id"], module) is not None
+    pool = hostsessions.node_pool(node, req["pool"])
+    return {"node": f"{node['hostname']} ({node['node_id']})", "module": f"{module} {ver}", "trust": "highest",
+            "pool": req["pool"], "network": req["network"],
+            "node_pool": (f"{pool.get('slots', 0)} slots, network {' '.join(pool.get('network') or []) or 'none enforced'}"
+                          if pool else f"none yet: an administrator creates it on the node (sudo oarbank-node "
+                                       f"host-session-pool create {req['pool']} --slots N)"),
+            "means": "Its jobs on this node run commands as a pooled local account, outside the module sandbox, with the "
+                     "work directory and the data paths they share; every process of the account ends with the job.",
+            "then": ("the node gets a new statement with this assignment"
+                     + (f"; sign the node statement (oarbank node sign {node['hostname']}) before the node applies it"
+                        if _signing() else "")) if approved else
+                    f"kept, but not in the node statement until the sandbox grants of {module} {ver} are approved "
+                    f"(oarbank module approve {module}@{ver})"}
+
+
+@handler("hostsessions.assign", target_type="node", impact=_hs_assign_impact, snapshot=_hs_snap)
+@_hs_err
+def _hs_assign(db, req):
+    """Assign host sessions of a module to a node (its version's pool). The node's statement is rebuilt; in signing mode
+    the owner signs it before the node applies it."""
+    from . import hostsessions, statements
+    node, module = _hs_req(db, req)
+    r, _ = hostsessions.check_assign(db, node, module, (req.params or {}).get("pool"))
+    hostsessions.set_assignment(db, node["node_id"], module, {"pool": r["pool"]})
+    changed = statements.refresh(db, [node["node_id"]])
+    db.event("host_session_assigned", actor=req.actor, node_id=node["node_id"], module=module,
+             reason=f"pool {r['pool']}, network {r['network']}")
+    return {"node": node["node_id"], "module": module, "pool": r["pool"], "statements": changed,
+            "in_statement": hostsessions.granted(db, node["node_id"], module) is not None}
+
+
+@handler("hostsessions.unassign", target_type="node", snapshot=_hs_snap)
+def _hs_unassign(db, req):
+    """Take a module's host sessions away from a node (not assigned: nothing to do)."""
+    from . import hostsessions, statements
+    node, module = _hs_req(db, req)
+    if module not in hostsessions.node_assignments(db, node["node_id"]):
+        return {"node": node["node_id"], "module": module, "removed": False, "statements": []}
+    hostsessions.set_assignment(db, node["node_id"], module, None)
+    changed = statements.refresh(db, [node["node_id"]])
+    db.event("host_session_unassigned", actor=req.actor, node_id=node["node_id"], module=module)
+    return {"node": node["node_id"], "module": module, "removed": True, "statements": changed}
 
 
 # ------------------------------------------------------------------ inbound listeners (docs/design/inbound-listeners.md)

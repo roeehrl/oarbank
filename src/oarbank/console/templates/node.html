@@ -146,6 +146,7 @@
 </div>
 
 {% include "_node_network.html" %}
+{% include "_node_host_sessions.html" %}
 
 <h2>Protection <span class="small mut">(owner-set)</span> <a class="small" href="/nodes/{{ n.node_id }}/protection">edit rules, mode, versions and timeline →</a></h2>
 {% set P = n.protection or {} %}{% set T = n.tel.protection or {} %}

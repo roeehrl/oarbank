@@ -10,6 +10,7 @@
       <string id="SUPPORTED_Oarbank_2_9">Oarbank agent 2.9 or later</string>
       <string id="SUPPORTED_Oarbank_2_10">Oarbank agent 2.10 or later</string>
       <string id="SUPPORTED_Oarbank_2_11">Oarbank agent 2.11 or later</string>
+      <string id="SUPPORTED_Oarbank_2_12">Oarbank agent 2.12 or later</string>
       <string id="Codonic">Codonic</string>
       <string id="Oarbank">Oarbank</string>
       <string id="Node">Node</string>
@@ -78,6 +79,10 @@ This value can only make the coordinator's setting stricter on this computer, ne
 This value can only make the coordinator's setting stricter on this computer, never looser; the console shows the setting as Managed on this machine.</string>
       <string id="delegated_processes">Let protection pause and lower delegated processes</string>
       <string id="delegated_processes_Help">Disabled: owner rules that delegate this computer's own processes to protection match nothing here. Enabled has no effect: the coordinator's setting applies.
+
+This value can only make the coordinator's setting stricter on this computer, never looser; the console shows the setting as Managed on this machine.</string>
+      <string id="host_sessions">Host sessions</string>
+      <string id="host_sessions_Help">Disabled: no module runs commands as a host-session account on this computer (a pooled local account, outside the module sandbox); running sessions end and their accounts are cleaned. Enabled has no effect: the coordinator's setting applies.
 
 This value can only make the coordinator's setting stricter on this computer, never looser; the console shows the setting as Managed on this machine.</string>
       <string id="inbound_listeners">Inbound listeners</string>
