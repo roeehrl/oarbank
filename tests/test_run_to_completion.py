@@ -167,3 +167,23 @@ def test_the_release_entry_carries_the_stage_flags(db, monkeypatch):
     st = {s["name"]: s for s in entry["stages"]}
     assert (st[first]["run_to_completion"], st[first]["exclusive"]) == (True, "timing")
     assert all("run_to_completion" not in s for n, s in st.items() if n != first)
+
+
+def test_the_console_marks_a_run_to_completion_job_and_module(db, monkeypatch):
+    from oarbank.console import views
+    mini = certify(db, enrolled_node(db, "mini")[1])
+    study(db)
+    g = relay_grants(db, mini, FULL)[0]
+    j = db.one("SELECT * FROM jobs WHERE job_id=?", (g["job_id"],))
+    atts = db.q("SELECT * FROM attempts WHERE job_id=?", (g["job_id"],))
+    assert views.stage_rtc(db, j, atts) == (False, None)
+    row = db.one("SELECT name, version, manifest_json FROM modules WHERE name='relay' AND version=?", (atts[-1]["module_version"],))
+    man = json.loads(row["manifest_json"])
+    for st in man["stages"]:
+        st.update(run_to_completion=True, exclusive="timing")
+    man["requires"]["core"] = ">=2.12,<3"
+    db.x("UPDATE modules SET manifest_json=? WHERE name='relay' AND version=?", (json.dumps(man), row["version"]))
+    assert views.stage_rtc(db, j, atts) == (True, "timing")
+    rtc_relay(monkeypatch)
+    rows = {r["name"]: r for r in modcalls.catalog_rows(db)}
+    assert set(rows["relay"]["run_to_completion"].values()) == {"timing"}

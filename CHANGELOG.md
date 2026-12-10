@@ -6,6 +6,41 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 
 ## Unreleased
 
+### Security
+
+- **A container gets network only with a grant of its own.** Up to 2.11, the container broker let a module whose network
+  mode was not `none` (an egress allowlist included) run containers with `network = true` on the runtime's bridge
+  network, which reached any address without passing the agent's allowlist proxy. Now a container has no network unless
+  the module version requests and the owner approves open container networking (`[sandbox.net] open = ["containers"]`,
+  shown as a full-trust grant), whatever its network mode; `egress-any` does not imply it (docs/design/open-network.md,
+  D70).
+
+### New
+
+- **Open network as an owner-controlled grant.** The approval shows one "OPEN NETWORK" line for every surface a module
+  version asks it for, with a full-trust chip on the Modules page. The owner can turn it off for a node or the fleet at
+  once (`network.disable_open` / `network.resume_open`; `oarbank open-network disable|resume --node N | --all`; the
+  node page's Network card), and per machine with the `open_network` setting, which managed policy (MDM, the ADMX
+  template, `/etc/oarbank/policy.json`) may force off. Then requests are refused with `network_disabled` and containers
+  running with open network are stopped.
+- **Run-to-completion stages** (SDK 1.9 `stages[].run_to_completion`, optional `exclusive`; docs/design/run-to-completion.md,
+  D71). Such a job is granted only by a node at full speed (nothing in host protection acting on fleet work, the memory
+  guard clear, no A/B run, its site holding no uplink phase) and never beside another job of its exclusive class, and
+  explain says why it waits (`WAITING_FOR_FULL_SPEED`, `EXCLUSIVE_CLASS_BUSY`). While it runs, protection never lowers,
+  throttles, duty-cycles or pauses it: whatever would releases it as `preempt_rtc` (requeued, never charged). The node
+  page shows whether the node is at full speed and why not; the module and job pages mark such stages; invariant S33
+  checks the decision journal.
+
+### Changes on upgrade
+
+- **Containers of modules without the open grant lose their network.** An `egress-allowlist` or `egress-any` module
+  whose containers ran with `network = true` now gets `network_not_granted` for those runs; its other work is unchanged.
+  The module's author adds `open = ["containers"]` under `[sandbox.net]` and `requires.core = ">=2.12"`; the owner
+  installs that version and approves its grants (open container networking is full trust: it reaches the node's local
+  network and, on macOS, the Mac's loopback services through the container VM). A module that needs only a few hosts
+  can fetch them in its runner, through its allowlist, and mount them into the container.
+- **Agents report `full_speed`.** A run-to-completion job is never granted to an agent older than 2.12.
+
 ### Fixed
 
 - **A Linux node with an Intel or AMD GPU and no CDI spec passes its GPU into containers.** The agent gave a GPU

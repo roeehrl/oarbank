@@ -700,7 +700,10 @@ def catalog_rows(db, with_goldens: bool = False) -> list[dict]:
         m = i.manifest
         row = {"name": name, "id": m.module.id, "version": m.module.version, "compat": m.module.compat, "path": str(i.path),
                "has_ui": bool(m.ui.pages or m.ui.panels), "icon": m.ui.icon, "description": m.module.description,
-               "stages": list(i.stages), "requires": sorted({s.name for s in m.services} | {p.name for p in m.probes}),
+               "stages": list(i.stages),
+               # run-to-completion stages (D71): {stage: exclusive class or None}
+               "run_to_completion": {s.name: getattr(s, "exclusive", None) for s in m.stages if getattr(s, "run_to_completion", False)},
+               "requires": sorted({s.name for s in m.services} | {p.name for p in m.probes}),
                "enabled": name in enabled_names, "host": health.get(name, {}), **platform_matrix(db, name)}
         if with_goldens:
             try:
