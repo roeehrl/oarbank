@@ -37,6 +37,10 @@ pub const LABEL: &str = "dev.codonic.oarbank.agent.hostsession";
 pub const TEST_DIR_ENV: &str = "OARBANK_HOST_SESSION_TEST_DIR";
 /// Test mode: the network modes the test helper reports (it enforces none of them; never set outside tests).
 pub const TEST_NETWORK_ENV: &str = "OARBANK_HOST_SESSION_TEST_NETWORK";
+/// Another directory for the registry, journal and socket of a real (root) helper: the real-account end-to-end test
+/// runs a helper of its own beside the node's (tests/rust/test_agent_host_session.py). Only root reads it: the
+/// LaunchDaemon's environment is root's.
+pub const DIR_ENV: &str = "OARBANK_HOST_SESSION_DIR";
 /// The default bound on a slot's home (D68).
 pub const HOME_MAX_GB: f64 = 50.0;
 
@@ -140,7 +144,13 @@ impl Paths {
                 let d = PathBuf::from(d);
                 Paths { registry: d.join("pools.json"), journal: d.join("journal.jsonl"), socket: d.join("h.sock"), test: true }
             }
-            None => Paths { registry: REGISTRY.into(), journal: JOURNAL.into(), socket: SOCKET.into(), test: false },
+            None => match std::env::var_os(DIR_ENV) {
+                Some(d) => {
+                    let d = PathBuf::from(d);
+                    Paths { registry: d.join("pools.json"), journal: d.join("journal.jsonl"), socket: d.join("h.sock"), test: false }
+                }
+                None => Paths { registry: REGISTRY.into(), journal: JOURNAL.into(), socket: SOCKET.into(), test: false },
+            },
         }
     }
 }

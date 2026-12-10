@@ -405,6 +405,10 @@ impl Agent {
                               "release_id": self.release.as_ref().map(|r| r.id.clone()), "clock": doctor::now()});
         facts::warn_unknown_levels(&body["facts"]["cpu"]);
         body["facts"]["listeners"] = crate::listeners::Hub::facts();   // inbound listeners, and a dial-back prober
+        // host sessions (hostsession.rs): what the protection tick last learned from the root helper
+        if let Some(h) = self.facts.get("host_session").filter(|h| !h.is_null()) {
+            body["facts"]["host_session"] = h.clone();
+        }
         merge(&mut body, self.hooks.hello_extra());
         merge(&mut body, self.update.report());
         merge(&mut body, self.node_update.report());
