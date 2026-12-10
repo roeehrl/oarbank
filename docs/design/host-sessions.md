@@ -160,7 +160,7 @@ host session as well) gains `host_session.run`:
 | `cwd` | a PortablePath inside the work directory (default `.`) |
 | `env` | `{name: value}` strings, names `^[A-Za-z_][A-Za-z0-9_]*$`; `HOME`, `USER`, `LOGNAME`, `TMPDIR` are the session's |
 | `timeout_s` | default 3600, at most the attempt's own deadline |
-| `stdin` | an optional string (at most 1 MiB) written to the command's standard input, then closed |
+| `stdin` | an optional string (at most 512 KiB) written to the command's standard input, then closed |
 | `share` | optional `data:<path>` entries (mount-source syntax) shared read-write for the rest of the attempt |
 | `stream` | `true`: before the answer, the connection carries `{"event": "started", "pid", "account"}` and `{"event": "output", "stream": "stdout"|"stderr", "text"}` lines |
 
@@ -217,11 +217,12 @@ that pool's single account to auto-login (owner page) and the pool then reports 
 needs the job to create and unlock a temporary keychain in the session's home (`security create-keychain`, `unlock-keychain`,
 `set-key-partition-list`); the session has no login keychain password.
 
-**Facts and doctor.** The node's facts carry `host_session: {supported, helper, reason?, pools: [{name, slots, free,
-quarantined, network: [modes enforced], modules?}]}`; the agent reads them from the helper on its protection tick and
-offers the pool `host_session:<pool>` with as many tokens as the pool has usable slots (none while `host_sessions` is
-off or the helper is unreachable). `oarbank-node doctor` prints a `host_session` line, and the facts' sandbox
-enforcement gains the capability `host_session` (`enforced` when the helper runs, else `unavailable`).
+**Facts and doctor.** The node's facts carry `host_session: {supported, helper, reason?, assigned: [modules], pools:
+[{name, slots, quarantined, network: [modes proved], modules, home_max_gb}]}`; the agent asks the helper every 10 s on
+its protection tick, sends the facts again when they change, and offers the pool `host_session:<pool>` with one token
+per slot that is not quarantined (none while `host_sessions` is off or the helper does not answer). How many slots are
+free now is never a fact: the coordinator counts the attempts that hold one. `oarbank-node doctor` prints a
+`host_session` row with each pool's free slots and proved network modes, failing on a quarantined slot.
 
 ## The coordinator
 
@@ -272,21 +273,28 @@ built, same answer. Both compile and the broker refuses with `host_session_unsup
   timeout, background process killed at release, agent connection lost, helper restart cleans, quarantine and retry);
   the broker's validation; the pf rule text; the plist; the account plan of `create --dry-run`.
 - Python: approvals, statements, settings, every placement reason code and explain, the CLI.
-- End to end without root (CI and this repository's suite): the real agent and the real helper in its unprivileged
-  test mode (`OARBANK_HOST_SESSION_TEST_SLOTS`: the slot is the test's own account, launch without `asuser`, the kill
-  confined to the session's process groups) run `xcrun simctl list` and `xcodebuild -version` through
-  `host_session.run`, a background process started in the session is gone after release, and the secrets file is not
-  readable.
-- End to end with real accounts (`OARBANK_TEST_HOST_SESSION_ROOT=1`, root, a pool `e2e` of one slot; meant for a
-  throwaway macOS VM): the same, plus the home is empty afterwards, another uid's process is untouched, `network = none`
-  refuses a connection and `allowlist` reaches only the proxy. The owner runs it once on a node (below).
+- End to end without root (CI and this repository's suite, `tests/rust/test_agent_host_session.py`): a real
+  coordinator, the real agent and the real helper in its unprivileged test mode (`OARBANK_HOST_SESSION_TEST_DIR`: the
+  slot is the test's own account, commands start without `asuser`, only the process groups the helper started are
+  signalled, nothing is shared, filtered or chowned; refused as root) run `xcrun simctl list` and `xcodebuild -version`
+  through `host_session.run`; a background process started in the session is gone after the attempt, the home is wiped,
+  the shared cache stays, a timeout is reported, the session's environment holds nothing of the runner's, the job
+  waited with `HOST_SESSION_NOT_ASSIGNED` until the owner assigned the module, and the helper's journal shows one
+  lease. Secrets cannot be private to the same account: that is the real-account test's.
+- End to end with real accounts (`OARBANK_TEST_HOST_SESSION_ROOT=1`, root, a pool `e2e` of one slot made first; meant
+  for a throwaway macOS VM): the test stops the node's helper and runs one of its own on that slot
+  (`OARBANK_HOST_SESSION_DIR`: its own registry, journal and socket), acting as the agent: `simctl` and `xcodebuild`
+  answer as the slot's account, the `.grants` file is unreadable, `id -un` is the slot, `network = none` refuses a
+  connection, a background process is killed at release, the home is empty afterwards and another account's process is
+  untouched. Lume is not installed on the development Mac, so this has not run yet (below).
 - S32: no slot is leased to two attempts at once, and no slot is leased before its cleaning finished (helper journal).
 
 ### What the owner verifies on a real node
 
 1. `sudo oarbank-node host-session-pool create e2e --slots 1`, then `oarbank-node doctor` shows `host_session: running,
    pool e2e 1/1 free, network none allowlist open`.
-2. `sudo OARBANK_TEST_HOST_SESSION_ROOT=1 uv run --extra dev pytest -q tests/rust/test_agent_host_session.py -k root`.
+2. `sudo OARBANK_TEST_HOST_SESSION_ROOT=1 uv run --extra dev pytest -q -p no:cacheprovider tests/rust/test_agent_host_session.py -k real_accounts`
+   (in a throwaway VM: it stops the node's helper while it runs).
 3. Whether `launchctl asuser` reaches CoreSimulatorService for an account that never logged in (the test's `simctl
    list`), and whether pf's `user` rules match on that macOS version (the helper's start-up proof, in its log).
 4. `sudo oarbank-node host-session-pool remove e2e`.

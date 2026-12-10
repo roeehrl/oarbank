@@ -15,8 +15,9 @@ outside the module sandbox. The coordinator's part:
   HOST_SESSION_DISABLED, HOST_SESSION_NOT_ASSIGNED, HOST_SESSION_UNSUPPORTED, HOST_SESSION_POOL_MISSING,
   HOST_SESSION_NETWORK_UNENFORCED, then HOST_SESSION_BUSY when every slot is held (the job waits).
 
-The node's facts carry `host_session: {supported, helper, reason?, assigned: [modules], pools: [{name, slots, free,
-quarantined, network: [modes], modules?}]}` (the agent's report of its root helper and of the statement it applied).
+The node's facts carry `host_session: {supported, helper, reason?, assigned: [modules], pools: [{name, slots, quarantined,
+network: [modes], modules, home_max_gb}]}` (the agent's report of its root helper and of the statement it applied; how
+many slots are free now is the pool's capacity less the attempts that hold one).
 """
 from .db import DB, jl
 
@@ -180,7 +181,7 @@ def describe_node(node: dict) -> str:
         return "not reported (agent before core 2.12)"
     if not f.get("supported"):
         return f"unsupported: {f.get('reason') or 'this platform or install'}"
-    pools = ", ".join(f"{p.get('name')} {p.get('free', 0)}/{p.get('slots', 0)} free"
+    pools = ", ".join(f"{p.get('name')} {p.get('slots', 0)} slots"
                       + (f", {p['quarantined']} quarantined" if p.get("quarantined") else "")
                       + f" (network {' '.join(p.get('network') or []) or 'none enforced'})"
                       for p in f.get("pools") or [] if isinstance(p, dict))

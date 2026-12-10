@@ -548,7 +548,8 @@ Every node-scope value that grants access on one node travels in that node's **s
 release signing the agent applies a statement only with a valid signature by the pinned release key (`oarbank node sign
 <node>`, operation `nodes.sign_statement`) and a seq above the last one it applied; in developer mode statements are
 unsigned. The agent keeps the applied statement in `state/folders.json`. `listeners` are the owner's inbound listeners on the node (see
-Inbound listeners); a statement without the key has none.
+Inbound listeners); a statement without the key has none. `host_sessions` (`{"<module>": {"pool"}}`) are the owner's
+host-session assignments on the node (see Host sessions); a statement without the key has none.
 
 ## Folders
 
@@ -932,6 +933,19 @@ container runtime (through the broker), so the agent does it without the module'
   `node_retired`. Its agent stops its jobs, services, workloads and listeners, deletes what its modules left after the
   grace, and waits until it is stopped (status `E_RETIRED`). `oarbank-node leave` and a new join make it a node again;
   `oarbank-uninstall --purge` (macOS), `apt purge` (Linux) and leaving delete the whole agent home.
+
+## Host sessions
+
+docs/design/host-sessions.md is the full contract; in short:
+
+- **Facts** (hello): `"host_session": {"supported", "helper": "running"|"absent"|"unreachable", "reason"?, "assigned":
+  [modules], "pools": [{"name", "slots", "quarantined", "network": [modes proved], "modules", "home_max_gb"}]}`; the
+  node offers the pool `host_session:<pool>` with one token per slot that is not quarantined, none while the policy's
+  `host_sessions` is false. A stage's `host_session` reservation is stored on the job as `host_session:<pool>`.
+- **Statement**: `host_sessions` (above). The agent leases a slot for an attempt only for an assigned module, with the
+  policy's `host_sessions` not false; else, or when the helper gives it none, it releases the attempt with
+  `host_session_unavailable` (requeued, charged to nobody).
+- **Broker**: `host_session.run` and `status`'s `host_session` (the SDK's spec/sandbox.md, "Host sessions").
 
 ## Inbound listeners
 

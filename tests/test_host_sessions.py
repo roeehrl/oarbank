@@ -215,4 +215,4 @@ def test_the_console_marks_the_highest_trust_and_shows_the_node_card(db):
     card = views.host_sessions_card(r, fresh(r, n), {"mods": {"toy": {}}}, lambda m: modcalls.CATALOG[m].manifest)
     assert card["report"]["pools"][0]["name"] == "macos-ci" and card["assignments"][0]["applied"]
     assert card["choices"] == []                          # assigned already
-    assert "helper running; macos-ci 1/1 free (network none allowlist open)" == card["summary"]
+    assert "helper running; macos-ci 1 slots (network none allowlist open)" == card["summary"]

@@ -6,6 +6,24 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 
 ## Unreleased
 
+### Added
+
+- **Host sessions: a module runs Xcode, the Simulator and VM tools on a Mac** (docs/design/host-sessions.md; PLAN
+  D64-D69). A module version may ask for `[sandbox].host_session = {pool, network}`; its stages that reserve the
+  `host_session` pool run commands, through the broker's `host_session.run`, as a dedicated, hidden, non-admin account
+  of a pool an administrator makes on the node (`sudo oarbank-node host-session-pool create <pool> --slots N`), outside
+  the module sandbox, in that account's launchd user domain, headless. A root helper (a LaunchDaemon installed with
+  the first pool) starts and cleans the accounts; the agent stays unprivileged. It is the highest-trust grant: approved
+  by digest (the approval reads HIGHEST TRUST), assigned per node in the signed node statement
+  (`oarbank host-session assign <node> <module>`, the node page's Host sessions card), stopped by the `host_sessions`
+  setting, which a machine's managed policy can force off. The session's network is filtered per account in pf
+  (`none`, the module's allow list through the agent's proxy, or `open`, a separate open-network approval) and proved
+  at start; a mode a node cannot enforce is refused. At the end of every attempt every process of the account is
+  killed, its home is wiped and the slot returns to the pool (invariant S32). Placement waits with
+  `HOST_SESSION_BUSY` while every slot is in use and names every other reason (`HOST_SESSION_NOT_ASSIGNED`,
+  `HOST_SESSION_POOL_MISSING`, `HOST_SESSION_NETWORK_UNENFORCED`, `HOST_SESSION_DISABLED`, `HOST_SESSION_UNSUPPORTED`).
+  macOS only; Linux and Windows nodes answer `host_session_unsupported`.
+
 ### Fixed
 
 - **A Linux node with an Intel or AMD GPU and no CDI spec passes its GPU into containers.** The agent gave a GPU

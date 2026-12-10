@@ -302,7 +302,15 @@ def host_sessions_card(r, n: dict, nv: dict, manifest_for) -> dict:
         req = hostsessions.request_of(manifest_for(m)) if manifest_for(m) is not None else None
         if req and m not in assigned:
             choices.append({"module": m, **req})
-    return {**doc, "choices": choices}
+    # slots held now: the live attempts that reserve each pool here
+    in_use: dict = {}
+    for a in r.q("SELECT j.resources_json FROM attempts a JOIN jobs j ON j.job_id=a.job_id WHERE a.node_id=? AND a.state='live'",
+                 (n["node_id"],)):
+        for p, k in ((jl(a["resources_json"], {}) or {}).get("pools") or {}).items():
+            pool = hostsessions.pool_of(p)
+            if pool:
+                in_use[pool] = in_use.get(pool, 0) + int(k)
+    return {**doc, "choices": choices, "in_use": in_use}
 
 
 def listener_conditions(n: dict) -> list[dict]:

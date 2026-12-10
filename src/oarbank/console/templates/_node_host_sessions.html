@@ -16,8 +16,8 @@
     {% else %}<span class="chip {{ 'ok' if R.helper == 'running' else 'warn' }}">root helper {{ R.helper or 'absent' }}</span>{% endif %}
   </div>
   <table class="small"><caption class="sr-only">Host-session pools on this node</caption>
-  <tr><th>pool</th><th class="num">slots</th><th class="num">free</th><th class="num">quarantined</th><th>network enforced</th><th>modules</th></tr>
-  {% for p in R.pools or [] %}<tr><td class="mono">{{ p.name }}</td><td class="num">{{ p.slots }}</td><td class="num">{{ p.free }}</td>
+  <tr><th>pool</th><th class="num">slots</th><th class="num">in use</th><th class="num">quarantined</th><th>network enforced</th><th>modules</th></tr>
+  {% for p in R.pools or [] %}<tr><td class="mono">{{ p.name }}</td><td class="num">{{ p.slots }}</td><td class="num">{{ (H.in_use or {}).get(p.name, 0) }}</td>
     <td class="num">{% if p.quarantined %}<span class="chip bad">{{ p.quarantined }}</span>{% else %}0{% endif %}</td>
     <td>{{ (p.network or []) | join(' ') or 'none proved' }}</td><td class="mono">{{ (p.modules or []) | join(', ') or 'any assigned' }}</td></tr>
   {% else %}<tr><td colspan="6" class="mut">no pool on this node (an administrator runs <span class="mono">sudo oarbank-node host-session-pool create &lt;pool&gt; --slots N</span> there)</td></tr>{% endfor %}
