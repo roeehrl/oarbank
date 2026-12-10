@@ -39,6 +39,7 @@ proved in one layer means the same thing in every other.
 | S29 | no ring of a fleet rollout has more nodes between `draining` and `confirming` (or `staged` with `go`) than its `max_unavailable` (docs/design/fleet-updates.md; TLA+ `specs/OarbankRollout.tla` `CapRespected`) |
 | S30 | no node is assigned or reports a fleet release newer than its coordinator, and no node of a later ring started before every earlier ring finished and baked (`NoNodeAheadOfCoordinator`, `RingOrder`) |
 | S31 | every node update slot (`go`) was granted while the node was eligible: online, inside its update window, not held, not pinned to another version (from the rollout journal) |
+| S32 | no host-session slot is leased to two attempts at once, and none is leased again before its cleaning finished: every process of its account killed, its shares revoked and its home wiped (the helper's journal; docs/design/host-sessions.md, D67) |
 | L1 | liveness: under bounded faults, every job reaches done, cancelled or quarantined |
 | I1 | integrity: a node never convicted of nondeterminism is never quarantined by a dispute |
 | I2 | integrity: once a node is convicted, no canonical result it produced survives |
