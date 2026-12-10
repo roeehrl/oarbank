@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
@@ -184,7 +185,14 @@ impl Lease {
         Lease::acquire_at(&p, w).await
     }
 
+    /// `acquire` on a given socket (tests use their own helper). Not built for Windows: refused there.
+    #[cfg(not(unix))]
+    pub async fn acquire_at(_p: &Path, _w: Want<'_>) -> Result<Arc<Lease>, (String, String)> {
+        Err(("host_session_unsupported".into(), format!("host sessions are not built for {} yet", std::env::consts::OS)))
+    }
+
     /// `acquire` on a given socket (tests use their own helper).
+    #[cfg(unix)]
     pub async fn acquire_at(p: &Path, w: Want<'_>) -> Result<Arc<Lease>, (String, String)> {
         let unavailable = |d: String| ("host_session_unavailable".to_string(), d);
         let s = tokio::net::UnixStream::connect(p).await.map_err(|e| unavailable(format!("the host-session helper: {e}")))?;
@@ -289,6 +297,7 @@ fn uid_pids(_uid: u32) -> Vec<i32> {
     vec![]
 }
 
+#[cfg(unix)]
 async fn drive(mut lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>, mut wr: tokio::net::unix::OwnedWriteHalf,
                mut rx: mpsc::UnboundedReceiver<Cmd>, usage: Arc<Mutex<Usage>>, gone: Arc<AtomicBool>, attempt: i64) {
     let mut current: Option<mpsc::UnboundedSender<Value>> = None;
