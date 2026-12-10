@@ -41,7 +41,7 @@
 
 > 本文是英文 README 的翻译，仅供参考。**[英文 README](README.md) 是权威且最新的版本**；如有出入，以英文版为准。许可条款仅以英文 [LICENSE.md](LICENSE.md) 为准，只有英文文本具有约束力。较长的参考章节在这里只做了概述，并附有指向英文原文的链接。
 
-> **2.11.1 版**已发布，这是 2.11.0 的修复版本。2.11 让你可以设定节点何时运行其容器虚拟机（`always`、`on_demand` 或 `off`）以及虚拟机的规格；批准一台机器时，可以一并指定它启动时的状态、模块和设置；模块离开某个节点后，可以删除它在该节点上留下的内容；已退役节点的代理程序会停止运行，而不会再次加入。它建立在 2.10 的面向互联网的模块、长期运行的工作负载和共租（co-tenancy）证书之上。升级时会有哪些变化，请参见[更新日志](CHANGELOG.md)。安装包（适用于 Apple 芯片和 Intel 的 macOS pkg、deb 和 rpm、Windows MSI）、一行命令安装脚本以及协调器原生安装包都在[发布页面](https://github.com/roeehrl/oarbank/releases/tag/v2.11.1)上。[快速上手](https://docs.codonic.dev/oarbank/get-started)会带你完成设置。
+> **2.12.0 版**已发布：模块可以在 Mac 上通过主机会话（由所有者创建并分配、在沙箱之外运行的池化本地账户）运行 Xcode、模拟器和虚拟机工具；一个阶段可以设定为“要么全速运行，要么不运行”；容器的网络现在是一项需要你批准、并且随时可以关闭的独立授权。**升级前请先阅读[更新日志](CHANGELOG.md)：**没有新的开放网络授权的模块，其容器将不再有网络。它建立在 2.11 的按需容器虚拟机，以及 2.10 的面向互联网的模块、长期运行的工作负载和共租（co-tenancy）证书之上。安装包（适用于 Apple 芯片和 Intel 的 macOS pkg、deb 和 rpm、Windows MSI）、一行命令安装脚本以及协调器原生安装包都在[发布页面](https://github.com/roeehrl/oarbank/releases/tag/v2.12.0)上。[快速上手](https://docs.codonic.dev/oarbank/get-started)会带你完成设置。
 
 <a id="what-it-does"></a>
 
@@ -95,7 +95,7 @@ SDK 的 UI 约定让模块无需改动核心，就能向控制台添加页面、
 
 ## 安装
 
-从 [2.11.1 版本](https://github.com/roeehrl/oarbank/releases/tag/v2.11.1)下载适合你电脑的安装包，查看[系统要求](https://docs.codonic.dev/oarbank/operate/requirements)，然后按照[快速上手](https://docs.codonic.dev/oarbank/get-started)或 [docs/install.md](docs/install.md) 操作。如果要自己构建安装包：代理程序使用 `scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/package-windows.ps1`；协调器先运行 `build-coordinator`，再运行 `package-coordinator`（参见 [docs/install.md](docs/install.md)）。
+从 [2.12.0 版本](https://github.com/roeehrl/oarbank/releases/tag/v2.12.0)下载适合你电脑的安装包，查看[系统要求](https://docs.codonic.dev/oarbank/operate/requirements)，然后按照[快速上手](https://docs.codonic.dev/oarbank/get-started)或 [docs/install.md](docs/install.md) 操作。如果要自己构建安装包：代理程序使用 `scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/package-windows.ps1`；协调器先运行 `build-coordinator`，再运行 `package-coordinator`（参见 [docs/install.md](docs/install.md)）。
 
 为你的平台安装协调器安装包（`.pkg`、`.deb`/`.rpm` 或 `.msi`）。从“应用程序”文件夹或应用菜单中打开 **Oarbank Coordinator**（在 Windows 的“开始”菜单中同样是 **Oarbank Coordinator**）。点击它的菜单栏图标或托盘图标，选择 **Open web app**。浏览器中的设置向导会询问节点将要访问的地址，以及你的管理员用户名和密码。用身份验证器扫描显示的二维码，然后输入它当前的六位验证码。如果你重新打开尚未完成的设置，地址和账号都已保存，输入原来的密码即可继续。向导会创建并锁定你的主所有者签名密钥和备用所有者签名密钥。仅安装软件包并不会配置或启动机群。
 
@@ -139,7 +139,7 @@ Oarbank 适合 **2 台到大约 20 台你拥有并在使用的混合电脑**，�
 
 ## 常见问题
 
-**现在就能安装吗？** 可以：[2.11.1 版本](https://github.com/roeehrl/oarbank/releases/tag/v2.11.1)提供了 macOS、Linux 和 Windows 的安装程序。[快速上手](https://docs.codonic.dev/oarbank/get-started)列出了系统要求和步骤。
+**现在就能安装吗？** 可以：[2.12.0 版本](https://github.com/roeehrl/oarbank/releases/tag/v2.12.0)提供了 macOS、Linux 和 Windows 的安装程序。[快速上手](https://docs.codonic.dev/oarbank/get-started)列出了系统要求和步骤。
 
 **需要准备什么？** 两台或更多能互相访问的电脑：一台 Mac、Linux 机器或 Windows PC 作为协调器（它也可以同时是节点），以及作为节点的 Mac、Linux 机器或 Windows PC。
 

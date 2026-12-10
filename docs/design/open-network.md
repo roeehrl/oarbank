@@ -1,8 +1,8 @@
 # Open network grants: containers (and host sessions) with open egress
 
-Status: designed for **core 2.12** and **oarbank-sdk 1.9** (PLAN D70). This document defines the grant family; the
-container broker is its first user, and host-session processes (docs/design/host-sessions.md, a sibling design) are
-the second.
+Status: built, ships in **core 2.12.0** and **oarbank-sdk 1.9.0** (PLAN D70; see Implementation status). This
+document defines the grant family; the container broker is its first user, and host-session processes
+(docs/design/host-sessions.md, a sibling design) are the second.
 
 ## The problem
 
@@ -173,7 +173,7 @@ Core 2.12 is not compatible with how 2.11 treated container networking, on purpo
 
 ## Implementation status
 
-Built on branch `rtc-netgrant` (core) and `rtc-netgrant` (SDK): the SDK model, schemas, spec and lint; the coordinator's
+Built for 2.12.0: the SDK model, schemas, spec and lint; the coordinator's
 request key, approval text and full-trust marks, release entry, kill switch (operations, CLI `oarbank open-network`,
 `GET /api/v1/open-network`, the node page's Network card), the `open_network` setting (settings table, ADMX policy);
 the agent's broker refusals (`network_not_granted`, `network_disabled`), the `oarbank.network=open` label, and the

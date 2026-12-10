@@ -39,8 +39,7 @@ def install(db, src):
     return modstore.install(db, bundle(src), actor="test", self_test=False)
 
 
-def test_open_network_is_a_full_trust_request_of_its_own(db, tmp_path, monkeypatch):
-    monkeypatch.setattr(modstore, "CORE_VERSION", "2.12.0")
+def test_open_network_is_a_full_trust_request_of_its_own(db, tmp_path):
     plain = install(db, toy(tmp_path, "0.2.0", '{ mode = "egress-allowlist", allow = ["api.example.org"] }'))
     opened = install(db, toy(tmp_path, "0.3.0", '{ mode = "egress-allowlist", allow = ["api.example.org"], open = ["containers"] }'))
     p, o = modsandbox.status(db, "toy", plain["version"]), modsandbox.status(db, "toy", opened["version"])
@@ -64,8 +63,7 @@ def test_open_network_is_a_full_trust_request_of_its_own(db, tmp_path, monkeypat
     assert "open" not in e_plain["sandbox"]["net"] and e_open["sandbox"]["net"]["open"] == ["containers"]
 
 
-def test_egress_any_does_not_imply_open_network(db, tmp_path, monkeypatch):
-    monkeypatch.setattr(modstore, "CORE_VERSION", "2.12.0")
+def test_egress_any_does_not_imply_open_network(db, tmp_path):
     r = install(db, toy(tmp_path, "0.4.0", '{ mode = "egress-any" }'))
     e = releases.module_entry("toy", r["version"], r["content_digest"], r["path"], "darwin-arm64")
     assert e["sandbox"]["net"] == {"mode": "egress-any", "allow": []}

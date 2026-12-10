@@ -1,6 +1,6 @@
 [project]
 name = "oarbank"
-version = "2.11.1"
+version = "2.12.0"
 description = "Self-hosted job queue for the Macs, Linux machines and Windows PCs you own: the coordinator (oarbankd), its console and the admin CLI (oarbank)"
 license = "LicenseRef-PolyForm-Strict-1.0.0"
 license-files = ["LICENSE.md"]

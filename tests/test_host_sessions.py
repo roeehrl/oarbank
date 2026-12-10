@@ -33,12 +33,6 @@ def hosted_toy(tmp_path, network="none") -> Path:
     return d
 
 
-@pytest.fixture(autouse=True)
-def core_2_12(monkeypatch):
-    """Host sessions need core 2.12: this branch's coordinator is that core before its version is bumped."""
-    monkeypatch.setattr(modstore, "CORE_VERSION", "2.12.0")
-
-
 @pytest.fixture
 def db(tmp_path):
     d = make_db(tmp_path / "oarbank.sqlite3", modules=())

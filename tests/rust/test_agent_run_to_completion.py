@@ -3,10 +3,7 @@ slow job; a synthetic protected process appears mid-run and the owner's rule for
 lowers the job: it releases it (`preempt_rtc`), journals `attempt_rtc_stopped`, and no `attempt_lowered` names it; the
 coordinator requeues it uncharged and holds it (WAITING_FOR_FULL_SPEED) while the rule lasts, and grants it again once
 the protected process is gone. Synthetic processes only; every process the test signals, and every one the agent acts
-on, is the test's own (procguard).
-
-The coordinator runs this branch's code under the version the feature ships in (2.12.0), so it installs a module that
-needs it: a `sitecustomize` on its PYTHONPATH sets the version before anything imports it (the test's process only)."""
+on, is the test's own (procguard)."""
 import json
 import os
 import shutil
@@ -53,18 +50,6 @@ def rtc_toy(tmp):
     return src
 
 
-@pytest.fixture
-def coordinator_212(tmp_path):
-    shim = tmp_path / "shim"
-    shim.mkdir()
-    (shim / "sitecustomize.py").write_text("import oarbank\noarbank.__version__ = '2.12.0'\n", encoding="utf-8")
-    home = tmp_path / "coordinator"
-    home.mkdir()
-    path = os.pathsep.join([str(shim), os.environ.get("PYTHONPATH", "")]).rstrip(os.pathsep)
-    with Coordinator(home, extra_env={"PYTHONPATH": path}) as c:
-        yield c
-
-
 def records(c, nid, kind):
     return [json.loads(r["record_json"]) for r in db_rows(c, "SELECT record_json FROM protection_decisions WHERE node_id=? "
                                                              "AND kind=? ORDER BY seq", (nid, kind))]
@@ -74,8 +59,8 @@ def attempts(c, job_id):
     return db_rows(c, "SELECT attempt_id, state, end_reason, phase FROM attempts WHERE job_id=? ORDER BY attempt_id", (job_id,))
 
 
-def test_a_rule_that_would_lower_it_mid_run_releases_it_and_it_runs_again_once_clear(agent_bin, coordinator_212, tmp_path):
-    c = coordinator_212
+def test_a_rule_that_would_lower_it_mid_run_releases_it_and_it_runs_again_once_clear(agent_bin, coordinator, tmp_path):
+    c = coordinator
     install_module(c, rtc_toy(tmp_path), tmp_path)
     tag = f"fake-builder-{uuid.uuid4().hex[:8]}"
     script = tmp_path / "builder.py"

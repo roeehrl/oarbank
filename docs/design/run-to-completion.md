@@ -1,6 +1,6 @@
 # Run-to-completion stages: full speed or not at all
 
-Status: designed for **core 2.12** and **oarbank-sdk 1.9** (PLAN D71; invariant S33). Requested in
+Status: built, ships in **core 2.12.0** and **oarbank-sdk 1.9.0** (PLAN D71; invariant S33). Requested in
 [oarbank-sdk#53](https://github.com/roeehrl/oarbank-sdk/issues/53) for the public CI module (tests with real
 few-second deadlines).
 
@@ -186,7 +186,7 @@ random ticks and S33 over the journal cover it.
 
 ## Implementation status
 
-Built on branch `rtc-netgrant` (core and SDK): the SDK keys, schemas, spec and lint; the protection controller's
+Built for 2.12.0 (core and SDK): the SDK keys, schemas, spec and lint; the protection controller's
 release (`release_rtc`) and `full_speed_block`, the capacity's `full_speed`; the agent's claim body, job state, fast
 path and site hold; the coordinator's predicates (claim and explain), grant flag, exclusive-class count, `preempt_rtc`
 as a non-failure release, S33, the release entry's stage flags, and the console's node, module and job pages. Tested
@@ -194,5 +194,4 @@ by `rust/crates/oarbank-protection/tests/run_to_completion.rs` (each action, ful
 no run-to-completion attempt is ever lowered, paused or throttled and other work yields exactly as before), a certified
 GPU duty test, the agent's fast-path and site-hold test, `tests/test_run_to_completion.py`, and the end-to-end
 `tests/rust/test_agent_run_to_completion.py` (a lowering rule activates mid-run; the job is released, never lowered,
-requeued uncharged, waits while the rule lasts and runs again after it). The end-to-end test runs the coordinator as
-2.12.0 through a `sitecustomize` shim, since the core's version is bumped only when 2.12 is released.
+requeued uncharged, waits while the rule lasts and runs again after it).

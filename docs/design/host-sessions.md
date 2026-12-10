@@ -1,6 +1,7 @@
 # Host sessions: a stage's tool runs as a pooled local account, outside the sandbox
 
-Status: designed and built for macOS (core 2.12, SDK 1.9); Linux and Windows answer `host_session_unsupported`.
+Status: built for macOS, ships in **core 2.12.0** and **oarbank-sdk 1.9.0** (PLAN D64-D69; invariant S32); Linux and
+Windows answer `host_session_unsupported`.
 Decisions D64–D69 ([PLAN.md](PLAN.md)), invariant S32 ([verification.md](../verification.md)). The request is SDK issue
 #52; the first user is a CI module whose `macos` lane runs `xcodebuild`, `xcrun simctl` and Virtualization-framework
 VM tools.

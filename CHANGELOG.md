@@ -4,58 +4,77 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
-## Unreleased
+## 2.12.0 (2026-12-11)
 
-### Security
-
-- **A container gets network only with a grant of its own.** Up to 2.11, the container broker let a module whose network
-  mode was not `none` (an egress allowlist included) run containers with `network = true` on the runtime's bridge
-  network, which reached any address without passing the agent's allowlist proxy. Now a container has no network unless
-  the module version requests and the owner approves open container networking (`[sandbox.net] open = ["containers"]`,
-  shown as a full-trust grant), whatever its network mode; `egress-any` does not imply it (docs/design/open-network.md,
-  D70).
+Module SDK: **oarbank-sdk 1.9.0**, which adds host sessions, run-to-completion stages and open network for containers
+(each needs `requires.core >= 2.12`). This release lets a module run Xcode, the Simulator and VM tools on a Mac as a
+pooled local account you make and assign, lets a stage run at full speed or not at all, and makes a container's
+network a grant of its own that you approve and can turn off. **One change takes something away on purpose: read
+Upgrade notes before you update.** Coming from 2.11.0, the [2.11.1](#2111-2026-10-17) fixes are included.
 
 ### New
 
-- **Open network as an owner-controlled grant.** The approval shows one "OPEN NETWORK" line for every surface a module
-  version asks it for, with a full-trust chip on the Modules page. The owner can turn it off for a node or the fleet at
-  once (`network.disable_open` / `network.resume_open`; `oarbank open-network disable|resume --node N | --all`; the
-  node page's Network card), and per machine with the `open_network` setting, which managed policy (MDM, the ADMX
-  template, `/etc/oarbank/policy.json`) may force off. Then requests are refused with `network_disabled` and containers
-  running with open network are stopped.
-- **Run-to-completion stages** (SDK 1.9 `stages[].run_to_completion`, optional `exclusive`; docs/design/run-to-completion.md,
-  D71). Such a job is granted only by a node at full speed (nothing in host protection acting on fleet work, the memory
-  guard clear, no A/B run, its site holding no uplink phase) and never beside another job of its exclusive class, and
-  explain says why it waits (`WAITING_FOR_FULL_SPEED`, `EXCLUSIVE_CLASS_BUSY`). While it runs, protection never lowers,
-  throttles, duty-cycles or pauses it: whatever would releases it as `preempt_rtc` (requeued, never charged). The node
-  page shows whether the node is at full speed and why not; the module and job pages mark such stages; invariant S33
-  checks the decision journal.
+- **Host sessions: a module runs Xcode, the Simulator and VM tools on a Mac** (docs/design/host-sessions.md). A
+  module version may ask for `[sandbox].host_session = {pool, network}`; its stages that reserve the `host_session`
+  pool run commands, through the broker's `host_session.run`, as a dedicated, hidden, non-admin account of a pool an
+  administrator makes on the node (`sudo oarbank-node host-session-pool create <pool> --slots N`), outside the module
+  sandbox, in that account's launchd user domain, headless. A root helper (a LaunchDaemon installed with the first
+  pool) starts and cleans the accounts; the agent stays unprivileged. It is the highest-trust grant: approved by
+  digest (the approval reads HIGHEST TRUST), assigned per node in the signed node statement (`oarbank host-session
+  assign <node> <module>`, the node page's Host sessions card), stopped by the `host_sessions` setting, which a
+  machine's managed policy can force off. The session's network is filtered per account in pf (`none`, the module's
+  allow list through the agent's proxy, or `open`, a separate open network approval) and proved at start; a mode a
+  node cannot enforce is refused. At the end of every attempt every process of the account is killed, its home is
+  wiped and the slot returns to the pool (invariant S32). Placement waits with `HOST_SESSION_BUSY` while every slot is
+  in use and names every other reason (`HOST_SESSION_NOT_ASSIGNED`, `HOST_SESSION_POOL_MISSING`,
+  `HOST_SESSION_NETWORK_UNENFORCED`, `HOST_SESSION_DISABLED`, `HOST_SESSION_OPEN_NETWORK_OFF`,
+  `HOST_SESSION_UNSUPPORTED`); `oarbank host-session list` and `oarbank-node doctor` show the pools. macOS system
+  installs only; Linux and Windows nodes answer `host_session_unsupported`.
+- **Run-to-completion stages** (SDK 1.9 `stages[].run_to_completion`, optional `exclusive`;
+  docs/design/run-to-completion.md). For work whose result is wrong, not merely late, when the machine is shared
+  (tests with real deadlines, benchmarks). Such a job is granted only by a node at full speed (nothing in host
+  protection acting on fleet work, the memory guard clear, no A/B run, its site holding no uplink phase) and never
+  beside another job of its exclusive class, and explain says why it waits (`WAITING_FOR_FULL_SPEED`,
+  `EXCLUSIVE_CLASS_BUSY`). While it runs, protection never lowers, throttles, duty-cycles or pauses it: whatever would
+  releases it as `preempt_rtc` (requeued, never charged). Your protection still wins; only the way such a job yields
+  changes. The node page shows whether the node is at full speed and why not; the module and job pages mark such
+  stages; invariant S33 checks the decision journal.
+- **Open network as a grant you approve and can turn off** (docs/design/open-network.md). A module version asks for
+  it with `[sandbox.net] open = ["containers"]` (and a host session with `network = "open"`). The approval shows one
+  OPEN NETWORK line for every surface that asks for it, with a full-trust mark on the Modules page. You can turn it
+  off for a node or the fleet at once (`oarbank open-network disable|resume --node N | --all`, `status`; the node
+  page's Network card), and per machine with the `open_network` setting, which managed policy (MDM, the ADMX
+  template, `/etc/oarbank/policy.json`) may force off. Then requests are refused with `network_disabled` and
+  containers and host sessions running with open network are stopped.
 
-- **Host sessions: a module runs Xcode, the Simulator and VM tools on a Mac** (docs/design/host-sessions.md; PLAN
-  D64-D69). A module version may ask for `[sandbox].host_session = {pool, network}`; its stages that reserve the
-  `host_session` pool run commands, through the broker's `host_session.run`, as a dedicated, hidden, non-admin account
-  of a pool an administrator makes on the node (`sudo oarbank-node host-session-pool create <pool> --slots N`), outside
-  the module sandbox, in that account's launchd user domain, headless. A root helper (a LaunchDaemon installed with
-  the first pool) starts and cleans the accounts; the agent stays unprivileged. It is the highest-trust grant: approved
-  by digest (the approval reads HIGHEST TRUST), assigned per node in the signed node statement
-  (`oarbank host-session assign <node> <module>`, the node page's Host sessions card), stopped by the `host_sessions`
-  setting, which a machine's managed policy can force off. The session's network is filtered per account in pf
-  (`none`, the module's allow list through the agent's proxy, or `open`, a separate open-network approval) and proved
-  at start; a mode a node cannot enforce is refused. At the end of every attempt every process of the account is
-  killed, its home is wiped and the slot returns to the pool (invariant S32). Placement waits with
-  `HOST_SESSION_BUSY` while every slot is in use and names every other reason (`HOST_SESSION_NOT_ASSIGNED`,
-  `HOST_SESSION_POOL_MISSING`, `HOST_SESSION_NETWORK_UNENFORCED`, `HOST_SESSION_DISABLED`, `HOST_SESSION_UNSUPPORTED`).
-  macOS only; Linux and Windows nodes answer `host_session_unsupported`.
+### Security
 
-### Changes on upgrade
+- **Containers no longer get network without an explicit grant.** Up to 2.11 a module whose network mode was not
+  `none` could also run its containers on the container runtime's bridge network, which is broader than the module's
+  own network mode and is not filtered by the agent's allowlist proxy. From 2.12 a container has no network unless its
+  module version asks for open container networking and you approve it, shown as full trust, whatever the module's
+  network mode; `egress-any` does not imply it. This is a hardening: approve the grant only for modules you trust with
+  any address, your local network included.
 
-- **Containers of modules without the open grant lose their network.** An `egress-allowlist` or `egress-any` module
-  whose containers ran with `network = true` now gets `network_not_granted` for those runs; its other work is unchanged.
-  The module's author adds `open = ["containers"]` under `[sandbox.net]` and `requires.core = ">=2.12"`; the owner
-  installs that version and approves its grants (open container networking is full trust: it reaches the node's local
-  network and, on macOS, the Mac's loopback services through the container VM). A module that needs only a few hosts
-  can fetch them in its runner, through its allowlist, and mount them into the container.
-- **Agents report `full_speed`.** A run-to-completion job is never granted to an agent older than 2.12.
+### Upgrade notes
+
+- **Modules that used container network need a new version and your approval.** An `egress-allowlist` or
+  `egress-any` module whose containers ran with network now gets `network_not_granted` for those runs on 2.12 nodes;
+  its other work is unchanged. Before you update, find such modules (their runner asks the broker for
+  `network = true`; `oarbank-sdk check` warns about them) and ask their authors for a version that declares
+  `open = ["containers"]` under `[sandbox.net]` and `requires.core = ">=2.12,<3"`. Install it after the update and
+  approve its grants: open container networking is full trust (it reaches the node's local network and, on macOS, the
+  Mac's loopback services through the container VM). A module that needs only a few hosts can fetch them in its
+  runner, through its allowlist, and mount them into the container instead.
+- **Host sessions need a pool on the node.** Nothing runs in a host session until an administrator makes a pool on
+  the Mac, once: `sudo oarbank-node host-session-pool create <pool> --slots N` (`--dry-run` prints every command;
+  `--home-max-gb`, `--modules`). Then approve the module version and assign it to the node
+  (`oarbank host-session assign <node> <module>`; with release signing, `oarbank node sign <node>`).
+  `sudo oarbank-node host-session-pool remove <pool>` takes a pool away.
+- **Run-to-completion and host sessions need the 2.12 agent.** A run-to-completion job is never granted to an agent
+  older than 2.12 (it reports no `full_speed`), and an older agent reports no host-session pools.
+- **New settings:** `open_network` and `host_sessions` (both on by default; a machine's managed policy may force
+  either off; ADMX policies included).
 
 ### Fixed
 
@@ -80,6 +99,32 @@ What changed in each Oarbank release, for the people who run a fleet. The module
   its state, and ended with "timed out". It now stops as soon as the module is `undetected`, `doctor_failed` or
   `golden_failed`, and says why: the module's state and reason, its doctor's checks, the coordinator's explanation and
   how the node's containers get the GPU.
+
+
+### Known limitations
+
+Built and tested with the real agent, the real coordinator and simulations; the owner verifies these on real systems
+before relying on them:
+
+- **Host sessions with real accounts.** The end-to-end suite runs the real helper in its unprivileged test mode, as the
+  test's own account. The test with real pool accounts, root and pf (`OARBANK_TEST_HOST_SESSION_ROOT=1`,
+  `tests/rust/test_agent_host_session.py -k real_accounts`) is meant for a throwaway macOS VM and has not run yet: it
+  checks that `launchctl asuser` reaches CoreSimulatorService for an account that never logged in, that the module's
+  secrets are unreadable to the session, and that `network = none` holds
+  (docs/design/host-sessions.md, "What the owner verifies on a real node").
+- **GUI work needs a logged-in session.** Sessions are headless. The Simulator's window, UI tests and screen capture
+  need an Aqua session, which only an account set to log in automatically has (one per Mac), and
+  Virtualization-framework VMs of macOS guests probably need one too.
+- **pf per-account filtering is not verified on every macOS version.** The helper proves the filter at start and
+  refuses a network mode it cannot prove (`HOST_SESSION_NETWORK_UNENFORCED`), but whether pf's `user` rules match on
+  each macOS version is for the owner to see in the helper's log on real nodes. ICMP and a VM's own NAT traffic are
+  not filtered.
+- **Open network on a real runtime.** The broker's refusals and the kill switch are tested with a fake runtime; the
+  live test against Colima or a Linux engine (`OARBANK_LIVE_COLIMA=1` / `OARBANK_LIVE_ENGINE=1`, `--ignored`) has not
+  run yet.
+- **Not in this release:** a container network that follows the module's own allowlist through the agent's proxy
+  (designed, not built: until then, fetch what a container needs in the runner and mount it), and host sessions on
+  Linux and Windows.
 
 ## 2.11.1 (2026-10-17)
 

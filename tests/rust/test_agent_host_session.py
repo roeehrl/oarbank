@@ -27,20 +27,6 @@ import agentbin  # noqa: E402
 
 HOSTCI = REPO / "tests" / "fixtures" / "modules" / "hostci"
 macos = pytest.mark.skipif(sys.platform != "darwin", reason="host sessions run on macOS nodes")
-PATCH = ("import runpy, oarbank.coordinator.modstore as m; m.CORE_VERSION = '2.12.0'; "
-         "runpy.run_module('oarbank.coordinator', run_name='__main__', alter_sys=True)")
-
-
-class Coordinator212(Coordinator):
-    """oarbankd as core 2.12, the core host sessions need (this branch, before its version is bumped)."""
-
-    def start(self):
-        env = {**os.environ, "OARBANKD_HOME": str(self.home), "OARBANK_RELEASE_SIGNING": "0", "OARBANK_SECRET_STORE": "file",
-               "OARBANKD_TAILSCALE": "/nonexistent", "PYTHONUNBUFFERED": "1", "OARBANKD_DISCOVERY": "0", **self.extra_env}
-        self.log = open(self.home.parent / f"{self.home.name}.log", "ab")
-        self.proc = subprocess.Popen([sys.executable, "-c", PATCH, "--agent-bind", "127.0.0.1", "--agent-port", str(self.agent_port),
-                                      "--admin-port", str(self.admin_port), *self.extra_args],
-                                     env=env, stdout=self.log, stderr=subprocess.STDOUT)
 
 
 def node_row(c):
@@ -83,7 +69,7 @@ def test_a_stage_runs_xcode_tools_in_a_host_session_and_leaves_nothing(agent_bin
                               stderr=subprocess.STDOUT, text=True)
     agent, out, bg = None, "", None
     try:
-        with Coordinator212(coord_home) as c:
+        with Coordinator(coord_home) as c:
             install_module(c, HOSTCI, tmp_path, approve=True)
             agent = subprocess.Popen([str(agent_bin), "--home", str(home), "run", "--coordinator", c.url], env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
