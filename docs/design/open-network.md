@@ -166,5 +166,19 @@ Core 2.12 is not compatible with how 2.11 treated container networking, on purpo
   for its allowlisted (local) host.
 - With a real runtime (macOS Colima, Linux Podman or Docker; gated on its presence like the other container tests): a
   container without the grant cannot connect to a local test server; with the grant it can.
-- SDK: the model, schema and check accept `open = ["containers"]`, reject unknown scopes, warn when `open` lists
-  `containers` but the module runs no containers, and require `requires.core >= 2.12`.
+- SDK: the model and schema accept `open = ["containers"]`, reject unknown or repeated scopes and `containers` for a
+  module that declares no containers, require `requires.core >= 2.12`, and `oarbank-sdk check` warns when a module's
+  containers would have no network (a network mode other than `none` without the grant) and flags the grant as full
+  trust.
+
+## Implementation status
+
+Built on branch `rtc-netgrant` (core) and `rtc-netgrant` (SDK): the SDK model, schemas, spec and lint; the coordinator's
+request key, approval text and full-trust marks, release entry, kill switch (operations, CLI `oarbank open-network`,
+`GET /api/v1/open-network`, the node page's Network card), the `open_network` setting (settings table, ADMX policy);
+the agent's broker refusals (`network_not_granted`, `network_disabled`), the `oarbank.network=open` label, and the
+switch stopping a running container. Tested by the broker's unit tests (a fake runtime that honours `--network none`
+and local test servers), the coordinator's tests and a live test gated on a real runtime
+(`live_a_container_without_the_open_grant_reaches_no_local_server`: `OARBANK_LIVE_COLIMA=1` on macOS,
+`OARBANK_LIVE_ENGINE=1` on Linux, with `--ignored`), which was not run on the development machine. The proxied
+container network is not built.

@@ -183,3 +183,16 @@ random ticks and S33 over the journal cover it.
 - End to end (tests/rust): a run-to-completion job runs on a real agent; a synthetic protected process activates a
   `lower_fleet` rule mid-run; the job is released as `preempt_rtc` (never lowered: no `attempt_lowered` names it), and
   is granted again once the rule clears.
+
+## Implementation status
+
+Built on branch `rtc-netgrant` (core and SDK): the SDK keys, schemas, spec and lint; the protection controller's
+release (`release_rtc`) and `full_speed_block`, the capacity's `full_speed`; the agent's claim body, job state, fast
+path and site hold; the coordinator's predicates (claim and explain), grant flag, exclusive-class count, `preempt_rtc`
+as a non-failure release, S33, the release entry's stage flags, and the console's node, module and job pages. Tested
+by `rust/crates/oarbank-protection/tests/run_to_completion.rs` (each action, full speed, and a randomized property:
+no run-to-completion attempt is ever lowered, paused or throttled and other work yields exactly as before), a certified
+GPU duty test, the agent's fast-path and site-hold test, `tests/test_run_to_completion.py`, and the end-to-end
+`tests/rust/test_agent_run_to_completion.py` (a lowering rule activates mid-run; the job is released, never lowered,
+requeued uncharged, waits while the rule lasts and runs again after it). The end-to-end test runs the coordinator as
+2.12.0 through a `sitecustomize` shim, since the core's version is bumped only when 2.12 is released.
