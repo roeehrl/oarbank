@@ -1,0 +1,197 @@
+//! Host sessions on the node (docs/design/host-sessions.md; PLAN D64-D69, invariant S32): the root helper that runs a
+//! stage's commands as a pooled local account, outside the module sandbox, and the administrator's pool commands.
+//!
+//! - `oarbank-node host-session-pool create|list|remove` (pool.rs): an administrator makes a pool of dedicated,
+//!   hidden, non-admin accounts, one per slot, records it in the root-owned registry and installs the helper's
+//!   LaunchDaemon.
+//! - `oarbank-launcher host-session-helper` (helper.rs): the root helper. It owns the slot state machine (machine.rs),
+//!   serves the agent's account on a Unix socket, starts commands as a slot's account (`launchctl asuser` and the
+//!   privilege-dropping shim `host-session-exec`, exec.rs), signals, lowers and measures the account's processes,
+//!   shares the agent's own directories with it by ACL, filters its network per uid in pf (pf.rs) and cleans the slot
+//!   when its lease ends (os.rs).
+//!
+//! The agent stays unprivileged; a lease lives exactly as long as the agent's connection that holds it.
+
+pub mod exec;
+#[cfg(unix)]
+pub mod helper;
+pub mod machine;
+pub mod os;
+pub mod pf;
+pub mod pool;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// The root-owned registry of pools (0600 root; only `pool.rs` writes it, as an administrator).
+pub const REGISTRY: &str = "/Library/Application Support/Oarbank/host-sessions/pools.json";
+/// The helper's journal of slot transitions (S32), beside the registry.
+pub const JOURNAL: &str = "/Library/Application Support/Oarbank/host-sessions/journal.jsonl";
+/// The helper's socket: only the agent's account and root may use it (peer uid checked).
+pub const SOCKET: &str = "/var/run/oarbank-hostsession.sock";
+/// The helper's LaunchDaemon.
+pub const LABEL: &str = "dev.codonic.oarbank.agent.hostsession";
+/// Test mode (an unprivileged helper whose slots are the test's own account, docs/design/host-sessions.md
+/// "Verification"): the directory holding the registry, the journal and the socket. Refused when the helper is root.
+pub const TEST_DIR_ENV: &str = "OARBANK_HOST_SESSION_TEST_DIR";
+/// Test mode: the network modes the test helper reports (it enforces none of them; never set outside tests).
+pub const TEST_NETWORK_ENV: &str = "OARBANK_HOST_SESSION_TEST_NETWORK";
+/// The default bound on a slot's home (D68).
+pub const HOME_MAX_GB: f64 = 50.0;
+
+/// One account of a pool.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Slot {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub home: PathBuf,
+}
+
+/// A pool: its accounts and the owner's bounds.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Pool {
+    pub name: String,
+    pub slots: Vec<Slot>,
+    #[serde(default = "default_home_max")]
+    pub home_max_gb: f64,
+    /// Modules this pool serves (empty: any module the owner assigned to the node).
+    #[serde(default)]
+    pub modules: Vec<String>,
+}
+
+fn default_home_max() -> f64 {
+    HOME_MAX_GB
+}
+
+/// The registry: the agent's account (the only client besides root) and home (the only directories it may share), and
+/// the pools.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Registry {
+    pub version: u32,
+    pub agent_account: String,
+    pub agent_uid: u32,
+    pub agent_gid: u32,
+    pub agent_home: PathBuf,
+    #[serde(default)]
+    pub pools: Vec<Pool>,
+}
+
+impl Registry {
+    pub fn load(p: &Path) -> Result<Registry> {
+        let r: Registry = serde_json::from_slice(&std::fs::read(p).with_context(|| format!("reading {}", p.display()))?)
+            .with_context(|| format!("{} is not a pool registry", p.display()))?;
+        if r.version != 1 {
+            bail!("{}: registry version {} (this launcher reads 1)", p.display(), r.version);
+        }
+        Ok(r)
+    }
+
+    /// Write it whole and owner-only (root's, 0600 from the first byte).
+    pub fn save(&self, p: &Path) -> Result<()> {
+        use std::io::Write;
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let tmp = p.with_extension("json.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let mut f = o.open(&tmp)?;
+        f.write_all(&serde_json::to_vec_pretty(self)?)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, p)?;
+        Ok(())
+    }
+
+    pub fn pool(&self, name: &str) -> Option<&Pool> {
+        self.pools.iter().find(|p| p.name == name)
+    }
+
+    /// Every slot of every pool, with its pool's name.
+    pub fn slots(&self) -> impl Iterator<Item = (&Pool, &Slot)> {
+        self.pools.iter().flat_map(|p| p.slots.iter().map(move |s| (p, s)))
+    }
+}
+
+/// A pool name (the manifest's `sandbox.host_session.pool`): `^[a-z][a-z0-9-]{0,31}$`.
+pub fn valid_pool_name(n: &str) -> bool {
+    let b = n.as_bytes();
+    !b.is_empty() && b.len() <= 32 && b[0].is_ascii_lowercase()
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// Where this helper keeps its registry, journal and socket: the system paths, or the test directory.
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub registry: PathBuf,
+    pub journal: PathBuf,
+    pub socket: PathBuf,
+    pub test: bool,
+}
+
+impl Paths {
+    pub fn from_env() -> Paths {
+        match std::env::var_os(TEST_DIR_ENV) {
+            Some(d) => {
+                let d = PathBuf::from(d);
+                Paths { registry: d.join("pools.json"), journal: d.join("journal.jsonl"), socket: d.join("h.sock"), test: true }
+            }
+            None => Paths { registry: REGISTRY.into(), journal: JOURNAL.into(), socket: SOCKET.into(), test: false },
+        }
+    }
+}
+
+/// `host-session-helper`, `host-session-exec`, `host-session-sweep`, `host-session-wipe`, `host-session-probe`,
+/// `host-session-pool`: the launcher's subcommands for host sessions. Returns the process's exit code.
+pub fn main(cmd: &str, rest: &[String]) -> Result<i32> {
+    match cmd {
+        "host-session-pool" => pool::main(rest),
+        #[cfg(unix)]
+        "host-session-helper" => helper::main(rest),
+        #[cfg(not(unix))]
+        "host-session-helper" => bail!("host sessions are not built for this platform"),
+        "host-session-exec" => exec::exec_main(rest),
+        "host-session-sweep" => exec::sweep_main(rest),
+        "host-session-wipe" => exec::wipe_main(rest),
+        "host-session-probe" => exec::probe_main(rest),
+        _ => bail!("unknown command {cmd}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_names_follow_the_manifest() {
+        for ok in ["macos-ci", "a", "vm2", "a-b-c"] {
+            assert!(valid_pool_name(ok), "{ok}");
+        }
+        for bad in ["", "Mac", "1ci", "ci_x", &"a".repeat(33), "ci/x", "-ci"] {
+            assert!(!valid_pool_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_registry_round_trips_owner_only() {
+        let t = tempfile::Builder::new().prefix("obhs-reg-").tempdir().unwrap();
+        let p = t.path().join("hs").join("pools.json");
+        let r = Registry { version: 1, agent_account: "_oarbank".into(), agent_uid: 499, agent_gid: 499,
+                           agent_home: "/Library/Application Support/Oarbank/agent".into(),
+                           pools: vec![Pool { name: "ci".into(), home_max_gb: 20.0, modules: vec!["ci".into()],
+                                              slots: vec![Slot { name: "obhs-ci-1".into(), uid: 601, gid: 601, home: "/Users/obhs-ci-1".into() }] }] };
+        r.save(&p).unwrap();
+        assert_eq!(Registry::load(&p).unwrap(), r);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::write(&p, br#"{"version": 2, "agent_account": "x", "agent_uid": 1, "agent_gid": 1, "agent_home": "/"}"#).unwrap();
+        assert!(Registry::load(&p).unwrap_err().to_string().contains("version 2"));
+    }
+}
