@@ -2,10 +2,15 @@
 //! the client). A job whose module is approved for containers gets an endpoint, the only IPC its sandbox allows: a unix
 //! socket, `OARBANK_BROKER=unix:/path`, or on Windows a named pipe, `OARBANK_BROKER=npipe://./pipe/<name>`, that only
 //! the agent's account and the module's AppContainer may open. One JSON request per connection, one JSON answer line.
-//! Ops: `container.run`, `container.pull`, `status`. Every run is validated against the module's approved images (its static `containers`, or
+//! Ops: `container.run`, `container.pull`, `host_session.run`, `status`. Every run is validated against the module's approved images (its static `containers`, or
 //! an image of one of its `container_sets` that the job lists, whose signature the agent verifies before pulling), its
 //! directories and its reservation (the GPU only for a job that reserved the agent's `gpu` pool), runs on the agent's own
 //! runtime with a fixed argument shape, and dies with the attempt.
+//!
+//! `host_session.run` (docs/design/host-sessions.md) runs a command in the attempt's host session: as the slot's account,
+//! through the root helper, never in this process. The broker validates the request (argv, cwd inside the work
+//! directory, env names, `share` entries inside the data directory) and streams the output into the work directory's
+//! `broker/hs-<n>.stdout|.stderr` and, with `stream: true`, onto the connection.
 
 use crate::container_runtime::{image_key, ContainerRuntime, Mount, RunResult, RunSpec};
 use crate::imageset::Verifier;
@@ -71,6 +76,46 @@ pub struct BrokerGrant {
     /// The attempt's reservation: every container is clamped to it.
     pub cpus: f64,
     pub mem_gb: f64,
+    /// The attempt's host session (docs/design/host-sessions.md): none, or its lease (an attempt that cannot get one
+    /// is released before its runner starts).
+    pub host_session: HostSession,
+}
+
+/// What `host_session.run` may use.
+#[derive(Debug, Clone, Default)]
+pub enum HostSession {
+    /// The module or stage asks for none.
+    #[default]
+    None,
+    /// The attempt's slot.
+    Leased { lease: Arc<crate::hostsession::Lease>, pool: String, network: String, accounts: i64 },
+}
+
+/// A runtime for a broker that serves only host sessions: every container request is refused.
+pub struct NoRuntime;
+
+impl ContainerRuntime for NoRuntime {
+    fn status(&self) -> Result<crate::container_runtime::RuntimeStatus, String> {
+        Err("this job runs no containers".into())
+    }
+    fn ensure_started(&self) -> Result<(), String> {
+        Err("this job runs no containers".into())
+    }
+    fn pull(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("this job runs no containers".into())
+    }
+    fn run(&self, _: &RunSpec, _: &AtomicBool) -> Result<RunResult, String> {
+        Err("this job runs no containers".into())
+    }
+    fn images(&self) -> Vec<String> {
+        vec![]
+    }
+    fn reap(&self) -> Vec<String> {
+        vec![]
+    }
+    fn remove_attempt(&self, _: i64) -> Vec<String> {
+        vec![]
+    }
 }
 
 /// A refused request: `{ok: false, error, detail}`.
@@ -392,8 +437,8 @@ async fn ready(sh: &Arc<Shared>, platform: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Answer one request.
-async fn handle(sh: &Arc<Shared>, req: &Value) -> Value {
+/// Answer one request; `stream` carries the lines a streamed `host_session.run` sends before its answer.
+async fn handle(sh: &Arc<Shared>, req: &Value, stream: Option<&tokio::sync::mpsc::UnboundedSender<Value>>) -> Value {
     if sh.closed.load(Ordering::SeqCst) {
         return cancelled();
     }
@@ -402,8 +447,171 @@ async fn handle(sh: &Arc<Shared>, req: &Value) -> Value {
         "status" => status(sh).await,
         "container.pull" => pull(sh, req).await.unwrap_or_else(|r| r.json()),
         "container.run" => run(sh, req).await.unwrap_or_else(|r| r.json()),
+        "host_session.run" => hs_run(sh, req, stream).await.unwrap_or_else(|r| r.json()),
         _ => Refusal::bad_request(format!("unknown op {}", req["op"])).json(),
     }
+}
+
+/// `host_session` in `status`: whether this attempt holds a slot, the pool's size here and its free slots now.
+fn hs_status(sh: &Shared) -> Value {
+    match &sh.scope.grant.host_session {
+        HostSession::None => json!({"available": false, "reason": "this job's stage reserves no host session"}),
+        HostSession::Leased { lease, pool, network, accounts } => {
+            let free = crate::hostsession::helper_status().ok().and_then(|s| s["pools"].as_array()?.iter()
+                .find(|p| p["name"] == pool.as_str()).and_then(|p| p["free"].as_i64()));
+            json!({"available": !lease.gone(), "pool": pool, "accounts": accounts, "free": free, "network": network,
+                   "account": lease.slot})
+        }
+    }
+}
+
+/// Validate a `host_session.run` request: (argv, cwd, env, timeout, stdin, the `share` entries resolved).
+#[allow(clippy::type_complexity)]
+pub fn hs_plan(req: &Value, s: &Scope) -> Result<(Vec<String>, PathBuf, serde_json::Map<String, Value>, f64, Option<String>, Vec<(String, PathBuf)>), Refusal> {
+    let argv: Vec<String> = match &req["argv"] {
+        Value::Array(a) if !a.is_empty() => a.iter().map(|x| match x {
+            Value::String(v) if !v.contains('\0') => Ok(v.clone()),
+            _ => Err(Refusal::bad_request("argv must be a non-empty list of strings")),
+        }).collect::<Result<_, _>>()?,
+        _ => return Err(Refusal::bad_request("argv must be a non-empty list of strings")),
+    };
+    let cwd_rel = opt_str(&req["cwd"], "cwd")?.unwrap_or_else(|| ".".into());
+    if cwd_rel != "." {
+        oarbank_core::portable::check_portable_path(&cwd_rel, true)
+            .map_err(|e| Refusal::new("bad_cwd", format!("cwd must be a PortablePath inside the work directory ({})", e.0)))?;
+    }
+    let cwd = resolve_existing(&s.work, &cwd_rel).ok().filter(|p| p.starts_with(&s.work) && p.is_dir())
+        .ok_or_else(|| Refusal::new("bad_cwd", format!("cwd {cwd_rel:?} is not a directory inside the work directory")))?;
+    let env = match &req["env"] {
+        Value::Null => serde_json::Map::new(),
+        Value::Object(o) => {
+            for (k, v) in o {
+                let name_ok = !k.is_empty() && k.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !name_ok || !v.as_str().is_some_and(|v| !v.contains('\0')) {
+                    return Err(Refusal::bad_request(format!("env {k:?} must be a name like PATH or my_var with a string value")));
+                }
+            }
+            o.clone()
+        }
+        _ => return Err(Refusal::bad_request("env must be an object of strings")),
+    };
+    let timeout = opt_num(&req["timeout_s"], "timeout_s")?.unwrap_or(DEFAULT_TIMEOUT_S);
+    if timeout <= 0.0 {
+        return Err(Refusal::bad_request("timeout_s must be positive"));
+    }
+    let stdin = opt_str(&req["stdin"], "stdin")?;
+    if stdin.as_ref().is_some_and(|x| x.len() > MAX_REQUEST / 2) {
+        return Err(Refusal::bad_request("stdin is at most 512 KiB"));
+    }
+    let mut shares = vec![];
+    match &req["share"] {
+        Value::Null => {}
+        Value::Array(a) => {
+            for x in a {
+                let src = x.as_str().filter(|v| v.starts_with("data:")).ok_or_else(|| Refusal::new("bad_share",
+                    format!("share entries are data:<PortablePath> inside the module's data directory, got {x}")))?;
+                let p = resolve_mount_source(src, s).map_err(|r| Refusal::new("bad_share", r.detail))?;
+                if !p.is_dir() {
+                    return Err(Refusal::new("bad_share", format!("share {src:?} is not a directory")));
+                }
+                shares.push((src.to_string(), p));
+            }
+        }
+        _ => return Err(Refusal::new("bad_share", "share must be a list of data:<path> strings")),
+    }
+    Ok((argv, cwd, env, timeout, stdin, shares))
+}
+
+/// Run one command in the attempt's host session (docs/design/host-sessions.md, "The broker verb").
+async fn hs_run(sh: &Arc<Shared>, req: &Value, stream: Option<&tokio::sync::mpsc::UnboundedSender<Value>>) -> Result<Value, Refusal> {
+    let (lease, pool) = match &sh.scope.grant.host_session {
+        HostSession::Leased { lease, pool, .. } => (lease.clone(), pool.clone()),
+        HostSession::None => return Err(Refusal::new(
+            if crate::hostsession::platform_support(true).is_err() { "host_session_unsupported" } else { "host_session_not_granted" },
+            "this job holds no host session: its module requests [sandbox].host_session and its stage reserves the host_session pool, \
+             on a node the owner assigned it to (macOS)")),
+    };
+    let (argv, cwd, env, timeout, stdin, shares) = hs_plan(req, &sh.scope)?;
+    let mut shared = serde_json::Map::new();
+    for (src, p) in shares {
+        let got = lease.share(&p).await.map_err(|(c, d)| Refusal::new(if c == "bad_share" { "bad_share" } else { "host_session_unavailable" }, d))?;
+        shared.insert(src, json!(got));
+    }
+    let _gate = sh.gate.lock().await;
+    if sh.closed.load(Ordering::SeqCst) {
+        return Ok(cancelled());
+    }
+    let (n, mut out, mut err) = hs_outputs(sh).map_err(|e| Refusal::bad_request(format!("cannot create the output files in broker/: {e}")))?;
+    let mut run = json!({"argv": argv, "cwd": cwd, "env": env, "timeout_s": timeout});
+    if let Some(i) = &stdin {
+        use base64::Engine;
+        run["stdin_b64"] = json!(base64::engine::general_purpose::STANDARD.encode(i.as_bytes()));
+    }
+    let t0 = Instant::now();
+    let mut events = lease.run(run);
+    let (mut pid, mut end) = (Value::Null, None);
+    while let Some(ev) = events.recv().await {
+        match ev["event"].as_str() {
+            Some("started") => {
+                pid = ev["pid"].clone();
+                if let Some(s) = stream {
+                    let _ = s.send(json!({"event": "started", "pid": pid, "account": lease.slot}));
+                }
+            }
+            Some("out") => {
+                use base64::Engine;
+                use std::io::Write;
+                let data = base64::engine::general_purpose::STANDARD.decode(ev["b64"].as_str().unwrap_or("")).unwrap_or_default();
+                let is_err = ev["fd"] == 2;
+                let _ = if is_err { err.write_all(&data) } else { out.write_all(&data) };
+                if let Some(s) = stream {
+                    let _ = s.send(json!({"event": "output", "stream": if is_err { "stderr" } else { "stdout" },
+                                          "text": String::from_utf8_lossy(&data)}));
+                }
+            }
+            Some("exit") => {
+                end = Some(ev);
+                break;
+            }
+            Some("lost") => break,
+            Some(_) => {}
+            None => {
+                // the helper refused the run
+                return Err(Refusal::new(if ev["error"] == "bad_request" { "bad_request" } else { "host_session_unavailable" },
+                                        ev["detail"].as_str().unwrap_or("the helper refused the command").to_string()));
+            }
+        }
+    }
+    let Some(end) = end else {
+        return Err(Refusal::new(if sh.closed.load(Ordering::SeqCst) { "cancelled" } else { "host_session_unavailable" },
+                                format!("the host session of pool {pool} ended before the command did")));
+    };
+    let dur = t0.elapsed().as_secs_f64();
+    Ok(json!({"ok": true, "exit_code": end["exit_code"], "signal": end["signal"], "timed_out": end["timed_out"].as_bool() == Some(true),
+              "pid": pid, "account": lease.slot, "duration_s": (dur * 1000.0).round() / 1000.0,
+              "stdout_path": format!("broker/hs-{n}.stdout"), "stderr_path": format!("broker/hs-{n}.stderr"),
+              "stdout_tail": tail(Some(&out)), "stderr_tail": tail(Some(&err)), "shared": shared}))
+}
+
+/// `broker/hs-<n>.stdout|.stderr`, created by the agent itself (as for `container.run`).
+fn hs_outputs(sh: &Shared) -> std::io::Result<(u64, std::fs::File, std::fs::File)> {
+    let dir = sh.scope.work.join("broker");
+    for _ in 0..1000 {
+        let n = sh.counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let open = |name: String| std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(dir.join(name));
+        let out = match open(format!("hs-{n}.stdout")) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        match open(format!("hs-{n}.stderr")) {
+            Ok(err) => return Ok((n, out, err)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("no free output name"))
 }
 
 /// The set image's signature (or index membership), checked before anything is pulled.
@@ -430,7 +638,8 @@ async fn status(sh: &Arc<Shared>) -> Value {
         (running, images)
     }).await;
     match r {
-        Ok((running, images)) => json!({"ok": true, "running": running, "images": images, "gpus": gpus}),
+        Ok((running, images)) => json!({"ok": true, "running": running, "images": images, "gpus": gpus,
+                                        "host_session": hs_status(sh)}),
         Err(r) => r.json(),
     }
 }
@@ -612,9 +821,34 @@ async fn serve<C: AsyncRead + AsyncWrite + Unpin>(mut c: C, sh: Arc<Shared>) {
     };
     let _ = tokio::time::timeout(Duration::from_secs(30), read).await;
     let line = buf.split(|b| *b == b'\n').next().unwrap_or(&[]);
-    let resp = match serde_json::from_slice::<Value>(line) {
-        Ok(req) if req.is_object() => handle(&sh, &req).await,
-        _ => Refusal::bad_request("one JSON object per line").json(),
+    let req = serde_json::from_slice::<Value>(line).ok().filter(|r| r.is_object());
+    let streamed = req.as_ref().is_some_and(|r| r["op"] == "host_session.run" && r["stream"] == true);
+    let resp = match (req, streamed) {
+        (Some(req), true) => {
+            // the run's events go out as they come, then the answer
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+            let work = handle(&sh, &req, Some(&tx));
+            tokio::pin!(work);
+            loop {
+                tokio::select! {
+                    r = &mut work => {
+                        while let Ok(ev) = rx.try_recv() {
+                            let mut b = serde_json::to_vec(&ev).unwrap_or_default();
+                            b.push(b'\n');
+                            let _ = c.write_all(&b).await;
+                        }
+                        break r;
+                    }
+                    Some(ev) = rx.recv() => {
+                        let mut b = serde_json::to_vec(&ev).unwrap_or_default();
+                        b.push(b'\n');
+                        let _ = c.write_all(&b).await;
+                    }
+                }
+            }
+        }
+        (Some(req), false) => handle(&sh, &req, None).await,
+        (None, _) => Refusal::bad_request("one JSON object per line").json(),
     };
     let mut out = serde_json::to_vec(&resp).unwrap_or_default();
     out.push(b'\n');
@@ -807,6 +1041,7 @@ mod tests {
             attempt_id: 42, module: "toy".into(), approved_images: vec![(IMAGE.into(), "linux/amd64".into())],
             sets: vec![], job_images: vec![], gpu: false,
             workdir: base.join("work"), module_data: base.join("data"), network_granted: egress, cpus: 4.0, mem_gb: 8.0,
+            host_session: HostSession::None,
             #[cfg(windows)]
             sandbox_id: "dev.test.toy".into(),
         }
@@ -1201,7 +1436,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(rt.with(|s| s.removed.clone()), [42]);
-        assert_eq!(handle(&sh, &json!({"op": "status"})).await["error"], "cancelled");
+        assert_eq!(handle(&sh, &json!({"op": "status"}), None).await["error"], "cancelled");
     }
 
     /// Many clients at once, each closing as soon as its answer is read while the broker closes its end: on Windows the
@@ -1724,5 +1959,157 @@ print(json.dumps(out))
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         crate::container_runtime::tests::remove_private_engine(&cli, &engine_home);
+    }
+}
+
+/// `host_session.run` through a real broker and a real lease, against a fake helper (docs/design/host-sessions.md).
+#[cfg(all(test, unix))]
+mod hs_tests {
+    use super::*;
+    use std::io::{BufRead, Write};
+
+    /// A helper that leases one slot and answers like the real one: a run's events, shares, usage.
+    fn fake_helper(dir: &Path) -> PathBuf {
+        let sock = dir.join("h.sock");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut w = s.try_clone().unwrap();
+            let mut send = move |v: Value| {
+                let mut b = serde_json::to_vec(&v).unwrap();
+                b.push(b'\n');
+                let _ = w.write_all(&b);
+            };
+            for line in std::io::BufReader::new(s).lines() {
+                let Ok(line) = line else { break };
+                let v: Value = serde_json::from_str(&line).unwrap();
+                match v["op"].as_str().unwrap() {
+                    "acquire" => {
+                        assert_eq!((v["pool"].as_str(), v["network"].as_str()), (Some("macos-ci"), Some("none")));
+                        send(json!({"ok": true, "re": "acquire", "slot": "obhs-macos-ci-1", "uid": 0, "home": "/Users/x"}));
+                    }
+                    "run" => {
+                        let id = v["id"].clone();
+                        let argv = v["argv"].clone();
+                        let stdin = v["stdin_b64"].as_str().unwrap_or("").to_string();
+                        send(json!({"event": "started", "id": id, "pid": 4242, "account": "obhs-macos-ci-1"}));
+                        use base64::Engine;
+                        let text = format!("{} {}\n", argv[0].as_str().unwrap(), stdin);
+                        send(json!({"event": "out", "id": id, "fd": 1, "b64": base64::engine::general_purpose::STANDARD.encode(text)}));
+                        send(json!({"event": "out", "id": id, "fd": 2, "b64": base64::engine::general_purpose::STANDARD.encode("warn\n")}));
+                        send(json!({"event": "exit", "id": id, "exit_code": 3, "signal": null, "timed_out": false}));
+                    }
+                    "share" => send(json!({"ok": true, "re": "share", "path": v["path"]})),
+                    "usage" => send(json!({"ok": true, "re": "usage", "pids": [4242], "footprint_bytes": 2e9, "cpu_s": 1.5})),
+                    "release" => break,
+                    _ => {}
+                }
+            }
+        });
+        sock
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_command_runs_in_the_lease_its_output_lands_in_the_work_directory_and_streams() {
+        let t = tempfile::Builder::new().prefix("obk-").tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("work/src")).unwrap();
+        std::fs::create_dir_all(t.path().join("data")).unwrap();
+        let sock = fake_helper(t.path());
+        let want = crate::hostsession::Want { pool: "macos-ci", module: "ci", attempt: 9, network: "none", proxy_port: None,
+                                              work: &t.path().join("work"), data: &t.path().join("data") };
+        let lease = crate::hostsession::Lease::acquire_at(&sock, want).await.unwrap();
+        assert_eq!(lease.slot, "obhs-macos-ci-1");
+        let grant = BrokerGrant { attempt_id: 9, module: "ci".into(), approved_images: vec![], sets: vec![], job_images: vec![],
+                                  gpu: false, workdir: t.path().join("work"), module_data: t.path().join("data"), network_granted: false,
+                                  cpus: 1.0, mem_gb: 1.0,
+                                  host_session: HostSession::Leased { lease: lease.clone(), pool: "macos-ci".into(), network: "none".into(), accounts: 2 } };
+        let b = Broker::start(t.path().join("b.sock"), grant, Arc::new(NoRuntime), Arc::new(Verifier::new(t.path().join("sets.json")).unwrap()))
+            .await.unwrap();
+        let ep = b.endpoint();
+        let path = ep.strip_prefix("unix:").unwrap().to_string();
+        // a plain run: the answer only
+        let mut c = tokio::net::UnixStream::connect(&path).await.unwrap();
+        c.write_all(br#"{"op": "host_session.run", "argv": ["xcrun", "simctl", "list"], "cwd": "src", "stdin": "fed", "share": ["data:mirrors"], "env": {"CI": "1"}}
+"#).await.unwrap();
+        let mut buf = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut c, &mut buf).await.unwrap();
+        let v: Value = serde_json::from_str(buf.trim()).unwrap();
+        assert_eq!((v["ok"].as_bool(), v["exit_code"].as_i64(), v["timed_out"].as_bool(), v["pid"].as_i64()), (Some(true), Some(3), Some(false), Some(4242)), "{v}");
+        assert_eq!(v["stdout_tail"], "xcrun ZmVk\n");
+        assert_eq!(std::fs::read_to_string(t.path().join("work").join(v["stdout_path"].as_str().unwrap())).unwrap(), "xcrun ZmVk\n");
+        assert_eq!(v["stderr_tail"], "warn\n");
+        assert!(t.path().join("data/mirrors").is_dir() && v["shared"]["data:mirrors"].as_str().unwrap().ends_with("data/mirrors"));
+        // a streamed run: started, output lines, then the answer
+        let mut c = tokio::net::UnixStream::connect(&path).await.unwrap();
+        c.write_all(br#"{"op": "host_session.run", "argv": ["/usr/bin/true"], "stream": true}
+"#).await.unwrap();
+        let mut buf = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut c, &mut buf).await.unwrap();
+        let lines: Vec<Value> = buf.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines[0]["event"], "started");
+        assert!(lines.iter().any(|l| l["event"] == "output" && l["stream"] == "stderr" && l["text"] == "warn\n"));
+        assert_eq!(lines.last().unwrap()["ok"], true);
+        // status reports the session
+        let mut c = tokio::net::UnixStream::connect(&path).await.unwrap();
+        c.write_all(b"{\"op\": \"status\"}\n").await.unwrap();
+        let mut buf = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut c, &mut buf).await.unwrap();
+        let st: Value = serde_json::from_str(buf.trim()).unwrap();
+        assert_eq!((st["running"].as_bool(), st["host_session"]["available"].as_bool(), st["host_session"]["accounts"].as_i64(),
+                    st["host_session"]["account"].as_str()), (Some(false), Some(true), Some(2), Some("obhs-macos-ci-1")), "{st}");
+        // the usage poll reaches the lease within its first tick
+        let until = Instant::now() + Duration::from_secs(10);
+        while lease.usage().pids.is_empty() {
+            assert!(Instant::now() < until, "no usage");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(lease.usage().footprint_gb, 2.0);
+        drop(b);
+        lease.release();
+    }
+
+    #[test]
+    fn requests_are_validated_before_anything_reaches_the_helper() {
+        let t = tempfile::Builder::new().prefix("obk-").tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("work/src")).unwrap();
+        std::fs::create_dir_all(t.path().join("data")).unwrap();
+        std::fs::write(t.path().join("outside"), b"x").unwrap();
+        std::os::unix::fs::symlink(t.path(), t.path().join("work/up")).unwrap();
+        let g = BrokerGrant { attempt_id: 1, module: "ci".into(), approved_images: vec![], sets: vec![], job_images: vec![], gpu: false,
+                              workdir: t.path().join("work"), module_data: t.path().join("data"), network_granted: false, cpus: 1.0,
+                              mem_gb: 1.0, host_session: HostSession::None };
+        let s = Scope::new(g).unwrap();
+        let code = |r: Value| hs_plan(&r, &s).err().map(|e| e.code);
+        assert_eq!(code(json!({"argv": ["make"]})), None);
+        assert_eq!(code(json!({"argv": []})).as_deref(), Some("bad_request"));
+        assert_eq!(code(json!({"argv": "make"})).as_deref(), Some("bad_request"));
+        assert_eq!(code(json!({"argv": ["make"], "cwd": "../x"})).as_deref(), Some("bad_cwd"));
+        assert_eq!(code(json!({"argv": ["make"], "cwd": "up"})).as_deref(), Some("bad_cwd"), "a link out of the work directory");
+        assert_eq!(code(json!({"argv": ["make"], "cwd": "missing"})).as_deref(), Some("bad_cwd"));
+        assert_eq!(code(json!({"argv": ["make"], "env": {"A-B": "1"}})).as_deref(), Some("bad_request"));
+        assert_eq!(code(json!({"argv": ["make"], "env": {"A": 1}})).as_deref(), Some("bad_request"));
+        assert_eq!(code(json!({"argv": ["make"], "share": ["cache"]})).as_deref(), Some("bad_share"));
+        assert_eq!(code(json!({"argv": ["make"], "share": ["data:../x"]})).as_deref(), Some("bad_share"));
+        assert_eq!(code(json!({"argv": ["make"], "timeout_s": 0})).as_deref(), Some("bad_request"));
+        let (_, cwd, _, _, _, shares) = hs_plan(&json!({"argv": ["make"], "cwd": "src", "share": ["data:cargo/registry"]}), &s).unwrap();
+        assert!(cwd.ends_with("work/src") && shares[0].1.ends_with("data/cargo/registry") && shares[0].1.is_dir());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_without_a_session_is_refused_with_why() {
+        let t = tempfile::Builder::new().prefix("obk-").tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("work")).unwrap();
+        let g = BrokerGrant { attempt_id: 1, module: "ci".into(), approved_images: vec![], sets: vec![], job_images: vec![], gpu: false,
+                              workdir: t.path().join("work"), module_data: t.path().join("data"), network_granted: false, cpus: 1.0,
+                              mem_gb: 1.0, host_session: HostSession::None };
+        let b = Broker::start(t.path().join("b.sock"), g, Arc::new(NoRuntime), Arc::new(Verifier::new(t.path().join("s.json")).unwrap()))
+            .await.unwrap();
+        let mut c = tokio::net::UnixStream::connect(b.endpoint().strip_prefix("unix:").unwrap()).await.unwrap();
+        c.write_all(b"{\"op\": \"host_session.run\", \"argv\": [\"true\"]}\n").await.unwrap();
+        let mut buf = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut c, &mut buf).await.unwrap();
+        let v: Value = serde_json::from_str(buf.trim()).unwrap();
+        let want = if cfg!(target_os = "macos") { "host_session_not_granted" } else { "host_session_unsupported" };
+        assert_eq!(v["error"], want, "{v}");
     }
 }

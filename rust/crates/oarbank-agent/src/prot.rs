@@ -201,6 +201,9 @@ impl Protection {
                     }
                     pids.extend(members.iter().copied());
                 }
+                if let Some(l) = &j.host_session {
+                    pids.extend(l.pids());                   // fleet work, never the owner's programs (D69)
+                }
                 let mut v = P::FleetJobView::new(j.attempt_id, j.pgid, j.usage.footprint_gb, j.started_at, j.mem_gb);
                 v.pids = members;                       // whose GPU time the duty governor checks (D50)
                 // paused by a freeze, or at its safe points through control.json
@@ -304,6 +307,9 @@ impl Protection {
             let lower = r.lowered.contains(aid);
             if lower != self.lowered.contains(aid) {
                 let _ = self.registry.set_background(pg, lower, if lower { "PROTECTION_LOWER" } else { "PROTECTION_RESTORE" });
+                if let Some(l) = &j.host_session {
+                    l.lower(lower);                         // the session's processes are the attempt's (D69)
+                }
                 if lower { self.lowered.insert(*aid); } else { self.lowered.remove(aid); }
             }
             // a fast pause newer than this tick's reading of the sources: this tick did not see its phase
@@ -329,6 +335,9 @@ impl Protection {
                 fast.remove(aid);
             }
             if pause != (frozen.contains(aid) || j.pause) {
+                if let Some(l) = &j.host_session {
+                    l.pause(pause);                         // stopped and continued with the attempt, whatever its runner does
+                }
                 if freeze {
                     let sig = if pause { P::Signal::Stop } else { P::Signal::Cont };
                     let why = match (pause, by_rule, was_site) {
@@ -637,7 +646,7 @@ mod caps_tests {
         for &(aid, started_at) in jobs {
             t.lock().unwrap().insert(aid, JobState { attempt_id: aid, module: "m".into(), phase: "running".into(), cpu: 1.0, mem_gb: 1.0, gpu: false,
                 pgid: None, stop: None, pause: false, usage: Default::default(), log_bytes: 0, started_at, caps: vec![],
-                bandwidth: None, threads: None, gpu_duty: None, needs: vec![], wake: Default::default(), stop_by: None });
+                bandwidth: None, threads: None, gpu_duty: None, needs: vec![], wake: Default::default(), stop_by: None, host_session: None });
         }
         t
     }
@@ -819,7 +828,7 @@ mod e2e {
         JobState { attempt_id: aid, module: "m".into(), phase: "running".into(), cpu: 1.0, mem_gb: 0.1, gpu: false, pgid: Some(pgid), stop: None,
                    pause: false, usage: Default::default(), log_bytes: 0, started_at: crate::doctor::now(),
                    caps: caps.iter().map(|c| c.to_string()).collect(), bandwidth: None, threads: None, gpu_duty: None, needs: vec![],
-                   wake: Default::default(), stop_by: None }
+                   wake: Default::default(), stop_by: None, host_session: None }
     }
 
     /// Helpers run the installed package's binary: its version is the one they should report, not a channel build's.

@@ -102,6 +102,8 @@ pub struct Agent {
     /// Capabilities services and probes provide; a change re-runs the doctors (modules' `requires`).
     services_caps: Vec<String>,
     rerun_doctors: bool,
+    /// The host-session helper's last status (hostsession.rs) and when it was asked: asked every 10 s.
+    host_session: Option<(std::time::Instant, Result<Value, String>)>,
     /// The GPU APIs this node provides, from the latest probe (gpuapi.rs): `{host, containers, evidence}`.
     gpu_apis: Value,
     pub coord_install: crate::coordinstall::CoordInstall,
@@ -202,6 +204,7 @@ impl Agent {
                    services: None, services_seen: Default::default(), services_caps: vec![], gpu_apis: Value::Null,
                    folders: crate::folders::Folders::load(&layout.state().join("folders.json")),
             rerun_doctors: true,                 // a release installed before a restart: its doctors run again before any claim
+            host_session: None,
             services_halted: false, coord_install: Default::default(), status: Default::default(), layout,
             tools: Value::Null, tool_pins: json!({}), detect_due: true, detected: None, settings_report: Value::Null,
             settings_base: initial_directives(), managed: Default::default(), managed_by: None, managed_read: None,
@@ -1543,6 +1546,7 @@ impl Agent {
                 self.rerun_doctors = true;
             }
         }
+        self.host_sessions(&mut pools);
         let (mut reserved, mut running) = (0.0, vec![]);
         if let Some(svc) = self.services.clone() {
             let (need, live) = self.service_demand();
@@ -1710,7 +1714,8 @@ impl Agent {
                                        table: self.table.clone(), registry: self.prot.as_ref().map(|p| p.registry.clone()),
                                        containers: self.container_runtime(),
                                        images: self.image_verifier().map_err(io_err)?,
-                                       services: self.services.clone(), folders: self.folders.clone() });
+                                       services: self.services.clone(), folders: self.folders.clone(),
+                                       system_install: self.session_hub });
         for g in &grants {
             let aid = g["attempt_id"].as_i64().unwrap_or(0);
             let res = &g["spec"]["resources"];
@@ -1726,7 +1731,7 @@ impl Agent {
                 usage: Default::default(), log_bytes: 0, started_at: doctor::now(),
                 caps: runner["capabilities"].as_array().cloned().unwrap_or_default().iter().filter_map(|c| c.as_str().map(str::to_string)).collect(),
                 bandwidth: runner["bandwidth_class"].as_str().map(str::to_string), threads: None, gpu_duty: None,
-                needs, wake: Default::default(), stop_by: None });
+                needs, wake: Default::default(), stop_by: None, host_session: None });
             if res["network"].as_str() == Some("heavy") {
                 crate::uplink::global().mark_heavy(aid);              // paused with its site (docs/design/sites.md)
             }
@@ -2047,6 +2052,38 @@ fn runtime_name() -> String {
     #[cfg(target_os = "linux")]
     let name = crate::container_runtime::runtime_name().unwrap_or_else(|| "engine".into());
     name
+}
+
+impl Agent {
+    /// Host sessions (docs/design/host-sessions.md): the helper's status every 10 s, the `host_session:<pool>` pools
+    /// (none while the `host_sessions` setting is off), the facts the coordinator places by (a change sends them again)
+    /// and the status document's line for `oarbank-node doctor`.
+    fn host_sessions(&mut self, pools: &mut std::collections::BTreeMap<String, i64>) {
+        let stale = self.host_session.as_ref().is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(10));
+        if stale && crate::hostsession::platform_support(self.session_hub).is_ok() {
+            self.host_session = Some((std::time::Instant::now(), crate::hostsession::helper_status()));
+        }
+        let st = self.host_session.as_ref().map(|(_, s)| s.clone()).unwrap_or_else(|| Err("absent".into()));
+        let enabled = self.directives["policy"]["host_sessions"].as_bool() != Some(false);
+        for (k, v) in crate::hostsession::pools(enabled, &st) {
+            pools.insert(k, v);
+        }
+        let assigned: Vec<String> = self.folders.host_sessions.keys().cloned().collect();
+        let f = crate::hostsession::facts(self.session_hub, &st, &assigned);
+        if !self.facts.is_null() && self.facts["host_session"] != f {
+            let first = self.facts.get("host_session").is_none();
+            self.facts["host_session"] = f.clone();
+            if !first || f["supported"] == true {
+                self.need_hello = true;
+            }
+        }
+        let mut line = f;
+        if let Ok(s) = &st {
+            line["pools"] = s["pools"].clone();            // with the free and leased counts, for the doctor
+        }
+        line["enabled"] = json!(enabled);
+        self.status.put("host_session", line);
+    }
 }
 
 /// The agent's own pools from its container runtimes: `containers` while the runtime can run containers (one that is not

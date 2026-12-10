@@ -25,6 +25,7 @@ mod folders;
 mod fsutil;
 mod gpuapi;
 mod host;
+mod hostsession;
 mod identity;
 mod imageset;
 mod jobs;
