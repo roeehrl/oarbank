@@ -525,6 +525,7 @@ def job_page(r, jid: int, attempt_log_dir) -> dict | None:
         full = jl(x["result_json"], {}) or {}
         x["fields"], x["prov"], x["mode"] = jl(x["fields_json"], {}) or {}, full.get("provenance") or {}, full.get("effective_mode") or {}
     j["labels"] = jl(j["labels_json"], {}) or {}
+    j["run_to_completion"], j["exclusive"] = stage_rtc(r, j, atts)
     logs = {}
     for a in atts[-3:]:
         p = attempt_log_dir / f"{a['attempt_id']}.log"
@@ -534,6 +535,21 @@ def job_page(r, jid: int, attempt_log_dir) -> dict | None:
     history = r.q("SELECT * FROM audit WHERE target_type='job' AND target_id=? ORDER BY event_id DESC LIMIT 30", (str(jid),))
     return {"j": j, "spec": jl(j["spec_json"], {}), "attempts": atts, "results": res, "logs": logs, "events": events,
             "history": history, "waterfall": waterfall(r, j, atts), "checkpoint": d["checkpoint"], "failure": d["failure"]}
+
+
+def stage_rtc(r, j: dict, atts: list) -> tuple[bool, str | None]:
+    """(run_to_completion, exclusive) of the job's stage (D71), from the manifest of the version its last attempt ran, else
+    the module's current version."""
+    from oarbank_sdk import manifest as mf
+    ver = (atts[-1].get("module_version") if atts else None) or (r.one("SELECT current FROM module_channels WHERE name=?",
+                                                                       (j["module"],)) or {}).get("current")
+    row = r.one("SELECT manifest_json FROM modules WHERE name=? AND version=?", (j["module"], ver)) if ver else None
+    try:
+        man = mf.Manifest.model_validate(json.loads(row["manifest_json"])) if row else None
+    except Exception:
+        return False, None
+    st = man and next((s for s in man.stages if s.name == (j.get("stage") or man.default_stage())), None)
+    return (True, st.exclusive) if st is not None and st.run_to_completion else (False, None)
 
 
 SEGMENT_CLASS = {"queued": "seg-q", "staging": "seg-s", "finalizing": "seg-f", "evaluating": "seg-e"}
@@ -925,7 +941,8 @@ def module_store(r) -> dict:
                                       r.home / row.pop("path"))
         except Exception:
             req = {}
-        row["sandbox"] = {"requests": modsandbox.describe(req) if req else "", "highest": modsandbox.highest_trust(req),
+        row["sandbox"] = {"requests": modsandbox.describe(req) if req else "", "full_trust": modsandbox.full_trust(req),
+                          "highest": modsandbox.highest_trust(req),
                           "approved": not req or grants.get((row["name"], row["version"])) == modsandbox.digest(req)}
     digest_of = {(i["name"], i["version"]): i["content_digest"] for i in inst}
     chans = {c["name"]: {**c, "canary_nodes": jl(c["canary_nodes_json"], []) or []} for c in r.q("SELECT * FROM module_channels")}

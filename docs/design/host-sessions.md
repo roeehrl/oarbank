@@ -73,10 +73,15 @@ else is confined.
     can only come from the local rule, so the mode is enforced; anything else (a timeout, `ENETUNREACH`, pf refusing to
     load) and the node reports that mode unenforced, and a stage asking for it waits with
     `HOST_SESSION_NETWORK_UNENFORCED` instead of running open. Never silently open.
-  - `open` is a **separately approved open-network grant**: the approval's request carries `network_open: ["host_session"]`
-    and reads "OPEN NETWORK (any address, not filtered by the agent) for: host sessions". The sibling change that adds
-    open networking to containers (`[sandbox].containers.network = "open"`) uses the same request key, adding
-    `"containers"` to the list, so one family covers every surface and each surface is named in the approval.
+  - `open` is the **open network grant** of [open-network.md](open-network.md) (D70), one family for every surface:
+    the approval's request key `network_open` lists `host_session` (beside `containers`, which a module asks for with
+    `[sandbox.net] open = ["containers"]`; `modsandbox.open_scopes` reads both), one approval line reads "OPEN NETWORK
+    (any address, not filtered by the agent) for: …", and the Modules page shows `full trust: open:host_session`.
+    The same owner controls stop it: the kill switch `network.disable_open` / `network.resume_open` (heartbeat
+    `open_network_disabled`) and the `open_network` setting, which a managed policy may force off. While open network
+    is off a node is not given an open session (`HOST_SESSION_OPEN_NETWORK_OFF`), the agent refuses to lease one, and an
+    open session already running is ended as a container with open network is: the agent kills every process of the
+    slot through the helper, and its command (and any later one) answers `network_disabled`.
   - Disclosed limits (the approval and the owner page say them): pf attributes only TCP and UDP sockets to users, so an
     account's unprivileged ICMP (`ping`) is not filtered; a virtual machine the account starts (Virtualization
     framework NAT) sends from the host's own network stack, not the account's sockets, so a VM's traffic is not filtered
@@ -121,9 +126,11 @@ else is confined.
   (and the memory guard) and its accounting. Pause, resume and lowering reach them through the helper: it stops and
   continues every process of the uid (`kill(-1, SIGSTOP|SIGCONT)` at the uid, as in D67) and lowers them
   (`setpriority(PRIO_USER, uid, 20)` and background QoS per process). Eviction, a memory-guard preemption, a cap or a
-  site hold releases the attempt, which cleans the slot. A `run_to_completion` stage is never paused or evicted by
-  protection; its host session follows its runner. GPU duty (D50) does not apply: a host session is not a cooperative
-  GPU unit.
+  site hold releases the attempt, which cleans the slot. A run-to-completion stage (D71) is never paused, lowered or
+  throttled: whatever would do it releases the attempt instead (`preempt_rtc`, charged to nobody), so its host
+  session is never stopped or lowered either (the agent forwards a pause or a lowering only for an attempt that is not
+  `JobState.rtc`) and ends, cleaned, with the released attempt. GPU duty (D50) does not apply: a host session is not a
+  cooperative GPU unit.
 
 ## The manifest (SDK)
 
@@ -226,7 +233,7 @@ free now is never a fact: the coordinator counts the attempts that hold one. `oa
 
 ## The coordinator
 
-- `modsandbox.requests` carries `host_session: {pool, network}` and, for `open`, `network_open: ["host_session"]`;
+- `modsandbox.requests` carries `host_session: {pool, network}` and, for `open`, `host_session` in D70's `network_open`;
   `describe` reads "HIGHEST TRUST: runs commands OUTSIDE the sandbox as a local account of pool <pool> on nodes the owner
   assigns (network: …)". The console marks such a version with a **highest trust** chip, and the approval's impact
   preview has `host_session` and `trust: "highest"`.
@@ -237,7 +244,8 @@ free now is never a fact: the coordinator counts the attempts that hold one. `oa
   setting is off), `HOST_SESSION_NOT_ASSIGNED` (no statement entry for the module and pool, or not yet applied),
   `HOST_SESSION_UNSUPPORTED` (the node reports none: another OS, a personal install, an agent before 2.12),
   `HOST_SESSION_POOL_MISSING` (no such pool on the node, or the helper is not running),
-  `HOST_SESSION_NETWORK_UNENFORCED`, then `HOST_SESSION_BUSY` (every slot is held: the job waits). Explain shows each.
+  `HOST_SESSION_NETWORK_UNENFORCED`, `HOST_SESSION_OPEN_NETWORK_OFF` (an open session while D70's kill switch or the
+  `open_network` setting is off), then `HOST_SESSION_BUSY` (every slot is held: the job waits). Explain shows each.
 - An attempt the agent cannot give a slot (a race with cleaning, a helper that stopped) is released with
   `host_session_unavailable` (`HOST_SESSION_UNAVAILABLE`, requeued, charged to nobody).
 - Operations `hostsessions.assign` and `hostsessions.unassign`; CLI `oarbank host-session assign|unassign|list`; the

@@ -34,6 +34,7 @@ mod keys;
 mod listeners;
 mod moves;
 mod nodeupdate;
+mod opennet;
 mod outbox;
 mod paths;
 mod policy;

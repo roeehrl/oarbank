@@ -69,7 +69,11 @@ pub struct BrokerGrant {
     pub gpu: bool,
     pub workdir: PathBuf,
     pub module_data: PathBuf,
+    /// The module version's approved `[sandbox.net] open` lists `containers` (D70): its containers may ask for open
+    /// network. `net.mode` never grants it.
     pub network_granted: bool,
+    /// The node's open network switch (opennet.rs): off while the owner's kill switch or `open_network` setting is.
+    pub open_network: Arc<AtomicBool>,
     /// The module's sandbox identity (its `module_id`): on Windows the AppContainer whose SID may open the pipe.
     #[cfg(windows)]
     pub sandbox_id: String,
@@ -319,7 +323,12 @@ pub fn plan<'a>(req: &Value, s: &'a Scope) -> Result<(RunSpec, Option<&'a Contai
     }
     let network = opt_bool(&req["network"], "network", "bad_request")?;
     if network && !g.network_granted {
-        return Err(Refusal::new("network_not_granted", "this module is not approved for network egress"));
+        return Err(Refusal::new("network_not_granted", "this module's containers have no network: it is not approved for \
+            open container networking ([sandbox.net] open = [\"containers\"], a full-trust grant); its net.mode covers \
+            its own processes only"));
+    }
+    if network && !g.open_network.load(Ordering::SeqCst) {
+        return Err(network_disabled());
     }
     let mut mounts = Vec::new();
     match &req["mounts"] {
@@ -412,6 +421,12 @@ impl Drop for Inflight<'_> {
     fn drop(&mut self) {
         self.0.inflight.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// The owner turned open networking off here: the kill switch (`network.disable_open`) or the `open_network` setting.
+fn network_disabled() -> Refusal {
+    Refusal::new("network_disabled", "the owner turned open container networking off on this node (network.disable_open, \
+        or the open_network setting)")
 }
 
 fn cancelled() -> Value {
@@ -533,6 +548,13 @@ async fn hs_run(sh: &Arc<Shared>, req: &Value, stream: Option<&tokio::sync::mpsc
              on a node the owner assigned it to (macOS)")),
     };
     let (argv, cwd, env, timeout, stdin, shares) = hs_plan(req, &sh.scope)?;
+    let open = matches!(&sh.scope.grant.host_session, HostSession::Leased { network, .. } if network == "open");
+    let off = || !sh.scope.grant.open_network.load(Ordering::SeqCst);
+    if lease.stopped().as_deref() == Some("network_disabled") || (open && off()) {
+        lease.stop("network_disabled");
+        return Err(Refusal::new("network_disabled", "the owner turned open network off on this node (D70): this open host \
+                                                     session was ended"));
+    }
     let mut shared = serde_json::Map::new();
     for (src, p) in shares {
         let got = lease.share(&p).await.map_err(|(c, d)| Refusal::new(if c == "bad_share" { "bad_share" } else { "host_session_unavailable" }, d))?;
@@ -551,7 +573,17 @@ async fn hs_run(sh: &Arc<Shared>, req: &Value, stream: Option<&tokio::sync::mpsc
     let t0 = Instant::now();
     let mut events = lease.run(run);
     let (mut pid, mut end) = (Value::Null, None);
-    while let Some(ev) = events.recv().await {
+    let mut watch = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        let ev = tokio::select! {
+            ev = events.recv() => match ev { Some(ev) => ev, None => break },
+            _ = watch.tick() => {
+                if open && off() {
+                    lease.stop("network_disabled");              // its processes end; the loop sees the session go
+                }
+                continue;
+            }
+        };
         match ev["event"].as_str() {
             Some("started") => {
                 pid = ev["pid"].clone();
@@ -584,6 +616,10 @@ async fn hs_run(sh: &Arc<Shared>, req: &Value, stream: Option<&tokio::sync::mpsc
         }
     }
     let Some(end) = end else {
+        if lease.stopped().as_deref() == Some("network_disabled") {
+            return Err(Refusal::new("network_disabled", "the owner turned open network off on this node (D70): this open \
+                                                         host session was ended"));
+        }
         return Err(Refusal::new(if sh.closed.load(Ordering::SeqCst) { "cancelled" } else { "host_session_unavailable" },
                                 format!("the host session of pool {pool} ended before the command did")));
     };
@@ -776,9 +812,37 @@ async fn run(sh: &Arc<Shared>, req: &Value) -> Result<Value, Refusal> {
     let timeout = spec.timeout_s;
     sh.ran.store(true, Ordering::SeqCst);
     let t0 = Instant::now();
-    let (spec, r): (RunSpec, Result<RunResult, String>) = blocking(sh, move |s| {
-        let r = s.runtime.run(&spec, &s.closed);
-        (spec, r)
+    // a container with open network stops when the owner turns it off (D70): its own cancel flag follows the attempt's
+    // and the switch
+    let open = spec.network;
+    let switched = Arc::new(AtomicBool::new(false));
+    let (spec, r): (RunSpec, Result<RunResult, String>) = blocking(sh, {
+        let switched = switched.clone();
+        move |s| {
+            if !open {
+                let r = s.runtime.run(&spec, &s.closed);
+                return (spec, r);
+            }
+            let cancel = AtomicBool::new(false);
+            let done = AtomicBool::new(false);
+            let r = std::thread::scope(|sc| {
+                sc.spawn(|| {
+                    while !done.load(Ordering::SeqCst) {
+                        if s.closed.load(Ordering::SeqCst) {
+                            cancel.store(true, Ordering::SeqCst);
+                        } else if !s.scope.grant.open_network.load(Ordering::SeqCst) {
+                            switched.store(true, Ordering::SeqCst);
+                            cancel.store(true, Ordering::SeqCst);
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                });
+                let r = s.runtime.run(&spec, &cancel);
+                done.store(true, Ordering::SeqCst);
+                r
+            });
+            (spec, r)
+        }
     }).await?;
     let dur = t0.elapsed().as_secs_f64();
     let r = r.map_err(|e| Refusal::new("runtime_unavailable", e))?;
@@ -796,6 +860,11 @@ async fn run(sh: &Arc<Shared>, req: &Value) -> Result<Value, Refusal> {
         o["ok"] = json!(false);
         o["error"] = json!("timeout");
         o["detail"] = json!(format!("the container ran longer than timeout_s={} and was removed", timeout as i64));
+    } else if r.cancelled && switched.load(Ordering::SeqCst) {
+        let d = network_disabled();
+        o["ok"] = json!(false);
+        o["error"] = json!(d.code);
+        o["detail"] = json!(format!("{}; the container was stopped", d.detail));
     } else if r.cancelled {
         o["ok"] = json!(false);
         o["error"] = json!("cancelled");
@@ -1040,7 +1109,8 @@ mod tests {
         BrokerGrant {
             attempt_id: 42, module: "toy".into(), approved_images: vec![(IMAGE.into(), "linux/amd64".into())],
             sets: vec![], job_images: vec![], gpu: false,
-            workdir: base.join("work"), module_data: base.join("data"), network_granted: egress, cpus: 4.0, mem_gb: 8.0,
+            workdir: base.join("work"), module_data: base.join("data"), network_granted: egress,
+            open_network: Arc::new(AtomicBool::new(true)), cpus: 4.0, mem_gb: 8.0,
             host_session: HostSession::None,
             #[cfg(windows)]
             sandbox_id: "dev.test.toy".into(),
@@ -1095,7 +1165,7 @@ mod tests {
         let p = plan_spec(&r, &s).unwrap();
         assert_eq!(p.docker_args(), [
             "run", "--rm", "--platform", "linux/amd64", "--network", "bridge", "--cpus", "4", "--memory", "2.5g",
-            "--label", "oarbank.attempt_id=42", "--label", "oarbank.module=toy",
+            "--label", "oarbank.attempt_id=42", "--label", "oarbank.module=toy", "--label", "oarbank.network=open",
             "-v", &format!("{}:/w:ro", hp(&s.work.join("inputs"))), "-v", &format!("{}:/cache", hp(&s.data.join("cache"))),
             "-v", &format!("{}:/out", hp(&s.work.join("out"))),
             "--workdir", "/w", "--entrypoint", "/bin/tool", "-e", "A_1=x y", "-e", "B=2", IMAGE, "tool", "--in", "/w/x",
@@ -1217,6 +1287,38 @@ mod tests {
         assert_eq!(plan_spec(&req(json!({"timeout_s": 0.2})), &s).unwrap().timeout_s, 1.0);
         let net = scope(t.path(), true);
         assert!(plan_spec(&req(json!({"network": true})), &net).unwrap().docker_args().windows(2).any(|w| w == ["--network", "bridge"]));
+    }
+
+    /// D70 (docs/design/open-network.md): a container gets open network only with the approved `open` grant for
+    /// containers, and only while the owner allows it here; it then carries the `oarbank.network=open` label.
+    #[test]
+    fn open_network_needs_the_grant_and_the_owners_switch() {
+        let t = tmp();
+        let granted = scope(t.path(), true);
+        let a = plan_spec(&req(json!({"network": true})), &granted).unwrap().docker_args();
+        assert!(a.windows(2).any(|w| w == ["--label", "oarbank.network=open"]), "{a:?}");
+        let a = plan_spec(&req(json!({"network": false})), &granted).unwrap().docker_args();
+        assert!(a.windows(2).any(|w| w == ["--network", "none"]) && !a.iter().any(|x| x.starts_with("oarbank.network")), "{a:?}");
+        // the kill switch or the open_network setting: refused with network_disabled; no network asked: unaffected
+        granted.grant.open_network.store(false, Ordering::SeqCst);
+        let e = plan_spec(&req(json!({"network": true})), &granted).unwrap_err();
+        assert_eq!(e.code, "network_disabled");
+        assert!(e.detail.contains("open_network"), "{}", e.detail);
+        assert!(plan_spec(&req(json!({"network": false})), &granted).is_ok());
+        // without the grant the detail names it
+        let e = plan_spec(&req(json!({"network": true})), &scope(t.path(), false)).unwrap_err();
+        assert_eq!(e.code, "network_not_granted");
+        assert!(e.detail.contains("open = [\"containers\"]") && e.detail.contains("full-trust"), "{}", e.detail);
+    }
+
+    /// What the module's approved `net` turns into for its containers (jobs.rs): never `net.mode`, only `open`.
+    #[test]
+    fn only_the_open_grant_gives_containers_network_whatever_the_mode() {
+        let granted = |net: Value| net["open"].as_array().is_some_and(|o| o.iter().any(|s| s == "containers"));
+        for mode in ["none", "egress-allowlist", "egress-any"] {
+            assert!(!granted(json!({"mode": mode, "allow": ["api.example.com"]})), "{mode}");
+            assert!(granted(json!({"mode": mode, "open": ["containers"]})), "{mode}");
+        }
     }
 
     #[test]
@@ -1501,6 +1603,109 @@ mod tests {
         let r = pending.await.unwrap();
         assert_eq!(r["error"], "cancelled", "{r}");
         eventually("the attempt's containers to be removed", || rt.with(|s| s.removed.contains(&42))).await;
+    }
+
+    /// D70: a container running with open network is stopped when the owner turns open networking off here, and its
+    /// run answers `network_disabled`; a container without network is not touched by the switch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_switch_stops_a_container_running_with_open_network() {
+        let t = tmp();
+        let rt = Fake::running();
+        rt.with(|s| s.block = true);
+        let g = grant(t.path(), true);
+        let switch = g.open_network.clone();
+        let b = Broker::start(bind(&t, "on.sock"), g, rt.clone(), verifier(t.path())).await.unwrap();
+        let ep = b.endpoint();
+        let pending = tokio::spawn({
+            let ep = ep.clone();
+            async move { ask(&ep, &req(json!({"network": true})).to_string()).await }
+        });
+        eventually("the run to start", || rt.with(|s| !s.runs.is_empty())).await;
+        switch.store(false, Ordering::SeqCst);
+        let r = pending.await.unwrap();
+        assert_eq!((r["ok"].as_bool(), r["error"].as_str()), (Some(false), Some("network_disabled")), "{r}");
+        eventually("the container to be removed", || rt.with(|s| s.removed.contains(&42))).await;
+        // a new request is refused at once; one without network still runs (and is cancelled only by the attempt)
+        assert_eq!(ask(&ep, &req(json!({"network": true})).to_string()).await["error"], "network_disabled");
+        rt.with(|s| s.block = false);
+        assert_eq!(ask(&ep, &req(json!({})).to_string()).await["ok"], true);
+    }
+
+    /// A runtime whose "container" tries to reach `TARGET` (host:port) and reports whether it got through: as a bridge
+    /// network does when the run asks `--network bridge`, and as `--network none` does (no interface: nothing is
+    /// reachable, not even the agent's proxy) otherwise.
+    struct NetFake;
+
+    impl ContainerRuntime for NetFake {
+        fn status(&self) -> Result<RuntimeStatus, String> {
+            Ok(RuntimeStatus { running: true, mem_gb: None, platforms: vec!["linux/amd64".into()], detail: None })
+        }
+        fn ensure_started(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn pull(&self, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn run(&self, spec: &RunSpec, _: &AtomicBool) -> Result<RunResult, String> {
+            let bridge = spec.docker_args().windows(2).any(|w| w == ["--network", "bridge"]);
+            let target = spec.env.iter().find(|(k, _)| k == "TARGET").map(|(_, v)| v.clone()).unwrap_or_default();
+            let reached = bridge && std::net::TcpStream::connect_timeout(&target.parse().unwrap(), Duration::from_secs(2))
+                .and_then(|mut c| { c.write_all(b"GET / HTTP/1.0\r\n\r\n")?; let mut b = String::new();
+                                    std::io::Read::read_to_string(&mut c, &mut b)?; Ok(b) })
+                .is_ok_and(|b| b.contains("secret"));
+            let _ = spec.stdout.as_ref().unwrap().write_all(if reached { b"reached\n" } else { b"unreachable\n" });
+            Ok(RunResult { exit_code: if reached { 0 } else { 1 }, timed_out: false, cancelled: false })
+        }
+        fn images(&self) -> Vec<String> {
+            vec![]
+        }
+        fn reap(&self) -> Vec<String> {
+            vec![]
+        }
+        fn remove_attempt(&self, _: i64) -> Vec<String> {
+            vec![]
+        }
+    }
+
+    /// The fix, end to end through the broker with local test servers only: an `egress-allowlist` module (its own
+    /// process limited to one allowed local host by a proxy) cannot get its containers onto the network, so a container
+    /// never reaches a host outside the allow list; the same module with the open grant does (the test can tell).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_allowlist_modules_container_cannot_reach_a_host_outside_its_allowlist() {
+        let serve = |body: &'static str| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for c in l.incoming().flatten().take(4) {
+                    let mut c = c;
+                    let mut b = [0u8; 256];
+                    let _ = std::io::Read::read(&mut c, &mut b);
+                    let _ = c.write_all(format!("HTTP/1.0 200 OK\r\n\r\n{body}").as_bytes());
+                }
+            });
+            port
+        };
+        let forbidden = serve("secret");
+        // the module's own process: only the allow list, through a proxy (a fake proxy here: the agent's refuses
+        // loopback names, so a test cannot point it at a local server); a host outside the list is refused
+        let proxy = crate::proxy::start(vec!["allowed.test:443".into()]).await.unwrap();
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", proxy.port)).await.unwrap();
+        s.write_all(format!("CONNECT 127.0.0.1:{forbidden} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+        let mut b = vec![0u8; 256];
+        let n = s.read(&mut b).await.unwrap();
+        assert!(String::from_utf8_lossy(&b[..n]).starts_with("HTTP/1.1 403"));
+        let run = |net: bool| req(json!({"network": net, "env": {"TARGET": format!("127.0.0.1:{forbidden}")}})).to_string();
+        for (open_grant, want) in [(false, None), (true, Some(0))] {
+            let t = tmp();
+            let b = Broker::start(bind(&t, "net.sock"), grant(t.path(), open_grant), Arc::new(NetFake), verifier(t.path())).await.unwrap();
+            let asked = ask(&b.endpoint(), &run(true)).await;
+            let quiet = ask(&b.endpoint(), &run(false)).await;
+            assert_eq!(quiet["exit_code"], 1, "without network nothing is reachable: {quiet}");
+            match want {
+                None => assert_eq!(asked["error"], "network_not_granted", "{asked}"),
+                Some(code) => assert_eq!(asked["exit_code"], code, "with the open grant the container reaches it: {asked}"),
+            }
+        }
     }
 
     /// The SDK's Python client against this broker (needs uv and the oarbank checkout).
@@ -2021,7 +2226,7 @@ mod hs_tests {
         assert_eq!(lease.slot, "obhs-macos-ci-1");
         let grant = BrokerGrant { attempt_id: 9, module: "ci".into(), approved_images: vec![], sets: vec![], job_images: vec![],
                                   gpu: false, workdir: t.path().join("work"), module_data: t.path().join("data"), network_granted: false,
-                                  cpus: 1.0, mem_gb: 1.0,
+                                  open_network: Arc::new(AtomicBool::new(true)), cpus: 1.0, mem_gb: 1.0,
                                   host_session: HostSession::Leased { lease: lease.clone(), pool: "macos-ci".into(), network: "none".into(), accounts: 2 } };
         let b = Broker::start(t.path().join("b.sock"), grant, Arc::new(NoRuntime), Arc::new(Verifier::new(t.path().join("sets.json")).unwrap()))
             .await.unwrap();
@@ -2068,6 +2273,32 @@ mod hs_tests {
         lease.release();
     }
 
+    /// D70: an open session ends when the owner turns open network off, and its commands answer network_disabled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_session_is_refused_and_ended_while_open_network_is_off() {
+        let t = tempfile::Builder::new().prefix("obk-").tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("work")).unwrap();
+        std::fs::create_dir_all(t.path().join("data")).unwrap();
+        let sock = fake_helper(t.path());
+        let want = crate::hostsession::Want { pool: "macos-ci", module: "ci", attempt: 9, network: "none", proxy_port: None,
+                                              work: &t.path().join("work"), data: &t.path().join("data") };
+        let lease = crate::hostsession::Lease::acquire_at(&sock, want).await.unwrap();
+        let open = Arc::new(AtomicBool::new(false));
+        let grant = BrokerGrant { attempt_id: 9, module: "ci".into(), approved_images: vec![], sets: vec![], job_images: vec![],
+                                  gpu: false, workdir: t.path().join("work"), module_data: t.path().join("data"), network_granted: false,
+                                  open_network: open.clone(), cpus: 1.0, mem_gb: 1.0,
+                                  host_session: HostSession::Leased { lease: lease.clone(), pool: "macos-ci".into(), network: "open".into(), accounts: 1 } };
+        let b = Broker::start(t.path().join("b.sock"), grant, Arc::new(NoRuntime), Arc::new(Verifier::new(t.path().join("s.json")).unwrap()))
+            .await.unwrap();
+        let mut c = tokio::net::UnixStream::connect(b.endpoint().strip_prefix("unix:").unwrap()).await.unwrap();
+        c.write_all(b"{\"op\": \"host_session.run\", \"argv\": [\"true\"]}\n").await.unwrap();
+        let mut buf = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut c, &mut buf).await.unwrap();
+        let v: Value = serde_json::from_str(buf.trim()).unwrap();
+        assert_eq!(v["error"], "network_disabled", "{v}");
+        assert_eq!(lease.stopped().as_deref(), Some("network_disabled"), "the session was ended");
+    }
+
     #[test]
     fn requests_are_validated_before_anything_reaches_the_helper() {
         let t = tempfile::Builder::new().prefix("obk-").tempdir().unwrap();
@@ -2077,7 +2308,7 @@ mod hs_tests {
         std::os::unix::fs::symlink(t.path(), t.path().join("work/up")).unwrap();
         let g = BrokerGrant { attempt_id: 1, module: "ci".into(), approved_images: vec![], sets: vec![], job_images: vec![], gpu: false,
                               workdir: t.path().join("work"), module_data: t.path().join("data"), network_granted: false, cpus: 1.0,
-                              mem_gb: 1.0, host_session: HostSession::None };
+                              open_network: Arc::new(AtomicBool::new(true)), mem_gb: 1.0, host_session: HostSession::None };
         let s = Scope::new(g).unwrap();
         let code = |r: Value| hs_plan(&r, &s).err().map(|e| e.code);
         assert_eq!(code(json!({"argv": ["make"]})), None);
@@ -2101,7 +2332,7 @@ mod hs_tests {
         std::fs::create_dir_all(t.path().join("work")).unwrap();
         let g = BrokerGrant { attempt_id: 1, module: "ci".into(), approved_images: vec![], sets: vec![], job_images: vec![], gpu: false,
                               workdir: t.path().join("work"), module_data: t.path().join("data"), network_granted: false, cpus: 1.0,
-                              mem_gb: 1.0, host_session: HostSession::None };
+                              open_network: Arc::new(AtomicBool::new(true)), mem_gb: 1.0, host_session: HostSession::None };
         let b = Broker::start(t.path().join("b.sock"), g, Arc::new(NoRuntime), Arc::new(Verifier::new(t.path().join("s.json")).unwrap()))
             .await.unwrap();
         let mut c = tokio::net::UnixStream::connect(b.endpoint().strip_prefix("unix:").unwrap()).await.unwrap();

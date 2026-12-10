@@ -613,6 +613,16 @@ def host_session_request(name: str) -> dict | None:
     i = CATALOG.get(name)
     return hostsessions.request_of(i.manifest) if i else None
 
+def stage_rtc(name: str, stage: str | None) -> tuple[bool, str | None]:
+    """(run_to_completion, exclusive class) of a job's stage (oarbank-sdk stages[].run_to_completion and exclusive;
+    docs/design/run-to-completion.md): such a job runs only on a node at full speed, never beside another job of its
+    exclusive class there, and protection releases it (`preempt_rtc`) instead of slowing it."""
+    i = CATALOG.get(name)
+    st = next((s for s in i.manifest.stages if s.name == (stage or i.single_stage)), None) if i else None
+    if not st or not getattr(st, "run_to_completion", False):
+        return False, None
+    return True, getattr(st, "exclusive", None)
+
 
 def stage_bootstrap(name: str, stage: str | None) -> bool:
     """Whether a job of this stage is a bootstrap job (oarbank-sdk stages[].bootstrap): it runs where the module's runner
@@ -697,7 +707,10 @@ def catalog_rows(db, with_goldens: bool = False) -> list[dict]:
         m = i.manifest
         row = {"name": name, "id": m.module.id, "version": m.module.version, "compat": m.module.compat, "path": str(i.path),
                "has_ui": bool(m.ui.pages or m.ui.panels), "icon": m.ui.icon, "description": m.module.description,
-               "stages": list(i.stages), "requires": sorted({s.name for s in m.services} | {p.name for p in m.probes}),
+               "stages": list(i.stages),
+               # run-to-completion stages (D71): {stage: exclusive class or None}
+               "run_to_completion": {s.name: getattr(s, "exclusive", None) for s in m.stages if getattr(s, "run_to_completion", False)},
+               "requires": sorted({s.name for s in m.services} | {p.name for p in m.probes}),
                "enabled": name in enabled_names, "host": health.get(name, {}), **platform_matrix(db, name)}
         if with_goldens:
             try:

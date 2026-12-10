@@ -157,6 +157,8 @@ pub struct Lease {
     usage: Arc<Mutex<Usage>>,
     gone: Arc<AtomicBool>,
     next_id: AtomicU64,
+    /// Why the agent ended the session before its attempt (`network_disabled`: the owner turned open network off).
+    stopped: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for Cmd {
@@ -218,7 +220,7 @@ impl Lease {
         let gone = Arc::new(AtomicBool::new(false));
         let lease = Arc::new(Lease { slot: v["slot"].as_str().unwrap_or("").into(), uid: v["uid"].as_u64().unwrap_or(0) as u32,
                                      tx, usage: usage.clone(),
-                                     gone: gone.clone(), next_id: AtomicU64::new(1) });
+                                     gone: gone.clone(), next_id: AtomicU64::new(1), stopped: Mutex::new(None) });
         info!(attempt = w.attempt, slot = %lease.slot, pool = w.pool, "host session leased");
         tokio::spawn(drive(lines, wr, rx, usage, gone, w.attempt));
         Ok(lease)
@@ -267,6 +269,22 @@ impl Lease {
 
     pub fn gone(&self) -> bool {
         self.gone.load(Ordering::SeqCst)
+    }
+
+    /// End the session before its attempt ends, saying why: every process of the account is killed and the slot
+    /// cleaned; later commands are refused with that reason.
+    pub fn stop(&self, why: &str) {
+        let mut s = self.stopped.lock().unwrap();
+        if s.is_none() {
+            warn!(slot = %self.slot, "host session stopped: {why}");
+            *s = Some(why.to_string());
+        }
+        drop(s);
+        self.release();
+    }
+
+    pub fn stopped(&self) -> Option<String> {
+        self.stopped.lock().unwrap().clone()
     }
 
     /// End the lease now: the helper kills every process of the account and cleans the slot.

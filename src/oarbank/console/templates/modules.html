@@ -48,6 +48,7 @@
     <td class="nowrap">{{ v.bundle_files }} files ({{ (v.bundle_bytes / 1e6) | round(1) }} MB)</td>
     <td class="mut">{{ v.installed_at | ago }} by {{ v.installed_by }}
       {% if v.sandbox.requests %}<div class="small">{% if v.sandbox.highest %}<span class="chip bad" title="Host sessions: commands outside the module sandbox, as a pooled local account (docs: host sessions)">highest trust</span> {% endif %}sandbox: {{ v.sandbox.requests }}
+        {% for f in v.sandbox.full_trust or [] %}<span class="chip bad" title="a full-trust grant: approve only a module you trust with this computer's network">full trust: {{ f }}</span>{% endfor %}
         {% if v.sandbox.approved %}<span class="chip ok">approved</span>{% else %}<span class="chip warn">needs approval</span>
         {{ m.op_form("modules.approve", s.name ~ "@" ~ v.version, "Review grants…", cls="pri") }}{% endif %}</div>{% endif %}</td>
     <td class="actions">

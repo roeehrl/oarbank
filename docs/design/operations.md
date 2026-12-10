@@ -2,7 +2,7 @@
 
 Generated from `oarbank.contracts.operations` by `python -m oarbank.contracts.docs`. Tiers, reasons and previews follow PLAN D14–D15.
 
-127 operations. Module operations (`mod.<module>.<verb>`) are registered per installed module and listed in the console.
+129 operations. Module operations (`mod.<module>.<verb>`) are registered per installed module and listed in the console.
 
 ## fleet
 
@@ -46,6 +46,8 @@ Generated from `oarbank.contracts.operations` by `python -m oarbank.contracts.do
 | `listeners.remove` — Remove a listener's entry from a node: the agent closes it and removes its router mapping once it applies the new statement | T1 | prompted | – | admin | natural | – | `POST /api/v1/ops/{op}` (op=listeners.remove)<br>`POST /do/{op}` (op=listeners.remove) | oarbank listener remove <node> <key> |
 | `listeners.disable` — The listener kill switch for a node or the fleet: every listener closes and every router mapping is removed at the next heartbeat | T0 | optional | – | operator | declarative | listeners.resume | `POST /api/v1/ops/{op}` (op=listeners.disable)<br>`POST /do/{op}` (op=listeners.disable) | oarbank listener disable --node <node><br>oarbank listener disable --all |
 | `listeners.resume` — Lift the listener kill switch for a node or the fleet | T1 | prompted | – | operator | declarative | listeners.disable | `POST /api/v1/ops/{op}` (op=listeners.resume)<br>`POST /do/{op}` (op=listeners.resume) | oarbank listener resume --node <node><br>oarbank listener resume --all |
+| `network.disable_open` — The open network kill switch for a node or the fleet: no container gets open network, and containers running with it are stopped, at the next heartbeat | T0 | optional | – | operator | declarative | network.resume_open | `POST /api/v1/ops/{op}` (op=network.disable_open)<br>`POST /do/{op}` (op=network.disable_open) | oarbank open-network disable --node <node><br>oarbank open-network disable --all |
+| `network.resume_open` — Lift the open network kill switch for a node or the fleet (modules approved for open network may use it again) | T1 | prompted | – | operator | declarative | network.disable_open | `POST /api/v1/ops/{op}` (op=network.resume_open)<br>`POST /do/{op}` (op=network.resume_open) | oarbank open-network resume --node <node><br>oarbank open-network resume --all |
 | `listeners.probe` — Check a listener from outside now: a fleet node on another network dials its external address (at most once a minute) | T0 | optional | – | operator | natural | – | `POST /api/v1/ops/{op}` (op=listeners.probe)<br>`POST /do/{op}` (op=listeners.probe) | oarbank listener probe <node> <key> |
 
 ## jobs

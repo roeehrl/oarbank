@@ -62,6 +62,18 @@ pub struct JobState {
     /// The attempt's host session (docs/design/host-sessions.md, D69): its processes are the attempt's, paused, lowered
     /// and measured with it through the root helper.
     pub host_session: Option<Arc<crate::hostsession::Lease>>,
+    /// Its stage is run-to-completion (D71, docs/design/run-to-completion.md): protection never lowers, throttles or
+    /// pauses it; whatever would releases it (`preempt_rtc`). A host session started for the attempt gets the same.
+    pub rtc: bool,
+}
+
+/// Whether the job runs a run-to-completion stage (D71): the grant says so, or the module's entry in the signed release
+/// marks its stage (either only ever makes the job yield by stopping instead of slowing).
+pub fn is_rtc(grant: &Value, entry: &Value) -> bool {
+    let stage = grant["spec"]["stage"].as_str();
+    grant["run_to_completion"].as_bool() == Some(true) || stage.is_some_and(|st| entry["stages"].as_array().is_some_and(|ss| {
+        ss.iter().any(|s| s["name"].as_str() == Some(st) && s["run_to_completion"].as_bool() == Some(true))
+    }))
 }
 
 /// Whether the job runs a stage the release marks `bootstrap` (spec/sandbox.md, "Bootstrap jobs"): taken from the
@@ -427,7 +439,11 @@ async fn execute(ctx: &Ctx, grant: &Value, ws: &Path, hard_deadline: Option<Inst
     } else {
         let pool = hs_pool.clone().unwrap_or_default();
         let network = hs_req["network"].as_str().unwrap_or("none").to_string();
-        if let Err(why) = crate::hostsession::gate(&ctx.policy, &ctx.folders.host_sessions, module, &pool, ctx.system_install) {
+        let mut gate = crate::hostsession::gate(&ctx.policy, &ctx.folders.host_sessions, module, &pool, ctx.system_install);
+        if gate.is_ok() && network == "open" && !crate::opennet::flag().load(std::sync::atomic::Ordering::SeqCst) {
+            gate = Err("open network is off on this node (network.disable_open or open_network; D70)".into());
+        }
+        if let Err(why) = gate {
             warn!(attempt = aid, "host session refused: {why}");
             return Ok(Outcome::Stopped(Stop::Release("host_session_unavailable".into())));
         }
@@ -448,6 +464,7 @@ async fn execute(ctx: &Ctx, grant: &Value, ws: &Path, hard_deadline: Option<Inst
             }
         }
     };
+    let hs_open = hs_req["network"].as_str() == Some("open");
     let mut hs_lease = match &host_session {
         crate::broker::HostSession::Leased { lease, .. } => Some(lease.clone()),
         _ => None,
@@ -460,6 +477,7 @@ async fn execute(ctx: &Ctx, grant: &Value, ws: &Path, hard_deadline: Option<Inst
         let res = &spec["resources"];
         let grant = crate::broker::BrokerGrant { attempt_id: aid, module: module.to_string(), approved_images: vec![], sets: vec![],
             job_images: vec![], gpu: false, workdir: ws.to_path_buf(), module_data: data.clone(), network_granted: false,
+            open_network: crate::opennet::flag(),
             #[cfg(windows)]
             sandbox_id: entry["module_id"].as_str().unwrap_or(module).to_string(),
             cpus: res["cpu"].as_f64().unwrap_or(1.0), mem_gb: res["mem_gb"].as_f64().unwrap_or(1.0), host_session: host_session.clone() };
@@ -478,7 +496,10 @@ async fn execute(ctx: &Ctx, grant: &Value, ws: &Path, hard_deadline: Option<Inst
             .filter_map(|i| i.as_str().map(str::to_string)).collect();
         let grant = crate::broker::BrokerGrant { attempt_id: aid, module: module.to_string(), approved_images: images, sets,
             job_images, gpu,
-            workdir: ws.to_path_buf(), module_data: data.clone(), network_granted: net != "none",
+            workdir: ws.to_path_buf(), module_data: data.clone(),
+            // D70: open container network only with the approved `open` grant for containers, never from net.mode
+            network_granted: entry["sandbox"]["net"]["open"].as_array().is_some_and(|o| o.iter().any(|s| s == "containers")),
+            open_network: crate::opennet::flag(),
             #[cfg(windows)]
             sandbox_id: entry["module_id"].as_str().unwrap_or(module).to_string(),
             cpus: res["cpu"].as_f64().unwrap_or(1.0), mem_gb: res["mem_gb"].as_f64().unwrap_or(1.0), host_session: host_session.clone() };
@@ -639,6 +660,12 @@ async fn execute(ctx: &Ctx, grant: &Value, ws: &Path, hard_deadline: Option<Inst
             break child.wait().await?;
         }
         let mut usage = procs::group_usage(pid);
+        // an open session ends when the owner turns open network off (D70), as a container with open network does
+        if let (Some(l), true) = (&hs_lease, hs_open) {
+            if !crate::opennet::flag().load(std::sync::atomic::Ordering::SeqCst) && l.stopped().is_none() {
+                l.stop("network_disabled");
+            }
+        }
         if let Some(l) = &hs_lease {
             // the session's processes are the attempt's (D69): their memory and CPU time count with the runner's
             let u = l.usage();

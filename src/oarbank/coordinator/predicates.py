@@ -61,6 +61,7 @@ class NodeView:
     containers_start_s: int = 60      # how long its runtime takes to start
     failed_here: set = field(default_factory=set)
     pool_jobs_only: bool = False
+    open_network_off: bool = False   # the open network kill switch or setting (D70): no open host session here
     gpu_cap: int | None = None        # the agent's gpu_jobs ceiling (None: not limited)
     gpu_use: int = 0                  # live GPU attempts on the node
     paused: frozenset = frozenset()   # the work active protection rules pause there (all, cpu, gpu, io): none of it is granted
@@ -79,6 +80,9 @@ class NodeView:
     campaign_rules: object = None     # (campaign_id) -> {key: value}: what a running campaign holds its jobs to here
     site: dict | None = None          # sites.claim_view: the node's site, its uplink hold and network-heavy jobs running
     release_of: object = None         # () -> releases.node_release(node): read only when a release check fails
+    full_speed: bool = False          # D71: the agent's capacity says fleet work runs at full speed here now
+    full_speed_why: str | None = None # why not, in the agent's words
+    exclusive_live: dict = field(default_factory=dict)   # {exclusive class: live run-to-completion attempts here}
     agent_min: str | None = None      # the oldest agent this coordinator serves (its fleet release's agent_min, D61)
 
     @property
@@ -242,6 +246,23 @@ def site_check(nv: NodeView, res: dict) -> PredicateResult:
              s["heavy_running"] < s["max_heavy_jobs"], s["heavy_running"], s["max_heavy_jobs"])
 
 
+def rtc_checks(job: dict, nv: NodeView) -> list[PredicateResult]:
+    """A run-to-completion job (D71, docs/design/run-to-completion.md) only on a node at full speed (the agent's word,
+    plus no uplink hold at its site, which would release it mid-run), and with `exclusive` only where no other job of
+    its class runs. Any other job passes."""
+    if not job.get("rtc"):
+        return [R("full speed", "WAITING_FOR_FULL_SPEED", True, None, None)]
+    s = nv.site
+    why = nv.full_speed_why if not nv.full_speed else (f"site {s['name']}: {s['why']}" if s and s.get("hold") else None)
+    out = [R("full speed (run to completion)", "WAITING_FOR_FULL_SPEED", why is None, why or "full speed",
+             "nothing in host protection acting on fleet work")]
+    cls = job.get("exclusive")
+    if cls:
+        n = int(nv.exclusive_live.get(cls, 0))
+        out.append(R(f"no other {cls!r} job here", "EXCLUSIVE_CLASS_BUSY", n == 0, n, 0))
+    return out
+
+
 def retry_max(job: dict, platform: str | None) -> int:
     """The execution attempts the job's stage allows on a node of `platform` (stages[].retry, its variant applied)."""
     r = job["retry"]
@@ -343,7 +364,8 @@ def placement(job: dict, nv: NodeView, now: float, *, dep_done: bool, campaign_s
             free = int(nv.pool_cap.get(p, 0)) - nv.pool_use.get(p, 0)
             hs = hostsessions.pool_of(p)
             if hs is not None:                             # a host session (docs/design/host-sessions.md)
-                why = hostsessions.check(nv.node, mod, hs, (job.get("host_session") or {}).get("network") or "none")
+                why = hostsessions.check(nv.node, mod, hs, (job.get("host_session") or {}).get("network") or "none",
+                                         open_off=nv.open_network_off)
                 if why:
                     out.append(R(f"host session ({hs})", why[0], False, why[1], why[2]))
                     return out
@@ -400,6 +422,7 @@ def placement(job: dict, nv: NodeView, now: float, *, dep_done: bool, campaign_s
         lambda: R("not paused by host protection", "PROTECTION_ACTIVE", not paused_here(nv.paused, gpu), sorted(nv.paused),
                   nv.paused_by),
         lambda: site_check(nv, res),
+        lambda: rtc_checks(job, nv),
         lambda: R(f"cpu({need_cpu:g}) <= free", "INSUFFICIENT_CPU", need_cpu <= nv.free_cpu, nv.free_cpu, need_cpu),
         lambda: R(f"mem_gb({need_mem:g}) <= free", "INSUFFICIENT_MEM", need_mem <= nv.free_mem, nv.free_mem, need_mem),
         pool_checks,

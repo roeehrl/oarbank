@@ -13,7 +13,8 @@ outside the module sandbox. The coordinator's part:
   with one token per usable slot of that pool;
 - placement refuses with a host-session reason code before the generic pool check (check), first failure wins:
   HOST_SESSION_DISABLED, HOST_SESSION_NOT_ASSIGNED, HOST_SESSION_UNSUPPORTED, HOST_SESSION_POOL_MISSING,
-  HOST_SESSION_NETWORK_UNENFORCED, then HOST_SESSION_BUSY when every slot is held (the job waits).
+  HOST_SESSION_NETWORK_UNENFORCED, HOST_SESSION_OPEN_NETWORK_OFF (an open session while the owner turned open network
+  off: D70's kill switch and setting), then HOST_SESSION_BUSY when every slot is held (the job waits).
 
 The node's facts carry `host_session: {supported, helper, reason?, assigned: [modules], pools: [{name, slots, quarantined,
 network: [modes], modules, home_max_gb}]}` (the agent's report of its root helper and of the statement it applied; how
@@ -26,7 +27,7 @@ POOL = "host_session"                       # the core pool a stage reserves
 PREFIX = POOL + ":"                         # + the account pool's name: the node pool a job's reservation names
 NETWORKS = ("none", "allowlist", "open")
 CODES = ("HOST_SESSION_DISABLED", "HOST_SESSION_NOT_ASSIGNED", "HOST_SESSION_UNSUPPORTED", "HOST_SESSION_POOL_MISSING",
-         "HOST_SESSION_NETWORK_UNENFORCED", "HOST_SESSION_BUSY")
+         "HOST_SESSION_NETWORK_UNENFORCED", "HOST_SESSION_OPEN_NETWORK_OFF", "HOST_SESSION_BUSY")
 
 
 class HostSessionError(ValueError):
@@ -147,7 +148,7 @@ def node_pool(node: dict, pool: str) -> dict | None:
     return next((p for p in facts(node).get("pools") or [] if isinstance(p, dict) and p.get("name") == pool), None)
 
 
-def check(node: dict, module: str, pool: str, network: str) -> tuple[str, object, object] | None:
+def check(node: dict, module: str, pool: str, network: str, open_off: bool = False) -> tuple[str, object, object] | None:
     """Why this node cannot give `module` a slot of `pool` with `network` now, apart from every slot being held:
     (reason code, observed, expected), or None. The order is the design's: the kill switch, the owner's assignment (as
     the node applied it), the platform and install, the pool and its helper, the network."""
@@ -171,6 +172,8 @@ def check(node: dict, module: str, pool: str, network: str) -> tuple[str, object
         return "HOST_SESSION_POOL_MISSING", f"pool {pool} serves {p['modules']}", f"{module} among them"
     if network not in (p.get("network") or []):
         return "HOST_SESSION_NETWORK_UNENFORCED", p.get("network") or [], f"network {network} enforced"
+    if network == "open" and open_off:
+        return "HOST_SESSION_OPEN_NETWORK_OFF", "open network off", "on (network.resume_open, the open_network setting)"
     return None
 
 

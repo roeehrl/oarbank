@@ -35,7 +35,7 @@ AWAIT_MODULE_TTL = 600.0     # lease held for a completion waiting on a module f
 
 
 NON_FAILURE_RELEASES = {"preempt_memory", "preempt_protection", "user_cancel", "limit_mem", "limit_cpu", "limit_schedule",
-                        "transient", "agent_stop", "preempt_site", "host_session_unavailable"}
+                        "transient", "agent_stop", "preempt_site", "preempt_rtc", "host_session_unavailable"}
 HOST_FAILURES = {"doctor", "mode_mismatch", "oom", "no_metrics"}   # failures that implicate the host first
 
 
@@ -367,6 +367,8 @@ def _node_directives(db: DB, node: dict) -> dict:
             **coordmove.directives(db), **owner.directives(db),
             # inbound listeners: the kill switch, dial-back probes, reachability, the observed address (listeners.py)
             **_listener_directives(db, node),
+            # the open network kill switch (D70, opennet.py)
+            **_open_network_directives(db, node),
             # what this node runs of the modules' workloads, with each seat's fence and lease (docs/design/workloads.md)
             "workloads": workloads.directives(db, node),
             # the modules the owner purged there (modcleanup.py)
@@ -376,6 +378,19 @@ def _node_directives(db: DB, node: dict) -> dict:
 def _cleanup_directives(db: DB, node: dict) -> dict:
     from . import modcleanup
     return modcleanup.directives(db, node)
+
+
+def _open_network_off(db: DB, node: dict) -> bool:
+    """Open network is off on this node (D70): the owner's kill switch for it or the fleet, or its `open_network`
+    setting (a managed policy may force it): open host sessions are not placed here (docs/design/host-sessions.md)."""
+    from . import opennet
+    from .settings.apply import flat_values
+    return opennet.disabled(db, node) or flat_values(node).get("open_network") is False
+
+
+def _open_network_directives(db: DB, node: dict) -> dict:
+    from . import opennet
+    return opennet.directives(db, node)
 
 
 def _listener_directives(db: DB, node: dict) -> dict:
@@ -1094,8 +1109,25 @@ def node_view_for_claim(db: DB, node: dict, offered: set, ready: set, free_cpu: 
         pool_startable=containers.startable(node), containers_mode=containers.mode(node), containers_start_s=containers.start_s(node),
         failed_here={r["job_id"] for r in db.q("SELECT DISTINCT job_id FROM attempts WHERE node_id=? AND state='failed'", (nid,))},
         pool_jobs_only=bool(body.get("pool_jobs_only")),
+        open_network_off=_open_network_off(db, node),
         gpu_cap=None if body.get("gpu_jobs") is None else int(body["gpu_jobs"]), gpu_use=_gpu_usage(db, nid, node.get("platform")),
-        paused=frozenset(str(s) for s in body.get("paused") or ()), paused_by=body.get("paused_by"))
+        paused=frozenset(str(s) for s in body.get("paused") or ()), paused_by=body.get("paused_by"),
+        # D71: the agent's full speed (an agent that does not say is never at full speed), the live attempts of each
+        # exclusive class on the node
+        full_speed=body.get("full_speed") is True, full_speed_why=body.get("full_speed_why")
+        if "full_speed" in body else "the agent does not report full speed (older than 2.12)",
+        exclusive_live=exclusive_live(db, nid))
+
+
+def exclusive_live(db: DB, nid: str) -> dict:
+    """{exclusive class: live attempts of run-to-completion stages with that class on the node} (D71)."""
+    out: dict = {}
+    for r in db.q("SELECT j.module, j.stage FROM attempts a JOIN jobs j ON j.job_id=a.job_id "
+                  "WHERE a.node_id=? AND a.state='live'", (nid,)):
+        rtc, cls = modcalls.stage_rtc(r["module"], r["stage"])
+        if rtc and cls:
+            out[cls] = out.get(cls, 0) + 1
+    return out
 
 
 def _job_facts(db: DB, j: dict, cache: dict | None = None, cmp: dict | None = None) -> dict:
@@ -1109,6 +1141,8 @@ def _job_facts(db: DB, j: dict, cache: dict | None = None, cmp: dict | None = No
             "secrets": modcalls.stage_secrets(j["module"], j["stage"]),
             "bootstrap": modcalls.stage_bootstrap(j["module"], j["stage"]),
             "host_session": modcalls.host_session_request(j["module"]),
+            # run-to-completion (D71): full speed or not at all, optionally exclusive within a class on a node
+            **dict(zip(("rtc", "exclusive"), modcalls.stage_rtc(j["module"], j["stage"]))),
             # golden jobs are certification itself: never exempt from it, whatever their stage
             "exempt": j["kind"] != "golden" and modcalls.stage_exempt(j["module"], j["stage"]),
             "placement": placement.facts(db, j, cache)}
@@ -1272,6 +1306,9 @@ def claim(db: DB, node: dict, body: dict) -> dict:
             nv.gpu_use += modcalls.job_uses_gpu(j["module"], res, node.get("platform"))
             if nv.site and res.get("network") == "heavy":
                 nv.site["heavy_running"] += 1                 # the site's budget of network-heavy jobs (sites.py)
+            rtc, cls = modcalls.stage_rtc(j["module"], j["stage"])
+            if rtc and cls:
+                nv.exclusive_live[cls] = nv.exclusive_live.get(cls, 0) + 1    # D71: one per class, this claim's too
             nv.granted += 1
             per_campaign[j["campaign_id"]] = per_campaign.get(j["campaign_id"], 0) + 1
             grant = {"attempt_id": aid, "job_id": j["job_id"], "job_key": j["job_key"],
@@ -1285,6 +1322,8 @@ def claim(db: DB, node: dict, body: dict) -> dict:
             images = jl(j.get("images_json"), [])
             if images:
                 grant["images"] = images
+            if rtc:                         # D71: the agent releases it (preempt_rtc) instead of slowing it
+                grant["run_to_completion"] = True
             if ckpt:                        # the job resumes from its checkpoint: the agent stages these files
                 grant["checkpoint"] = {"files": jl(ckpt["files_json"], [])}
             over = _campaign_settings(db, j, cache=bindings) if j.get("campaign_id") else {}

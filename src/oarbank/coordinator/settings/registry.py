@@ -326,6 +326,11 @@ SETTINGS = (
             "Off: no module runs commands as a host-session account on this computer; running sessions end at once and "
             "their accounts are cleaned (a machine's managed policy can forbid host sessions).", {"type": "boolean"},
             default=True, wire="policy", section="network", tighten="lower", managed=True),
+    Setting("open_network", "Open container networking",
+            "Off: no container (and no host session) on this computer gets open network, whatever its module's approved "
+            "`open` grant (a machine's managed policy can force it off); their requests are refused with network_disabled "
+            "and those running with it are stopped.", {"type": "boolean"}, default=True, wire="policy", section="network",
+            tighten="lower", managed=True),
     Setting("listener_port_range", "Internal listener ports",
             "The local ports listeners bind when their entry names no internal port (each listener gets the same port on "
             "every start while it is free).", {"type": "string", "pattern": r"^\d{4,5}-\d{4,5}$", "maxLength": 11},

@@ -89,6 +89,10 @@ This value can only make the coordinator's setting stricter on this computer, ne
       <string id="inbound_listeners_Help">Disabled: no module listener accepts connections from the internet on this computer, and every router port mapping Oarbank made is removed. Enabled has no effect: the coordinator's setting applies.
 
 This value can only make the coordinator's setting stricter on this computer, never looser; the console shows the setting as Managed on this machine.</string>
+      <string id="open_network">Open container networking</string>
+      <string id="open_network_Help">Disabled: no container on this computer gets open network, whatever its module's approved grant; a module's request for it is refused, and containers running with it are stopped. Enabled has no effect: the coordinator's setting applies.
+
+This value can only make the coordinator's setting stricter on this computer, never looser; the console shows the setting as Managed on this machine.</string>
       <string id="max_slots">CPU slots for jobs (cores)</string>
       <string id="max_slots_Help">The computer's CPU budget for jobs, in cores, whatever the hardware allows: each running job takes its stage's cpu from it, so a stage needing more cpu than this never runs here. It is not a job count: to run one job at a time, set Concurrent jobs to 1. A value higher than the coordinator's has no effect.
 

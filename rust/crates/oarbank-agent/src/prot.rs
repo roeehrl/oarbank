@@ -213,6 +213,7 @@ impl Protection {
                 v.bandwidth = j.bandwidth.clone();
                 v.module = j.module.clone();
                 v.duty = j.caps.iter().any(|c| c == "cooperative_throttle");
+                v.rtc = j.rtc;                          // D71: released instead of slowed
                 views.push(v);
             }
             // services are fleet work too: never the owner's, and stoppable when yieldable (their users go with them)
@@ -279,6 +280,7 @@ impl Protection {
         ci.used_mem_gb = used_mem;
         ci.service_pools = self.service_pools.clone();
         ci.service_reserved_mem_gb = self.service_reserved_mem_gb + self.workload_reserved.1;
+        ci.full_speed_block = self.ctrl.full_speed_block(&r);
         let cap = P::CapacityModel::compute(&ci);
         self.telemetry = json!({
             "mem_used_gb": round1(m.used_gb), "mem_free_pct": if m.ram_gb > 0.0 { round1(100.0 * (1.0 - m.used_gb / m.ram_gb)) } else { 0.0 },
@@ -307,8 +309,8 @@ impl Protection {
             let lower = r.lowered.contains(aid);
             if lower != self.lowered.contains(aid) {
                 let _ = self.registry.set_background(pg, lower, if lower { "PROTECTION_LOWER" } else { "PROTECTION_RESTORE" });
-                if let Some(l) = &j.host_session {
-                    l.lower(lower);                         // the session's processes are the attempt's (D69)
+                if let (Some(l), false) = (&j.host_session, j.rtc) {
+                    l.lower(lower);                         // the session's processes are the attempt's (D69); never D71's
                 }
                 if lower { self.lowered.insert(*aid); } else { self.lowered.remove(aid); }
             }
@@ -320,7 +322,13 @@ impl Protection {
             let site = self.site_hold.as_ref().is_some_and(|(_, heavy)| heavy.contains(aid));
             let pausable = freeze || j.caps.iter().any(|c| c == "cooperative_pause");
             let was_site = self.site_paused.contains_key(aid);
-            if site {
+            if site && j.rtc {
+                // D71: a run-to-completion job is never paused: the hold releases it at once
+                if j.stop.is_none() {
+                    j.stop = Some(crate::jobs::Stop::Release("preempt_rtc".into()));
+                    j.wake.notify_one();
+                }
+            } else if site {
                 let since = *self.site_paused.entry(*aid).or_insert(now);
                 if (!pausable || now - since > max_pause_s) && j.stop.is_none() {
                     j.stop = Some(crate::jobs::Stop::Release("preempt_site".into()));
@@ -335,7 +343,7 @@ impl Protection {
                 fast.remove(aid);
             }
             if pause != (frozen.contains(aid) || j.pause) {
-                if let Some(l) = &j.host_session {
+                if let (Some(l), false) = (&j.host_session, j.rtc) {
                     l.pause(pause);                         // stopped and continued with the attempt, whatever its runner does
                 }
                 if freeze {
@@ -506,6 +514,7 @@ impl P::FastPath for FastPause {
         let Some(scope) = hit.pause else { return 0 };
         let now = crate::doctor::now();
         let mut done = vec![];
+        let mut released: Vec<i64> = vec![];
         {
             let mut t = self.table.lock().unwrap();
             let mut frozen = self.frozen.lock().unwrap();
@@ -518,6 +527,13 @@ impl P::FastPath for FastPause {
                     P::ProtectionScope::Gpu => j.gpu,
                 };
                 if !in_scope || j.stop.is_some() || frozen.contains(aid) || j.pause {
+                    continue;
+                }
+                if j.rtc {
+                    // D71: a run-to-completion job is released, never paused, also between ticks
+                    j.stop = Some(crate::jobs::Stop::Release("preempt_rtc".into()));
+                    j.wake.notify_one();
+                    released.push(*aid);
                     continue;
                 }
                 if j.caps.iter().any(|c| c == "freeze_ok") {
@@ -535,6 +551,11 @@ impl P::FastPath for FastPause {
                 fast.insert(*aid, now);
                 done.push(*aid);
             }
+        }
+        if !released.is_empty() {
+            self.journal.record("attempt_rtc_stopped", "RTC_STOP", Some(&format!("rule:{}", hit.rule)), serde_json::Map::from_iter([
+                ("attempts".to_string(), json!(released)), ("why".to_string(), json!(released.iter().map(|_| "fast_pause").collect::<Vec<_>>())),
+                ("rules".to_string(), json!([hit.rule])), ("via".to_string(), json!(hit.via))]));
         }
         if !done.is_empty() {
             let t = crate::doctor::now();
@@ -646,7 +667,7 @@ mod caps_tests {
         for &(aid, started_at) in jobs {
             t.lock().unwrap().insert(aid, JobState { attempt_id: aid, module: "m".into(), phase: "running".into(), cpu: 1.0, mem_gb: 1.0, gpu: false,
                 pgid: None, stop: None, pause: false, usage: Default::default(), log_bytes: 0, started_at, caps: vec![],
-                bandwidth: None, threads: None, gpu_duty: None, needs: vec![], wake: Default::default(), stop_by: None, host_session: None });
+                bandwidth: None, threads: None, gpu_duty: None, needs: vec![], wake: Default::default(), stop_by: None, host_session: None, rtc: false });
         }
         t
     }
@@ -828,7 +849,7 @@ mod e2e {
         JobState { attempt_id: aid, module: "m".into(), phase: "running".into(), cpu: 1.0, mem_gb: 0.1, gpu: false, pgid: Some(pgid), stop: None,
                    pause: false, usage: Default::default(), log_bytes: 0, started_at: crate::doctor::now(),
                    caps: caps.iter().map(|c| c.to_string()).collect(), bandwidth: None, threads: None, gpu_duty: None, needs: vec![],
-                   wake: Default::default(), stop_by: None, host_session: None }
+                   wake: Default::default(), stop_by: None, host_session: None, rtc: false }
     }
 
     /// Helpers run the installed package's binary: its version is the one they should report, not a channel build's.
@@ -900,6 +921,48 @@ mod e2e {
         p.site_hold = None;
         p.actuate(&r, &table, now, now + 5.0, 600.0);
         assert!(!table.lock().unwrap()[&4].pause);
+    }
+
+    /// D71: a run-to-completion attempt is never paused by the site's hold or by an immediate rule's fast path: both
+    /// release it (`preempt_rtc`) at once, journaling the fast path's release, never an `attempt_paused` naming it.
+    #[test]
+    fn a_site_hold_and_the_fast_path_release_a_run_to_completion_attempt_instead_of_pausing_it() {
+        let tmp = crate::scratch("prot-rtc");
+        let l = Layout::new(tmp.path().to_path_buf());
+        l.ensure().unwrap();
+        let mut p = Protection::new(&l, false);
+        let table = Table::default();
+        let rtc = |aid: i64| JobState { rtc: true, ..state(aid, 900_100 + aid as i32, &["cooperative_pause", "freeze_ok"]) };
+        table.lock().unwrap().insert(1, rtc(1));
+        table.lock().unwrap().insert(2, state(2, 900_102, &["cooperative_pause"]));
+        p.tick(&json!({"desired_state": "active", "limits": {}, "policy": {}}), &Table::default(), &json!({"cpu": {"logical": 4}}));
+        let r = P::ProtectionTickResult { paused: Default::default(), ..p.last.clone().unwrap() };
+        let now = crate::doctor::now();
+        p.site_hold = Some(("site home: an upload phase".into(), BTreeSet::from([1, 2])));
+        p.actuate(&r, &table, now, now, 600.0);
+        {
+            let t = table.lock().unwrap();
+            assert!(matches!(&t[&1].stop, Some(crate::jobs::Stop::Release(x)) if x == "preempt_rtc"), "released at once");
+            assert!(!t[&1].pause && !p.frozen.lock().unwrap().contains(&1), "never paused");
+            assert!(t[&2].pause && t[&2].stop.is_none(), "other network-heavy work still pauses");
+        }
+        // the fast path between ticks
+        let journal = Arc::new(P::DecisionJournal::in_memory());
+        let fast_table = Table::default();
+        fast_table.lock().unwrap().insert(3, rtc(3));
+        fast_table.lock().unwrap().insert(4, state(4, 900_104, &["cooperative_pause"]));
+        let f = FastPause { table: fast_table.clone(), registry: p.registry.clone(), journal: journal.clone(),
+                            frozen: Default::default(), fast_paused: Default::default() };
+        let hit = P::PhaseHit { key: "call#0".into(), rule: "call".into(), block: 0, pause: Some(P::ProtectionScope::All),
+                                event_t: crate::doctor::now(), via: "watch" };
+        assert_eq!(P::FastPath::phase_on(&f, &hit), 1, "one attempt paused");
+        let t = fast_table.lock().unwrap();
+        assert!(matches!(&t[&3].stop, Some(crate::jobs::Stop::Release(x)) if x == "preempt_rtc") && !t[&3].pause);
+        assert!(t[&4].pause);
+        let recs = journal.recent_records();
+        let stopped: Vec<_> = recs.iter().filter(|r| r.kind() == "attempt_rtc_stopped").collect();
+        assert_eq!((stopped.len(), stopped[0].get("attempts")), (1, Some(&json!([3]))));
+        assert!(recs.iter().filter(|r| r.kind() == "attempt_paused").all(|r| r.get("attempts") == Some(&json!([4]))));
     }
 
     /// CPU seconds the container uses over `secs`.

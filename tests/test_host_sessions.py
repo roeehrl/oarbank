@@ -95,9 +95,8 @@ def test_the_request_is_the_highest_trust_and_open_is_its_own_grant(db, tmp_path
     req = modsandbox.requests(man, tmp_path)
     assert req["network_open"] == ["host_session"] and "OPEN NETWORK (any address, not filtered by the agent) for: " \
                                                       "host sessions" in modsandbox.describe(req)
-    # the container change adds its surface to the same family
-    modsandbox.add_network_open(req, "containers")
-    assert req["network_open"] == ["containers", "host_session"]
+    assert modsandbox.describe(req).count("OPEN NETWORK") == 1, "one line for every surface (D70)"
+    assert "open:host_session" in modsandbox.full_trust(req)
 
 
 def test_the_release_carries_the_pool_never_accounts_and_jobs_reserve_the_pool_of_their_account_pool(db):
@@ -177,6 +176,14 @@ def test_every_reason_code_in_its_order_then_the_job_runs_and_the_next_waits(db)
     g = claim(db, n)
     assert len(g) == 1 and g[0]["kind"] == "golden"
     assert json.loads(db.one("SELECT resources_json FROM jobs WHERE job_id=?", (g[0]["job_id"],))["resources_json"])["pools"] == {POOL: 1}
+
+
+def test_an_open_session_waits_while_open_network_is_off():
+    """D70: the open network kill switch and the open_network setting keep open host sessions off a node."""
+    node = {"facts_json": json.dumps({"host_session": report()})}
+    assert hostsessions.check(node, "toy", "macos-ci", "open") is None
+    assert hostsessions.check(node, "toy", "macos-ci", "open", open_off=True)[0] == "HOST_SESSION_OPEN_NETWORK_OFF"
+    assert hostsessions.check(node, "toy", "macos-ci", "none", open_off=True) is None, "only open sessions"
 
 
 def test_busy_is_the_wait_once_everything_else_holds(db):

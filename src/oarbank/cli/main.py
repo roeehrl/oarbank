@@ -1955,6 +1955,24 @@ def _mapping_line(m: dict) -> str:
             + ("  permanent" if m.get("permanent") else "") + (f"  error: {m['error']}" if m.get("error") else ""))
 
 
+def cmd_open_network(a):
+    """oarbank open-network status|disable|resume [--node N | --all]: the open network kill switch (D70): modules approved
+    for open container networking lose it on the node (or the fleet) at the next heartbeat."""
+    if a.action == "status":
+        v = api("GET", "/api/v1/open-network" + (f"?node={a.node}" if a.node else ""))
+        if a.json:
+            print(json.dumps(v, indent=1, default=str))
+            return
+        print("open network: " + ("disabled for the whole fleet" if v["fleet"] else "allowed for the fleet"))
+        for n in v.get("nodes") or []:
+            print(f"  {n['hostname']} ({n['node_id']}): " + ("disabled on this node" if n["disabled"] else "allowed"))
+        return
+    if bool(a.all) == bool(a.node):
+        sys.exit(f"oarbank open-network {a.action} --node <node> | --all")
+    res = run_op(f"network.{a.action}_open", "fleet" if a.all else a.node, {}, a.reason, a.yes)
+    print(json.dumps(res.get("result"), indent=1, default=str))
+
+
 def cmd_listener(a):
     """oarbank listener list|show|mappings|set|remove|probe|disable|resume: inbound listeners (a module accepting
     connections from the internet on nodes the owner assigns). The agent's results are printed as it words them."""
@@ -2341,6 +2359,15 @@ def parser() -> argparse.ArgumentParser:
     hs.add_argument("--reason")
     hs.add_argument("--yes", "-y", action="store_true")
     hs.set_defaults(fn=cmd_host_session)
+    on = sub.add_parser("open-network", help="the open network kill switch: status, disable|resume --node N | --all "
+                                             "(containers of modules approved for open network lose it there)")
+    on.add_argument("action", choices=["status", "disable", "resume"])
+    on.add_argument("--node", help="one node")
+    on.add_argument("--all", action="store_true", help="disable, resume: the whole fleet")
+    on.add_argument("--json", action="store_true")
+    on.add_argument("--reason")
+    on.add_argument("--yes", "-y", action="store_true")
+    on.set_defaults(fn=cmd_open_network)
     li = sub.add_parser("listener", help="inbound listeners: list, show <node> <key>, mappings (router mappings), set <node> "
                                          "<key> (the node's entry; signing mode: oarbank node sign), remove, probe (check "
                                          "from outside now), disable|resume --node N | --all (the kill switch)")

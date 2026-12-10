@@ -932,6 +932,9 @@ def _approve_impact(db, r):
     return {"module": f"{n} {v}", "grants": modsandbox.describe(st["requests"]),
             "net": (st["requests"].get("net") or {}).get("mode", "none"),
             "allow": (st["requests"].get("net") or {}).get("allow") or [],
+            # D70: open network scopes, and every full-trust grant the approval carries (the page marks each)
+            "open_network": st["requests"].get("network_open") or [],
+            "full_trust": modsandbox.full_trust(st["requests"]),
             "tools": {t["id"]: {"trust": t["trust"], "version": t.get("version"), "arch": t.get("arch") or "any",
                                 "defined": t["id"] in tools.definitions(db)} for t in st["requests"].get("tools") or []},
             "gpu": (st["requests"].get("devices") or {}).get("gpu", "none"),
@@ -2400,6 +2403,34 @@ def _kill_switch(on: bool):
 
 
 HANDLERS["listeners.disable"] = Handler(target_type="node", apply=_kill_switch(True), snapshot=_listener_snap)
+
+
+def _open_network_snap(db, req):
+    from . import opennet
+    n = db.one("SELECT node_id, open_network_disabled FROM nodes WHERE node_id=? OR hostname=?", (req.target, req.target))
+    return {"fleet_disabled": bool(db.get_state(opennet.FLEET_DISABLED, False)),
+            **({"node_disabled": bool(n["open_network_disabled"])} if n else {})}
+
+
+def _open_network_switch(on: bool):
+    """network.disable_open / network.resume_open (D70): the kill switch for a node, or the fleet (`fleet`, `all`)."""
+    def apply(db, req):
+        from . import opennet
+        kind = "open_network_disabled" if on else "open_network_resumed"
+        if req.target in (None, "", "fleet", "all"):
+            db.set_state(opennet.FLEET_DISABLED, on)
+            db.event(kind, actor=req.actor, reason=f"fleet: {req.reason or ''}".strip())
+            return {"scope": "fleet", "open_network_disabled": on}
+        nid = _nid(db, req)
+        db.x("UPDATE nodes SET open_network_disabled=? WHERE node_id=?", (1 if on else 0, nid))
+        db.event(kind, actor=req.actor, node_id=nid, reason=req.reason)
+        return {"scope": "node", "node": nid, "open_network_disabled": on,
+                "fleet_disabled": bool(db.get_state(opennet.FLEET_DISABLED, False))}
+    return apply
+
+
+HANDLERS["network.disable_open"] = Handler(target_type="node", apply=_open_network_switch(True), snapshot=_open_network_snap)
+HANDLERS["network.resume_open"] = Handler(target_type="node", apply=_open_network_switch(False), snapshot=_open_network_snap)
 HANDLERS["listeners.resume"] = Handler(target_type="node", apply=_kill_switch(False), snapshot=_listener_snap)
 
 

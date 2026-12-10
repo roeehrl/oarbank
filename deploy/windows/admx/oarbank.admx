@@ -212,6 +212,17 @@
         <decimal value="0" />
       </disabledValue>
     </policy>
+    <policy name="open_network" class="Machine" displayName="$(string.open_network)" explainText="$(string.open_network_Help)"
+            key="SOFTWARE\Policies\Codonic\Oarbank\Agent\Settings" valueName="open_network">
+      <parentCategory ref="NodeSettings" />
+      <supportedOn ref="SUPPORTED_Oarbank_2_12" />
+      <enabledValue>
+        <decimal value="1" />
+      </enabledValue>
+      <disabledValue>
+        <decimal value="0" />
+      </disabledValue>
+    </policy>
     <policy name="max_slots" class="Machine" displayName="$(string.max_slots)" explainText="$(string.max_slots_Help)"
             presentation="$(presentation.max_slots)" key="SOFTWARE\Policies\Codonic\Oarbank\Agent\Settings">
       <parentCategory ref="NodeSettings" />
