@@ -517,7 +517,7 @@ OPS: list[Operation] = [
               tier="T1", category="modify", reverses="listeners.disable", idempotency="declarative",
               routes=OPR("listeners.resume"), cli=["oarbank listener resume --node <node>", "oarbank listener resume --all"],
               gui=CON("listeners.resume")),
-    # ------------------------------------------------------------------ open network (docs/design/open-network.md, D64)
+    # ------------------------------------------------------------------ open network (docs/design/open-network.md, D70)
     Operation(id="network.disable_open", area="nodes", summary="The open network kill switch for a node or the fleet: no container gets open network, and containers running with it are stopped, at the next heartbeat",
               tier="T0", category="modify", reverses="network.resume_open", idempotency="declarative",
               routes=OPR("network.disable_open"), cli=["oarbank open-network disable --node <node>", "oarbank open-network disable --all"],

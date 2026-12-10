@@ -195,15 +195,18 @@ def requests(manifest, bundle) -> dict:
     if sb is None or not sb.requests():
         return {}
     from . import modimages
-    out = {"contract": sb.contract, "net": {"mode": sb.net.mode, "allow": sorted(sb.net.allow),
-                                            # open network (D64): a full-trust grant of its own, only when requested
-                                            **({"open": sorted(sb.net.open)} if getattr(sb.net, "open", None) else {})},
+    out = {"contract": sb.contract, "net": {"mode": sb.net.mode, "allow": sorted(sb.net.allow)},
            "tools": sorted(({"id": t.id, "trust": t.trust, **({"version": t.version} if t.version else {}),
                              **({"arch": t.arch} if t.arch != "any" else {})} for t in sb.tools), key=lambda t: t["id"]),
            "devices": {"gpu": sb.devices.gpu}, "exec_writable": sb.exec_writable,
            "containers": sorted(({"image": c.image, "platform": c.platform} for c in sb.containers), key=lambda c: c["image"])}
     if sb.container_sets:
         out["container_sets"] = modimages.set_requests(manifest, bundle)
+    # open network (D70, docs/design/open-network.md): one request key for every surface that asks for it (containers
+    # through `[sandbox.net] open`; host sessions through their `network = "open"`), only when requested
+    scopes = open_scopes(manifest)
+    if scopes:
+        out["network_open"] = scopes
     if any("gpu" in s.requires.pools for s in manifest.stages):
         out["container_gpu"] = True
     if sb.folders:
@@ -270,8 +273,8 @@ def describe(req: dict) -> str:
         out.append("network egress to ANY public address (full trust)")
     elif net.get("mode") not in (None, "none"):
         out.append(f"network mode {net['mode']}")
-    for scope in net.get("open") or []:          # D64 (docs/design/open-network.md)
-        out.append(OPEN_TEXT.get(scope, f"OPEN network for its {scope} (full trust)"))
+    if req.get("network_open"):                  # D70 (docs/design/open-network.md)
+        out.append(open_text(req["network_open"]))
     if req.get("tools"):
         out.append("host tools " + ", ".join(
             t["id"] + (f" {t['version']}" if t.get("version") else "") + "".join(
@@ -296,15 +299,34 @@ def describe(req: dict) -> str:
     return "; ".join(out)
 
 
-OPEN_TEXT = {"containers": "OPEN network for its containers: any address, including this computer's local network and its "
-                           "loopback services through the container VM (full trust)"}
+OPEN_SCOPE_WORDS = {"containers": "containers", "host_session": "host sessions"}
+
+
+def open_scopes(manifest) -> list[str]:
+    """The surfaces a manifest asks open network for (D70): `containers` from `[sandbox.net] open`, and `host_session`
+    when its host session declares `network = "open"` (docs/design/host-sessions.md)."""
+    sb = getattr(manifest, "sandbox", None)
+    out = set(getattr(getattr(sb, "net", None), "open", None) or [])
+    hs = getattr(sb, "host_session", None)
+    if hs is not None and getattr(hs, "network", None) == "open":
+        out.add("host_session")
+    return sorted(out)
+
+
+def open_text(scopes: list[str]) -> str:
+    """The approval's words for the open network grant: one line for every surface it covers."""
+    text = ("OPEN NETWORK (any address, not filtered by the agent) for: "
+            + ", ".join(OPEN_SCOPE_WORDS.get(s, s) for s in scopes))
+    if "containers" in scopes:
+        text += " (containers also reach this computer's local network and, through the container VM, its loopback services)"
+    return text + "; full trust"
 
 
 def full_trust(req: dict) -> list[str]:
     """The full-trust grants a version requests (the approval page marks each): egress to any public address, and each
-    open network scope (D64)."""
+    open network surface (D70)."""
     net = req.get("net") or {}
-    return (["egress-any"] if net.get("mode") == "egress-any" else []) + [f"open:{s}" for s in net.get("open") or []]
+    return (["egress-any"] if net.get("mode") == "egress-any" else []) + [f"open:{s}" for s in req.get("network_open") or []]
 
 
 def _listener_text(x: dict) -> str:

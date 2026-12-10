@@ -64,7 +64,7 @@ pub struct BrokerGrant {
     pub gpu: bool,
     pub workdir: PathBuf,
     pub module_data: PathBuf,
-    /// The module version's approved `[sandbox.net] open` lists `containers` (D64): its containers may ask for open
+    /// The module version's approved `[sandbox.net] open` lists `containers` (D70): its containers may ask for open
     /// network. `net.mode` never grants it.
     pub network_granted: bool,
     /// The node's open network switch (opennet.rs): off while the owner's kill switch or `open_network` setting is.
@@ -582,7 +582,7 @@ async fn run(sh: &Arc<Shared>, req: &Value) -> Result<Value, Refusal> {
     let timeout = spec.timeout_s;
     sh.ran.store(true, Ordering::SeqCst);
     let t0 = Instant::now();
-    // a container with open network stops when the owner turns it off (D64): its own cancel flag follows the attempt's
+    // a container with open network stops when the owner turns it off (D70): its own cancel flag follows the attempt's
     // and the switch
     let open = spec.network;
     let switched = Arc::new(AtomicBool::new(false));
@@ -1033,7 +1033,7 @@ mod tests {
         assert!(plan_spec(&req(json!({"network": true})), &net).unwrap().docker_args().windows(2).any(|w| w == ["--network", "bridge"]));
     }
 
-    /// D64 (docs/design/open-network.md): a container gets open network only with the approved `open` grant for
+    /// D70 (docs/design/open-network.md): a container gets open network only with the approved `open` grant for
     /// containers, and only while the owner allows it here; it then carries the `oarbank.network=open` label.
     #[test]
     fn open_network_needs_the_grant_and_the_owners_switch() {
@@ -1349,7 +1349,7 @@ mod tests {
         eventually("the attempt's containers to be removed", || rt.with(|s| s.removed.contains(&42))).await;
     }
 
-    /// D64: a container running with open network is stopped when the owner turns open networking off here, and its
+    /// D70: a container running with open network is stopped when the owner turns open networking off here, and its
     /// run answers `network_disabled`; a container without network is not touched by the switch.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_switch_stops_a_container_running_with_open_network() {

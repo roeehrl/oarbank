@@ -52,7 +52,7 @@ pub struct FleetJobView {
     /// Every process of the job (its group's members): whose GPU time the duty governor checks against `gpu_duty`.
     /// Empty: the group leader (`pgid`) alone.
     pub pids: Vec<i32>,
-    /// Its stage is run-to-completion (D65, docs/design/run-to-completion.md): never lowered, throttled, duty-cycled or
+    /// Its stage is run-to-completion (D71, docs/design/run-to-completion.md): never lowered, throttled, duty-cycled or
     /// paused; whatever would act on it releases it (`preempt_rtc`).
     pub rtc: bool,
 }
@@ -307,7 +307,7 @@ pub struct ProtectionController {
     on_battery: bool,
     /// The GPU duty governor (D50): the AIMD budget under the certified ceiling and the compliance check.
     pub duty: DutyGovernor,
-    /// D65: the run-to-completion attempts released on the last tick (journaled once each), the rules acting on fleet
+    /// D71: the run-to-completion attempts released on the last tick (journaled once each), the rules acting on fleet
     /// work this tick (lowering, pausing, protecting, gating the GPU, a during phase on), and the CPU fleet work may use
     /// before any cap (what a CPU cap binds against).
     last_rtc_stopped: BTreeSet<i64>,
@@ -1037,7 +1037,7 @@ impl ProtectionController {
         di.lowering = i.lowering;
         self.lowering = i.lowering;
         self.probe_requested = false;
-        // a run-to-completion job (D65) gets no throttle document and is never probed: whatever would act on it releases it
+        // a run-to-completion job (D71) gets no throttle document and is never probed: whatever would act on it releases it
         // below
         di.jobs = i
             .jobs
@@ -1362,7 +1362,7 @@ impl ProtectionController {
         }
         let pause_rules: Vec<String> = di.pause_rules.iter().map(|r| r.0.clone()).collect();
         let lower_rules = di.lower_rules.clone();
-        // D65: the rules that act on fleet work now (a reserve-only rule shapes admission, never a running job)
+        // D71: the rules that act on fleet work now (a reserve-only rule shapes admission, never a running job)
         let mut acting: Vec<String> = self
             .evaluator
             .active_rules
@@ -1499,7 +1499,7 @@ impl ProtectionController {
             self.last_arm = arm_now;
         }
         self.on_battery = i.on_battery;
-        // D65: before anything journals a pause or a lowering, no run-to-completion attempt is in either
+        // D71: before anything journals a pause or a lowering, no run-to-completion attempt is in either
         self.release_rtc(&mut r, i);
         self.journal_fleet_action(true, &r.paused, pause_rules, &out.reason);
         self.journal_fleet_action(false, &r.lowered, lower_rules, &out.reason);
@@ -1541,7 +1541,7 @@ impl ProtectionController {
         r
     }
 
-    /// D65 (docs/design/run-to-completion.md): take every run-to-completion attempt out of this tick's lowered and paused
+    /// D71 (docs/design/run-to-completion.md): take every run-to-completion attempt out of this tick's lowered and paused
     /// sets and throttle documents, and release it (`preempt_rtc`) when protection would have acted on it: lowered,
     /// paused, throttled, a CPU or thread cap below what fleet work may use, or a GPU gate while it uses the GPU. An
     /// attempt the tick already evicts keeps that eviction's reason.
@@ -1590,7 +1590,7 @@ impl ProtectionController {
         self.last_rtc_stopped = now;
     }
 
-    /// D65: why fleet work would not run at full speed here now (None: it would), from the last tick: the memory guard,
+    /// D71: why fleet work would not run at full speed here now (None: it would), from the last tick: the memory guard,
     /// the local pause, any protection constraint beyond a reservation (a CPU cap below what fleet work may use, slots,
     /// threads, a GPU limit, a pause scope, pool-jobs-only, an evict, no admission), a rule acting on fleet work, the
     /// dynamic layer above rung 0 or probing, or an A/B harness run in progress. The capacity adds what it knows (the

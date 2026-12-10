@@ -59,12 +59,12 @@ pub struct JobState {
     /// The agent is stopping (agent.rs `stop_jobs`): the runner is killed at this instant at the latest, whatever its
     /// own grace, so the agent ends within its service manager's stop timeout.
     pub stop_by: Option<Instant>,
-    /// Its stage is run-to-completion (D65, docs/design/run-to-completion.md): protection never lowers, throttles or
+    /// Its stage is run-to-completion (D71, docs/design/run-to-completion.md): protection never lowers, throttles or
     /// pauses it; whatever would releases it (`preempt_rtc`). A host session started for the attempt gets the same.
     pub rtc: bool,
 }
 
-/// Whether the job runs a run-to-completion stage (D65): the grant says so, or the module's entry in the signed release
+/// Whether the job runs a run-to-completion stage (D71): the grant says so, or the module's entry in the signed release
 /// marks its stage (either only ever makes the job yield by stopping instead of slowing).
 pub fn is_rtc(grant: &Value, entry: &Value) -> bool {
     let stage = grant["spec"]["stage"].as_str();
@@ -441,7 +441,7 @@ async fn execute(ctx: &Ctx, grant: &Value, ws: &Path, hard_deadline: Option<Inst
         let grant = crate::broker::BrokerGrant { attempt_id: aid, module: module.to_string(), approved_images: images, sets,
             job_images, gpu,
             workdir: ws.to_path_buf(), module_data: data.clone(),
-            // D64: open container network only with the approved `open` grant for containers, never from net.mode
+            // D70: open container network only with the approved `open` grant for containers, never from net.mode
             network_granted: entry["sandbox"]["net"]["open"].as_array().is_some_and(|o| o.iter().any(|s| s == "containers")),
             open_network: crate::opennet::flag(),
             #[cfg(windows)]

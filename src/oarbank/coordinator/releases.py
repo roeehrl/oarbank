@@ -130,7 +130,7 @@ def module_entry(name: str, version: str, digest: str, path, platform: str = pla
                "platforms": list(st.requires.platforms), **({"bootstrap": True} if st.bootstrap else {}),
                **({"checkpoint": {"max_mb": st.checkpoint.max_mb, "min_interval_s": st.checkpoint.min_interval_s}}
                   if st.checkpoint else {}),
-               # run-to-completion (D65): the agent releases such a job (preempt_rtc) instead of slowing it
+               # run-to-completion (D71): the agent releases such a job (preempt_rtc) instead of slowing it
                **({"run_to_completion": True, **({"exclusive": st.exclusive} if st.exclusive else {})}
                   if getattr(st, "run_to_completion", False) else {}),
                # the cleanup stage: the agent runs it before it deletes the module's data on the node (cleanup.rs)
@@ -179,7 +179,7 @@ def module_entry(name: str, version: str, digest: str, path, platform: str = pla
                         # their bytes): the module's ceilings; the owner's per-node entries are in the node statement
                         "net": {"mode": sb.net.mode, "allow": list(sb.net.allow),
                                 **({"inbound": inbound_entries(sb)} if getattr(sb.net, "inbound", None) else {}),
-                                # open network (D64): the scopes approved for it, only when declared
+                                # open network (D70): the scopes approved for it, only when declared
                                 **({"open": list(sb.net.open)} if getattr(sb.net, "open", None) else {})},
                         "tools": [{"id": t.id, "trust": t.trust, "version": t.version, "arch": t.arch} for t in sb.tools],
                         "devices": {"gpu": sb.devices.gpu}, "exec_writable": sb.exec_writable,

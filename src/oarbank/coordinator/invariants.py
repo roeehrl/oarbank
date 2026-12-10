@@ -60,7 +60,7 @@ Safety (must hold after every committed transaction):
       later ring was told `go` before every earlier ring of its rollout finished and baked
   S31 every `go` was granted while the node was eligible: online, inside its window, not held, not pinned to another
       version (from the rollout journal: each grant with the eligibility recorded beside it)
-  S32 a run-to-completion attempt is never lowered, throttled or paused: no `attempt_lowered`, `attempt_paused` or GPU
+  S33 a run-to-completion attempt is never lowered, throttled or paused: no `attempt_lowered`, `attempt_paused` or GPU
       duty record names an attempt whose stage (at the attempt's module version) is run-to-completion, and every
       `attempt_rtc_stopped` record's attempts ended within a minute (from the decision journal; reads the catalogue's
       manifests; docs/design/run-to-completion.md)
@@ -464,7 +464,7 @@ def s28_gpu_duty_within_ceiling_and_enforced(db: DB, since: float = 0.0, now: fl
     return out
 
 
-S32_RELEASE_S = 60.0     # a released run-to-completion attempt ends within this (the runner's stop grace plus slack)
+S33_RELEASE_S = 60.0     # a released run-to-completion attempt ends within this (the runner's stop grace plus slack)
 
 
 def _rtc_attempt(db: DB, aid, cache: dict) -> bool:
@@ -481,8 +481,8 @@ def _rtc_attempt(db: DB, aid, cache: dict) -> bool:
     return cache[aid]
 
 
-def s32_run_to_completion_never_slowed(db: DB, since: float = 0.0, now: float | None = None):
-    """S32: a run-to-completion attempt is never in a lowered, throttled or paused state (D65)."""
+def s33_run_to_completion_never_slowed(db: DB, since: float = 0.0, now: float | None = None):
+    """S33: a run-to-completion attempt is never in a lowered, throttled or paused state (D71)."""
     t_now = time.time() if now is None else now
     out, cache = [], {}
     for r in db.q("SELECT node_id, seq, t, kind, record_json FROM protection_decisions WHERE t>=? AND kind IN "
@@ -492,14 +492,14 @@ def s32_run_to_completion_never_slowed(db: DB, since: float = 0.0, now: float | 
         if r["kind"] == "attempt_rtc_stopped":
             for aid in named:
                 a = db.one("SELECT state, ended_at FROM attempts WHERE attempt_id=?", (aid,))
-                if a is not None and a["state"] == "live" and t_now - (r["t"] or 0) > S32_RELEASE_S:
-                    out.append(f"S32 node {r['node_id']} journal #{r['seq']}: run-to-completion attempt {aid} was released "
+                if a is not None and a["state"] == "live" and t_now - (r["t"] or 0) > S33_RELEASE_S:
+                    out.append(f"S33 node {r['node_id']} journal #{r['seq']}: run-to-completion attempt {aid} was released "
                                f"but is still live {t_now - (r['t'] or 0):.0f} s later")
             continue
         for aid in named:
             if _rtc_attempt(db, aid, cache):
                 what = {"attempt_lowered": "lowered", "attempt_paused": "paused"}.get(r["kind"], "given a GPU duty")
-                out.append(f"S32 node {r['node_id']} journal #{r['seq']}: run-to-completion attempt {aid} was {what}")
+                out.append(f"S33 node {r['node_id']} journal #{r['seq']}: run-to-completion attempt {aid} was {what}")
     return out
 
 
@@ -648,7 +648,7 @@ SAFETY = [s1_single_canonical, s2_done_has_canonical, s3_canonical_current_gener
           s22_bootstrap_results_are_pinned, s23_resume_from_own_checkpoint, s24_listeners_granted_and_assigned,
           s25_immediate_phases_pause_at_once, s26_single_seat,
           s28_gpu_duty_within_ceiling_and_enforced, s27_site_uplink_budget, s29_rollout_cap,
-          s30_no_node_ahead_of_coordinator, s31_go_only_when_eligible, s32_run_to_completion_never_slowed]
+          s30_no_node_ahead_of_coordinator, s31_go_only_when_eligible, s33_run_to_completion_never_slowed]
 
 
 def check_all(db: DB) -> list[str]:

@@ -1,4 +1,4 @@
-//! Run-to-completion jobs (D65, docs/design/run-to-completion.md): never lowered, throttled, duty-cycled or paused;
+//! Run-to-completion jobs (D71, docs/design/run-to-completion.md): never lowered, throttled, duty-cycled or paused;
 //! whatever would act on one releases it (`preempt_rtc`), and the node reports full speed only while nothing would.
 
 mod common;
@@ -161,7 +161,7 @@ fn memory_pressure_and_a_pause_rule_end_full_speed() {
     assert!(capacity(&ctl, &r, |_| {}).full_speed);
 }
 
-/// The property behind S32, over random rules, modes, jobs and ticks: no run-to-completion attempt is ever lowered,
+/// The property behind S33, over random rules, modes, jobs and ticks: no run-to-completion attempt is ever lowered,
 /// paused or sent a throttle document, no pause or lowering record names one, and marking some jobs run-to-completion
 /// never changes how the other jobs yield.
 #[test]

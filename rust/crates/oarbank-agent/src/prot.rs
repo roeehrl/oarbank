@@ -210,7 +210,7 @@ impl Protection {
                 v.bandwidth = j.bandwidth.clone();
                 v.module = j.module.clone();
                 v.duty = j.caps.iter().any(|c| c == "cooperative_throttle");
-                v.rtc = j.rtc;                          // D65: released instead of slowed
+                v.rtc = j.rtc;                          // D71: released instead of slowed
                 views.push(v);
             }
             // services are fleet work too: never the owner's, and stoppable when yieldable (their users go with them)
@@ -317,7 +317,7 @@ impl Protection {
             let pausable = freeze || j.caps.iter().any(|c| c == "cooperative_pause");
             let was_site = self.site_paused.contains_key(aid);
             if site && j.rtc {
-                // D65: a run-to-completion job is never paused: the hold releases it at once
+                // D71: a run-to-completion job is never paused: the hold releases it at once
                 if j.stop.is_none() {
                     j.stop = Some(crate::jobs::Stop::Release("preempt_rtc".into()));
                     j.wake.notify_one();
@@ -521,7 +521,7 @@ impl P::FastPath for FastPause {
                     continue;
                 }
                 if j.rtc {
-                    // D65: a run-to-completion job is released, never paused, also between ticks
+                    // D71: a run-to-completion job is released, never paused, also between ticks
                     j.stop = Some(crate::jobs::Stop::Release("preempt_rtc".into()));
                     j.wake.notify_one();
                     released.push(*aid);
@@ -914,7 +914,7 @@ mod e2e {
         assert!(!table.lock().unwrap()[&4].pause);
     }
 
-    /// D65: a run-to-completion attempt is never paused by the site's hold or by an immediate rule's fast path: both
+    /// D71: a run-to-completion attempt is never paused by the site's hold or by an immediate rule's fast path: both
     /// release it (`preempt_rtc`) at once, journaling the fast path's release, never an `attempt_paused` naming it.
     #[test]
     fn a_site_hold_and_the_fast_path_release_a_run_to_completion_attempt_instead_of_pausing_it() {

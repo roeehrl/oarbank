@@ -658,7 +658,7 @@ impl Agent {
         self.hooks.on_directives(d);
         self.observe_cleanup(d);
         self.directives = d.clone();
-        crate::opennet::configure(d);           // the open network kill switch and setting (D64)
+        crate::opennet::configure(d);           // the open network kill switch and setting (D70)
         self.configure_gate();
         // the coordinator's hint for an on-demand runtime: container work this node could run waits (containers_gate.rs)
         self.gate.wanted = d["containers_wanted"].as_bool().unwrap_or(false);
@@ -1692,7 +1692,7 @@ impl Agent {
                           "ready_datasets": staging::ready(&self.layout), "pool_jobs_only": cap.is_some_and(|c| c.pool_jobs_only),
                           "gpu_jobs": cap.and_then(|c| c.gpu_jobs), "paused": cap.map(|c| c.paused.clone()).unwrap_or_default(),
                           "paused_by": cap.and_then(|c| c.paused_by.clone()),
-                          // D65: run-to-completion jobs are granted only while fleet work runs at full speed here
+                          // D71: run-to-completion jobs are granted only while fleet work runs at full speed here
                           "full_speed": cap.is_some_and(|c| c.full_speed),
                           "full_speed_why": match cap {
                               Some(c) => json!(c.full_speed_why),

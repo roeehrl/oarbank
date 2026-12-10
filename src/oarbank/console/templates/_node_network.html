@@ -17,7 +17,7 @@
     {% if L.disabled.node %}{{ m.op_form("listeners.resume", n.node_id, "Resume listeners", confirm="Allow listeners on " ~ n.hostname ~ " again?", return_to=back) }}
     {% else %}{{ m.op_form("listeners.disable", n.node_id, "Disable listeners", cls="danger", return_to=back) }}{% endif %}
   </div>
-  {% set O = d.open_network %}{# the open network kill switch (docs/design/open-network.md, D64) #}
+  {% set O = d.open_network %}{# the open network kill switch (docs/design/open-network.md, D70) #}
   {% if O %}<div class="row" style="margin-top:6px">
     <span class="small">{% if O.fleet %}<span class="chip bad">open container network disabled for the fleet</span>
       {% elif O.node %}<span class="chip bad">open container network disabled on this node</span>

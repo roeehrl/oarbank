@@ -1,4 +1,4 @@
-//! Open network (PLAN D64, docs/design/open-network.md): whether this node lets containers of modules approved for
+//! Open network (PLAN D70, docs/design/open-network.md): whether this node lets containers of modules approved for
 //! `[sandbox.net] open = ["containers"]` run with open network now. Off while the owner's kill switch is engaged for the
 //! node or the fleet (`open_network_disabled` in the heartbeat reply) or the node's `open_network` setting is off (a
 //! machine's managed policy can force it off), and until the first heartbeat reply says otherwise (fail closed).

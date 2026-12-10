@@ -932,8 +932,8 @@ def _approve_impact(db, r):
     return {"module": f"{n} {v}", "grants": modsandbox.describe(st["requests"]),
             "net": (st["requests"].get("net") or {}).get("mode", "none"),
             "allow": (st["requests"].get("net") or {}).get("allow") or [],
-            # D64: open network scopes, and every full-trust grant the approval carries (the page marks each)
-            "open_network": (st["requests"].get("net") or {}).get("open") or [],
+            # D70: open network scopes, and every full-trust grant the approval carries (the page marks each)
+            "open_network": st["requests"].get("network_open") or [],
             "full_trust": modsandbox.full_trust(st["requests"]),
             "tools": {t["id"]: {"trust": t["trust"], "version": t.get("version"), "arch": t.get("arch") or "any",
                                 "defined": t["id"] in tools.definitions(db)} for t in st["requests"].get("tools") or []},
@@ -2331,7 +2331,7 @@ def _open_network_snap(db, req):
 
 
 def _open_network_switch(on: bool):
-    """network.disable_open / network.resume_open (D64): the kill switch for a node, or the fleet (`fleet`, `all`)."""
+    """network.disable_open / network.resume_open (D70): the kill switch for a node, or the fleet (`fleet`, `all`)."""
     def apply(db, req):
         from . import opennet
         kind = "open_network_disabled" if on else "open_network_resumed"

@@ -1,4 +1,4 @@
-"""Open network grants (PLAN D64, docs/design/open-network.md): the owner's kill switch.
+"""Open network grants (PLAN D70, docs/design/open-network.md): the owner's kill switch.
 
 A module version's `[sandbox.net] open` scopes (`containers`) are approved with its other grants (modsandbox) and reach
 agents in the release (releases.module_entry). The owner can turn open networking off for one node or the whole fleet at

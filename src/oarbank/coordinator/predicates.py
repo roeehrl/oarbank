@@ -78,7 +78,7 @@ class NodeView:
     campaign_rules: object = None     # (campaign_id) -> {key: value}: what a running campaign holds its jobs to here
     site: dict | None = None          # sites.claim_view: the node's site, its uplink hold and network-heavy jobs running
     release_of: object = None         # () -> releases.node_release(node): read only when a release check fails
-    full_speed: bool = False          # D65: the agent's capacity says fleet work runs at full speed here now
+    full_speed: bool = False          # D71: the agent's capacity says fleet work runs at full speed here now
     full_speed_why: str | None = None # why not, in the agent's words
     exclusive_live: dict = field(default_factory=dict)   # {exclusive class: live run-to-completion attempts here}
     agent_min: str | None = None      # the oldest agent this coordinator serves (its fleet release's agent_min, D61)
@@ -245,7 +245,7 @@ def site_check(nv: NodeView, res: dict) -> PredicateResult:
 
 
 def rtc_checks(job: dict, nv: NodeView) -> list[PredicateResult]:
-    """A run-to-completion job (D65, docs/design/run-to-completion.md) only on a node at full speed (the agent's word,
+    """A run-to-completion job (D71, docs/design/run-to-completion.md) only on a node at full speed (the agent's word,
     plus no uplink hold at its site, which would release it mid-run), and with `exclusive` only where no other job of
     its class runs. Any other job passes."""
     if not job.get("rtc"):

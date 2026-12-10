@@ -1,4 +1,4 @@
-"""Open network grants on the coordinator (PLAN D64; docs/design/open-network.md): `[sandbox.net] open` is a request of
+"""Open network grants on the coordinator (PLAN D70; docs/design/open-network.md): `[sandbox.net] open` is a request of
 its own in the approval (by digest, shown as full trust), reaches the release entry only when declared, and the owner's
 kill switch (`network.disable_open` / `network.resume_open`, node or fleet) and the managed `open_network` setting reach
 the agent. The agent side (the broker's refusals, the switch stopping a running container, the egress tests) is tested
@@ -44,10 +44,14 @@ def test_open_network_is_a_full_trust_request_of_its_own(db, tmp_path, monkeypat
     plain = install(db, toy(tmp_path, "0.2.0", '{ mode = "egress-allowlist", allow = ["api.example.org"] }'))
     opened = install(db, toy(tmp_path, "0.3.0", '{ mode = "egress-allowlist", allow = ["api.example.org"], open = ["containers"] }'))
     p, o = modsandbox.status(db, "toy", plain["version"]), modsandbox.status(db, "toy", opened["version"])
-    assert "open" not in p["requests"]["net"], "a version that asks for no open network keeps its digest"
-    assert o["requests"]["net"]["open"] == ["containers"] and o["digest"] != p["digest"]
+    assert "network_open" not in p["requests"], "a version that asks for no open network keeps its digest"
+    assert o["requests"]["network_open"] == ["containers"] and o["digest"] != p["digest"]
     text = modsandbox.describe(o["requests"])
-    assert "OPEN network for its containers" in text and "full trust" in text and "loopback" in text
+    assert "OPEN NETWORK (any address, not filtered by the agent) for: containers" in text
+    assert "full trust" in text and "loopback" in text
+    # one request key and one line for every surface: host sessions (docs/design/host-sessions.md) join the same list
+    assert modsandbox.open_text(["containers", "host_session"]).startswith(
+        "OPEN NETWORK (any address, not filtered by the agent) for: containers, host sessions")
     assert modsandbox.full_trust(o["requests"]) == ["open:containers"] and modsandbox.full_trust(p["requests"]) == []
     # approving one version approves exactly its requests: the other still needs its own
     modsandbox.approve(db, "toy", plain["version"], "test", None)

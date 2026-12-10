@@ -1,6 +1,6 @@
-"""Run-to-completion stages on the coordinator (PLAN D65; docs/design/run-to-completion.md): claim and explain admit such
+"""Run-to-completion stages on the coordinator (PLAN D71; docs/design/run-to-completion.md): claim and explain admit such
 a job only where the agent reports full speed and its site holds nothing, one per exclusive class on a node; the grant
-says so; a `preempt_rtc` release is never charged; S32 catches a run-to-completion attempt that was lowered, paused or
+says so; a `preempt_rtc` release is never charged; S33 catches a run-to-completion attempt that was lowered, paused or
 not released; the release entry carries the stage's flags."""
 import dataclasses
 import json
@@ -127,19 +127,19 @@ def test_s32_catches_a_run_to_completion_attempt_slowed_or_not_released(db, monk
     mini = certify(db, enrolled_node(db, "mini")[1])
     study(db)
     aid = relay_grants(db, mini, FULL)[0]["attempt_id"]
-    assert invariants.s32_run_to_completion_never_slowed(db) == []
+    assert invariants.s33_run_to_completion_never_slowed(db) == []
     record(db, mini, 1, "attempt_lowered", T0, attempts=[aid], rules=["build"])
     record(db, mini, 2, "attempt_paused", T0, attempts=[aid], rules=["call"])
-    v = invariants.s32_run_to_completion_never_slowed(db)
+    v = invariants.s33_run_to_completion_never_slowed(db)
     assert len(v) == 2 and "was lowered" in v[0] and "was paused" in v[1]
     db.x("DELETE FROM protection_decisions")
     # a release journaled: fine while the agent stops it, a violation if the attempt is still live a minute later
     record(db, mini, 3, "attempt_rtc_stopped", T0, attempts=[aid], why=["lowered"])
-    assert invariants.s32_run_to_completion_never_slowed(db, now=T0 + 10) == []
-    assert "still live" in invariants.s32_run_to_completion_never_slowed(db, now=T0 + 120)[0]
+    assert invariants.s33_run_to_completion_never_slowed(db, now=T0 + 10) == []
+    assert "still live" in invariants.s33_run_to_completion_never_slowed(db, now=T0 + 120)[0]
     core.release(db, fresh(db, mini), aid, "preempt_rtc")
-    assert invariants.s32_run_to_completion_never_slowed(db, now=T0 + 120) == []
-    assert "s32_run_to_completion_never_slowed" in [f.__name__ for f in invariants.SAFETY]
+    assert invariants.s33_run_to_completion_never_slowed(db, now=T0 + 120) == []
+    assert "s33_run_to_completion_never_slowed" in [f.__name__ for f in invariants.SAFETY]
 
 
 def test_a_plain_attempt_may_be_lowered(db):
@@ -147,7 +147,7 @@ def test_a_plain_attempt_may_be_lowered(db):
     study(db)
     aid = relay_grants(db, mini, FULL)[0]["attempt_id"]
     record(db, mini, 1, "attempt_lowered", T0, attempts=[aid])
-    assert invariants.s32_run_to_completion_never_slowed(db) == []
+    assert invariants.s33_run_to_completion_never_slowed(db) == []
 
 
 def test_the_release_entry_carries_the_stage_flags(db, monkeypatch):

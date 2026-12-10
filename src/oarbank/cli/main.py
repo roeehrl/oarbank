@@ -1926,7 +1926,7 @@ def _mapping_line(m: dict) -> str:
 
 
 def cmd_open_network(a):
-    """oarbank open-network status|disable|resume [--node N | --all]: the open network kill switch (D64): modules approved
+    """oarbank open-network status|disable|resume [--node N | --all]: the open network kill switch (D70): modules approved
     for open container networking lose it on the node (or the fleet) at the next heartbeat."""
     if a.action == "status":
         v = api("GET", "/api/v1/open-network" + (f"?node={a.node}" if a.node else ""))

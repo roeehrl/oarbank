@@ -1,6 +1,6 @@
 # Run-to-completion stages: full speed or not at all
 
-Status: designed for **core 2.12** and **oarbank-sdk 1.9** (PLAN D65; invariant S32). Requested in
+Status: designed for **core 2.12** and **oarbank-sdk 1.9** (PLAN D71; invariant S33). Requested in
 [oarbank-sdk#53](https://github.com/roeehrl/oarbank-sdk/issues/53) for the public CI module (tests with real
 few-second deadlines).
 
@@ -12,7 +12,7 @@ pauses it, and only then stops it. For most work a slow run is still a correct r
 deadlines (timeouts, network scheduling probes, media pipelines), benchmarks, anything whose result means something only
 at full speed. A throttled run of such a job produces a wrong answer, not a slow one.
 
-## The decision (D65)
+## The decision (D71)
 
 A stage may declare that its jobs run at full speed or not at all:
 
@@ -89,8 +89,10 @@ An agent that does not report `full_speed` (older than 2.12) is never at full sp
   rejects the keys on a workload (they are stage keys); a full-speed workload mode can be designed when a module needs
   one.
 - **Host sessions.** A host-session process (host-sessions.md) started for an attempt of a run-to-completion stage is
-  part of that attempt and gets the same treatment: never lowered, throttled or paused; protection acting on it releases
-  the attempt as `preempt_rtc`. The agent's job state carries `rtc` so the host-session code sees it.
+  part of that attempt and gets the same treatment: never lowered, throttled or paused; whatever would act on it (a
+  pause or lowering of the attempt's uid, a site hold) releases the attempt as `preempt_rtc`, which cleans its slot like
+  any release. It is still released, never exempt: owner protection wins. The agent's job state (`JobState.rtc`) and the
+  protection view (`FleetJobView.rtc`) carry the flag, so the host-session code reads it there.
 - **GPU duty governor (D50).** A run-to-completion GPU job is not a duty unit. While a rule gates the GPU, the node is
   not at full speed (no new admission), and a running one is released rather than given a duty.
 - **Sites (D55).** Admission waits during an uplink hold; a hold starting mid-run releases network-heavy ones at once.
@@ -152,9 +154,9 @@ when nothing competes, and preempt (stop and requeue) instead of throttling.
 | Explain reason codes | `WAITING_FOR_FULL_SPEED`, `EXCLUSIVE_CLASS_BUSY` |
 | Attempt end reason | `preempt_rtc` (code `PREEMPT_RTC`), not charged |
 | Decision journal | kind `attempt_rtc_stopped`, reason `RTC_STOP`, detail `{attempts, why}` |
-| Invariant | S32 |
+| Invariant | S33 |
 
-## Invariant S32
+## Invariant S33
 
 *A run-to-completion attempt is never in a lowered, throttled or paused state.* Checked from the decision journal: no
 `attempt_lowered` or `attempt_paused` record, and no GPU duty record (`GPU_DUTY_*`), names an attempt whose job's
@@ -167,7 +169,7 @@ event paths, with no new protocol between processes. The race `OarbankFastPause`
 that read its sources earlier, which could resume it) cannot happen to a run-to-completion job: the fast path
 *releases* it, which no later tick can undo. Admission reuses the claim predicates inside claim's transaction, whose
 snapshot `OarbankLease` already models (`OarbankLease_h_claim_snapshot`). The controller tests, a property test over
-random ticks and S32 over the journal cover it.
+random ticks and S33 over the journal cover it.
 
 ## Verification
 
@@ -177,7 +179,7 @@ random ticks and S32 over the journal cover it.
 - Agent: the fast path and the site hold release a run-to-completion job instead of pausing it.
 - Coordinator: claim and explain agree (the shared predicate) on `WAITING_FOR_FULL_SPEED` and `EXCLUSIVE_CLASS_BUSY`;
   an admission test that the job waits while the node reports a constraint and is granted once it clears; `preempt_rtc`
-  is not charged; S32 catches a lowered or paused run-to-completion attempt.
+  is not charged; S33 catches a lowered or paused run-to-completion attempt.
 - End to end (tests/rust): a run-to-completion job runs on a real agent; a synthetic protected process activates a
   `lower_fleet` rule mid-run; the job is released as `preempt_rtc` (never lowered: no `attempt_lowered` names it), and
   is granted again once the rule clears.

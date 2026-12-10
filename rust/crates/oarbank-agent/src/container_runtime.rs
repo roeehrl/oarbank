@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 /// removed, by it.
 pub const ATTEMPT_LABEL: &str = "oarbank.attempt_id";
 pub const MODULE_LABEL: &str = "oarbank.module";
-/// On a container started with open network (D64, docs/design/open-network.md): `oarbank.network=open`.
+/// On a container started with open network (D70, docs/design/open-network.md): `oarbank.network=open`.
 pub const NETWORK_LABEL: &str = "oarbank.network";
 
 /// Whether the runtime can run containers now.
@@ -90,7 +90,7 @@ impl RunSpec {
             "--label".into(), format!("{ATTEMPT_LABEL}={}", self.attempt_id), "--label".into(), format!("{MODULE_LABEL}={}", self.module),
         ];
         if self.network {
-            // D64: a container with open network carries it in a label (what the owner's switch stops)
+            // D70: a container with open network carries it in a label (what the owner's switch stops)
             a.extend(["--label".into(), format!("{NETWORK_LABEL}=open")]);
         }
         for dev in self.gpu_device.as_deref().unwrap_or("").split(',').filter(|d| !d.is_empty()) {
@@ -2439,7 +2439,7 @@ exit 2
         let _ = std::fs::remove_dir_all(ws);
     }
 
-    /// D64 with a real runtime (macOS: the agent's own `oarbank` Colima profile, opt-in with OARBANK_LIVE_COLIMA=1;
+    /// D70 with a real runtime (macOS: the agent's own `oarbank` Colima profile, opt-in with OARBANK_LIVE_COLIMA=1;
     /// Linux: the host's engine, OARBANK_LIVE_ENGINE=1; both also `--ignored`): a test server on this machine is
     /// unreachable from a container run with the broker's `--network none` (what every container gets without the open
     /// grant) and reachable with `--network bridge` (the grant), so the test can tell. Nothing leaves the machine.

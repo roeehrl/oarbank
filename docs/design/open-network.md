@@ -1,6 +1,6 @@
 # Open network grants: containers (and host sessions) with open egress
 
-Status: designed for **core 2.12** and **oarbank-sdk 1.9** (PLAN D64). This document defines the grant family; the
+Status: designed for **core 2.12** and **oarbank-sdk 1.9** (PLAN D70). This document defines the grant family; the
 container broker is its first user, and host-session processes (docs/design/host-sessions.md, a sibling design) are
 the second.
 
@@ -19,7 +19,7 @@ then ran on the runtime's bridge network (`--network bridge`): **open egress** t
 
 So container networking was a grant nobody approved, and wider than the widest grant the approval screen showed.
 
-## The decision (D64)
+## The decision (D70)
 
 Open networking is a grant of its own, **approved separately and shown as full trust**, for the module's scopes that
 ask for it:
@@ -32,10 +32,9 @@ open  = ["containers"]              # full trust: the module's containers get op
 ```
 
 - `sandbox.net.open` is a list of **scopes**. Scope `containers` (core 2.12): `container.run` may ask for
-  `network = true`, and such a container runs on the runtime's bridge network. Scope `host_sessions` is reserved for
-  host-session processes that declare `network = "open"` (host-sessions.md); the SDK accepts it once that feature lands.
-  An unknown scope is an error (the list is closed, unlike `mode`: a grant a core does not understand must never be
-  approved by accident).
+  `network = true`, and such a container runs on the runtime's bridge network. An unknown scope is an error (the list is
+  closed, unlike `mode`: a grant a core does not understand must never be approved by accident). Host sessions ask for
+  the same grant through their own declaration (`network = "open"`, below), not through this list.
 - The grant is independent of `mode`. `mode` governs the module's own processes; `open` governs the listed scopes. A
   module may be `none` or `egress-allowlist` for its runner and still have open container networking: the approval
   shows both.
@@ -47,10 +46,14 @@ open  = ["containers"]              # full trust: the module's containers get op
   the owner approved with narrower words. One grant, one meaning: every module that wants networked containers says so,
   and the approval names it. (The owner's brief expected "likely yes"; this design chooses no for that reason. The cost
   is one manifest line and one approval for an `egress-any` module that runs networked containers.)
-- **Approval.** `net.open` is part of the module version's sandbox requests, so it is approved per module version by
-  digest like every other grant (modsandbox.requests). The approval reads, for `containers`: *"OPEN network for its
-  containers: any address, including this computer's local network and its loopback services through the container
-  VM (full trust)"*. The console's approval page draws it with the full-trust marker `egress-any` already has.
+- **Approval.** The open network grant is one request key of the module version's sandbox requests,
+  `network_open: [<surface>...]` (sorted; `containers`, and `host_session` for a host session that declares
+  `network = "open"`), present only when some surface asks for it, so a version that asks for none keeps its digest. It
+  is approved per module version by digest like every other grant (modsandbox.requests). The approval reads, in one
+  line for every surface: *"OPEN NETWORK (any address, not filtered by the agent) for: containers (containers also
+  reach this computer's local network and, through the container VM, its loopback services); full trust"*. The
+  approval's impact preview has `open_network` and `full_trust` (`open:containers`), and the Modules page marks the
+  version with a **full trust** chip, as `egress-any`.
 - **Kill switch.** `network.disable_open` (T0, for a node or the fleet; reversed by `network.resume_open`, T1) turns
   open networking off at the next heartbeat: the broker refuses `network = true` with `network_disabled`, and a
   container already running with open networking is stopped (its `container.run` answers `network_disabled`). The CLI is
@@ -125,12 +128,16 @@ Until then the safe behaviour is the refusal above. Prior art:
 
 ## Host sessions use the same family
 
-A host-session process (host-sessions.md) declares `network = "allowlist" | "open" | "none"`. `allowlist` uses the
-module's `allow` list through the agent's proxy; `none` is no network; **`open` requires `host_sessions` in
-`sandbox.net.open`**, approved, shown and switched exactly as above: the same approval wording ("OPEN network for its
-host sessions …"), the same kill switch (`network.disable_open` stops open networking for host sessions too), the same
-`open_network` setting and managed key, and the same refusal codes. The two features share one grant list, one switch
-and one setting so that an owner has one place to see and stop open networking on a node.
+A host-session process (host-sessions.md) declares `network = "allowlist" | "open" | "none"` in its own
+`[sandbox].host_session` table. `allowlist` uses the module's `allow` list through the agent's proxy; `none` is no
+network; **`open` is the same grant**: it adds `host_session` to the version's `network_open` request (the sibling design
+names the same key), is approved, shown and switched exactly as above: the same approval line ("OPEN NETWORK (any
+address, not filtered by the agent) for: host sessions"), the same kill switch (`network.disable_open` turns open
+networking off for host sessions too), the same `open_network` setting and managed key, and `network_disabled` when it
+is off. The surfaces share one request key, one switch and one setting so that an owner has one place to see and stop
+open networking on a node. (An earlier draft spelled the container grant `[sandbox] containers.network = "open"`; that
+cannot be written, since `[sandbox].containers` is already the list of approved images, so the container surface is
+`[sandbox.net] open = ["containers"]`.)
 
 ## After upgrading (no backward compatibility, but what changes)
 

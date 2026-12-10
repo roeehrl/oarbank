@@ -62,7 +62,7 @@ pub fn run_args(session: &str, spec: &RunSpec, image: &str) -> Vec<String> {
         "--label".into(), format!("{ATTEMPT_LABEL}={}", spec.attempt_id), "--label".into(), format!("{MODULE_LABEL}={}", spec.module),
     ];
     if spec.network {
-        a.extend(["--label".into(), format!("{}=open", crate::container_runtime::NETWORK_LABEL)]);   // D64
+        a.extend(["--label".into(), format!("{}=open", crate::container_runtime::NETWORK_LABEL)]);   // D70
     }
     if spec.gpu_device.as_deref().is_some_and(|k| !k.is_empty()) {
         a.extend(["--gpus".into(), "all".into()]);

@@ -104,7 +104,7 @@ CODES: list[ReasonCode] = [
     C("SITE_UPLINK_BUSY", "job_pending", "Network-heavy: site {site} holds such work while {why}"),
     C("SITE_UPLINK_BUDGET", "job_pending", "Network-heavy: site {site} already runs {running} of its {max} network-heavy jobs",
       remedies=["sites.update"]),
-    # run-to-completion stages (D65, docs/design/run-to-completion.md)
+    # run-to-completion stages (D71, docs/design/run-to-completion.md)
     C("WAITING_FOR_FULL_SPEED", "job_pending", "Run to completion: waits for a node at full speed (here: {why})"),
     C("EXCLUSIVE_CLASS_BUSY", "job_pending", "Run to completion: {running} job(s) of class {exclusive} already run here"),
 
