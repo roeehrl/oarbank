@@ -1511,7 +1511,8 @@ mod tests {
 
         rt.with(|s| s.images = vec!["org/tool@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(), "alpine@sha256:00".into()]);
         let st = ask(&ep, r#"{"op": "status"}"#).await;
-        assert_eq!(st, json!({"ok": true, "running": true, "images": [IMAGE], "gpus": "none"}));
+        assert_eq!(st, json!({"ok": true, "running": true, "images": [IMAGE], "gpus": "none",
+                              "host_session": {"available": false, "reason": "this job's stage reserves no host session"}}));
         assert_eq!(ask(&ep, &json!({"op": "container.pull", "image": IMAGE, "platform": "linux/amd64"}).to_string()).await, json!({"ok": true}));
         assert_eq!(ask(&ep, &json!({"op": "container.pull", "image": IMAGE, "platform": "linux/arm64"}).to_string()).await["error"],
                    "image_not_approved");
@@ -1524,7 +1525,7 @@ mod tests {
         rt.with(|s| (s.running, s.start_fails) = (false, true));
         let un = ask(&ep, &req(json!({})).to_string()).await;
         assert_eq!(un["error"], "runtime_unavailable");
-        assert_eq!(ask(&ep, r#"{"op": "status"}"#).await, json!({"ok": true, "running": false, "images": [], "gpus": "none"}));
+        assert_eq!(ask(&ep, r#"{"op": "status"}"#).await, json!({"ok": true, "running": false, "images": [], "gpus": "none", "host_session": {"available": false, "reason": "this job's stage reserves no host session"}}));
         rt.with(|s| (s.running, s.start_fails) = (true, false));
 
         let sh = b.shared.clone();

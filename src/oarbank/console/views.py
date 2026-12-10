@@ -378,6 +378,7 @@ REMEDY_FORMS = {"settings.apply": ("/nodes/{node}/settings#caps", "/settings#nod
                 "modules.enable_canary": ("/modules", "/modules"), "secrets.set": ("/modules/{module}/secrets", "/modules"),
                 "tools.detect": ("/nodes/{node}#tools", "/"),
                 "listeners.configure": ("/nodes/{node}#network", "/"), "listeners.probe": ("/nodes/{node}#network", "/"),
+                "hostsessions.assign": ("/nodes/{node}#host-sessions", "/"), "network.resume_open": ("/nodes/{node}#network", "/"),
                 "tools.define": ("/settings#tools", "/settings"),
                 "settings.folders.update": ("/settings", "/settings"),
                 "agent.promote": ("/agent", "/agent"), "modules.install": ("/modules", "/modules"),
