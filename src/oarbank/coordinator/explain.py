@@ -25,7 +25,8 @@ def _estimated_view(db: DB, node: dict, body: dict | None) -> predicates.NodeVie
                 "free_mem_gb": cap.get("mem_gb_free") if cap.get("mem_gb_free") is not None else 1e9,
                 "ready_datasets": jl(node["ready_datasets_json"], []) or [],
                 "pool_jobs_only": bool(cap.get("pool_jobs_only")), "gpu_jobs": cap.get("gpu_jobs"),
-                "paused": cap.get("paused") or [], "paused_by": cap.get("paused_by")}
+                "paused": cap.get("paused") or [], "paused_by": cap.get("paused_by"),
+                **({"full_speed": cap["full_speed"], "full_speed_why": cap.get("full_speed_why")} if "full_speed" in cap else {})}
     offered = set(body.get("modules") or modcalls.enabled(db)) - modstore.disabled_names(db, node)
     free_cpu = float(body.get("free_cpu") if body.get("free_cpu") is not None else body.get("free_slots") or 0)
     free_mem = float(body.get("free_mem_gb") if body.get("free_mem_gb") is not None else 1e9)

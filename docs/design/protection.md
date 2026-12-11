@@ -376,6 +376,20 @@ budget limits them. On the node itself the agent holds its own transfers the mom
 at a site or not. The node's `staging_mbps` cap and a rule's `cap_fleet.staging_mbps` now pace those transfers (0 holds
 them); before sites the agent computed them but nothing enforced them.
 
+## Run-to-completion work: stop instead of slow
+
+Some fleet work is wrong, not merely slow, when it is slowed: deadline tests, benchmarks. A stage marked
+`run_to_completion` ([run-to-completion.md](run-to-completion.md), PLAN D71) changes only how its jobs yield, never
+whether: such a job is admitted only while the node is at **full speed** (the capacity's `full_speed`: the node admits,
+nothing beyond a reservation constrains fleet work, no rule acts on it, the guard is clear, the dynamic layer is at rung
+0 and not probing, no A/B run is in progress, thermal state nominal), and once it runs the controller never lowers,
+pauses, throttles or duty-cycles it. After each tick's plan is made, every run-to-completion attempt is taken out of the
+lowered and paused sets and the throttle documents, and if protection would have acted on it (or a CPU or thread cap
+below what fleet work may use, or a GPU gate while it uses the GPU, holds) it is released instead (`preempt_rtc`,
+journaled `attempt_rtc_stopped` / `RTC_STOP`). It is never a GPU duty unit, never probed and never work under an A/B
+test. The immediate fast path and the site hold release it too. S33 checks from the journal that no pause, lowering or
+duty record ever names one.
+
 ## The controller
 
 One pure decision function over signals, configuration and its own state, on the agent's two-second loop:
@@ -472,6 +486,7 @@ measurements above.
 | S18 | After a rule becomes active, the fleet meets its constraint within `enter_for_s` plus two samples (pause, lower, cap) or one L1 interval (reserve). |
 | S19 | Worse, stale or missing signals never yield a larger fleet allowance. |
 | S25 | For a rule marked `immediate`, a phase the event path saw begin is paused first by the event path, within 100 ms of the source event. |
+| S33 | A run-to-completion attempt is never lowered, throttled or paused: protection acting on it releases it (`preempt_rtc`). |
 
-The coordinator checks S16, S18 and S25 from the decision journals the agents ship in their heartbeats
+The coordinator checks S16, S18, S25 and S33 from the decision journals the agents ship in their heartbeats
 (`protection_decisions`), shows them on the node's decision timeline, and alerts on flapping and probe harm.

@@ -1,0 +1,58 @@
+# hostci: the core test suite's fixture for host sessions (not shipped; docs/design/host-sessions.md). Its `eval` stage
+# certifies it as usual; its `build` stage holds a host session and runs Xcode's tools there through the broker.
+manifest = 1
+
+[module]
+id = "dev.codonic.oarbank.hostci"
+version = "1.0.0"
+compat = "hostci1"
+publisher = "oarbank"
+license = "Apache-2.0"
+codeowners = ["roeehrl"]
+stability = "experimental"
+description = "Core test fixture: a stage that runs Xcode's tools in a host session"
+
+[requires]
+core = ">=2.12,<3"
+module_protocol = [1]
+runner_protocol = [1]
+platforms = ["darwin-arm64", "darwin-amd64"]
+
+[coordinator]
+exec = ["python", "-I", "{bundle}/hostci_module.py"]
+runtime = { kind = "python" }
+capabilities = ["result.merge", "op.plan", "op.apply"]
+
+[runner]
+exec = ["python", "-I", "{bundle}/hostci_runner.py"]
+runtime = { kind = "python" }
+capabilities = ["deterministic_output"]
+
+[[stages]]
+name = "eval"
+default = true
+timeout_s = 600
+requires = { resources = { cpu = 1, mem_gb = 0.5 } }
+
+[[stages]]
+name = "build"
+determinism = "none"
+timeout_s = 900
+requires = { resources = { cpu = 1, mem_gb = 0.5 }, pools = { host_session = 1 } }
+
+[sandbox]
+host_session = { pool = "e2e", network = "none" }
+
+[results]
+schema = "schemas/result.schema.json"
+schema_version = 1
+determinism = "exact"
+digest = { version = 1, over = ["digest"] }
+fields = [{ name = "digest", type = "string" }]
+
+[[operations]]
+verb = "build"
+title = "Build in a host session"
+tier = "T1"
+target = "none"
+effects = ["campaigns.create", "jobs.enqueue"]

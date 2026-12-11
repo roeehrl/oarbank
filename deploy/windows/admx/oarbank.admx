@@ -21,6 +21,7 @@
       <definition name="SUPPORTED_Oarbank_2_9" displayName="$(string.SUPPORTED_Oarbank_2_9)" />
       <definition name="SUPPORTED_Oarbank_2_10" displayName="$(string.SUPPORTED_Oarbank_2_10)" />
       <definition name="SUPPORTED_Oarbank_2_11" displayName="$(string.SUPPORTED_Oarbank_2_11)" />
+      <definition name="SUPPORTED_Oarbank_2_12" displayName="$(string.SUPPORTED_Oarbank_2_12)" />
     </definitions>
   </supportedOn>
   <categories>
@@ -193,6 +194,28 @@
             key="SOFTWARE\Policies\Codonic\Oarbank\Agent\Settings" valueName="inbound_listeners">
       <parentCategory ref="NodeSettings" />
       <supportedOn ref="SUPPORTED_Oarbank_2_10" />
+      <enabledValue>
+        <decimal value="1" />
+      </enabledValue>
+      <disabledValue>
+        <decimal value="0" />
+      </disabledValue>
+    </policy>
+    <policy name="host_sessions" class="Machine" displayName="$(string.host_sessions)" explainText="$(string.host_sessions_Help)"
+            key="SOFTWARE\Policies\Codonic\Oarbank\Agent\Settings" valueName="host_sessions">
+      <parentCategory ref="NodeSettings" />
+      <supportedOn ref="SUPPORTED_Oarbank_2_12" />
+      <enabledValue>
+        <decimal value="1" />
+      </enabledValue>
+      <disabledValue>
+        <decimal value="0" />
+      </disabledValue>
+    </policy>
+    <policy name="open_network" class="Machine" displayName="$(string.open_network)" explainText="$(string.open_network_Help)"
+            key="SOFTWARE\Policies\Codonic\Oarbank\Agent\Settings" valueName="open_network">
+      <parentCategory ref="NodeSettings" />
+      <supportedOn ref="SUPPORTED_Oarbank_2_12" />
       <enabledValue>
         <decimal value="1" />
       </enabledValue>

@@ -10,6 +10,7 @@
 
 #[cfg_attr(not(windows), allow(dead_code))]
 mod container_support;
+mod host_session;
 mod node;
 mod setup;
 mod update;
@@ -488,6 +489,11 @@ fn main() -> Result<()> {
     match rest.first().map(String::as_str) {
         Some("join" | "check" | "status" | "leave" | "doctor" | "policy-apply") => {
             let code = node::main(home.as_deref(), &rest)?;
+            std::process::exit(code);
+        }
+        // host sessions (host_session/; docs/design/host-sessions.md): the root helper, the shim and the pool commands
+        Some(c) if c.starts_with("host-session-") => {
+            let code = host_session::main(c, &rest[1..])?;
             std::process::exit(code);
         }
         Some("setup") => return setup::setup(home.as_deref(), &rest),

@@ -1,0 +1,653 @@
+//! What the helper does to the OS for a slot (docs/design/host-sessions.md, D65-D69), behind one trait so the slot
+//! machine and the protocol are tested without root:
+//!
+//! - `MacOs` (root, macOS): commands start through `launchctl asuser <uid>` and the shim; every process of the account
+//!   is signalled from a child at the account's uid (`host-session-sweep`, `kill(-1)`); lowering is
+//!   `setpriority(PRIO_USER)`; usage is `proc_pid_rusage` of the uid's processes; shares are ACL entries for the account
+//!   (added with `chmod -h +a`, removed by uid through the ACL API) and created files are given back to the agent's
+//!   account; the wipe runs at the account's uid (`host-session-wipe`); the network is pf (pf.rs).
+//! - `TestOs` (an unprivileged helper in test mode, refused as root): the slot is the test's own account; commands start
+//!   directly, each in a process group of its own, and only those groups are ever signalled; nothing is shared,
+//!   filtered or chowned.
+
+use super::pf::Net;
+use super::{Registry, Slot};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// One command to start in a slot.
+#[derive(Debug, Clone)]
+pub struct RunSpec {
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: Vec<(String, String)>,
+}
+
+/// The account's processes now.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Usage {
+    pub pids: Vec<i32>,
+    pub footprint_bytes: u64,
+    pub cpu_s: f64,
+}
+
+pub trait HostOs: Send + Sync {
+    /// The account exists as the registry says.
+    fn check_account(&self, slot: &Slot) -> Result<(), String>;
+    /// Start a command as the account, stdin, stdout and stderr piped, in a process group of its own.
+    fn spawn(&self, slot: &Slot, spec: &RunSpec) -> std::io::Result<Child>;
+    /// Kill every process of the account; Err when some survive.
+    fn kill_all(&self, slot: &Slot) -> Result<(), String>;
+    /// Stop (`true`) or continue every process of the account.
+    fn signal_all(&self, slot: &Slot, stop: bool) -> Result<(), String>;
+    /// Lower (`true`) or restore every process of the account.
+    fn set_background(&self, slot: &Slot, on: bool) -> Result<(), String>;
+    fn usage(&self, slot: &Slot) -> Usage;
+    /// Let the account read and write `root` (the work directory with `skip_grants`, or a shared data directory).
+    fn share(&self, slot: &Slot, root: &Path, skip_grants: bool, reg: &Registry) -> Result<(), String>;
+    /// Take that back: the account's ACL entries removed, the files it created given to the agent's account.
+    fn unshare(&self, slot: &Slot, root: &Path, reg: &Registry) -> Result<(), String>;
+    /// Wipe the home and per-user directories (at the account's uid) and recreate the home.
+    fn wipe(&self, slot: &Slot) -> Result<(), String>;
+    fn home_bytes(&self, slot: &Slot) -> u64;
+    /// Replace every slot's network rules with these (uid -> network).
+    fn net_set(&self, rules: &BTreeMap<u32, Net>) -> Result<(), String>;
+    /// Prove the per-uid filter on this slot (D66): true when a blocked connection is refused by a local reset.
+    fn prove_network(&self, slot: &Slot) -> bool;
+    /// The network modes this slot's pool may offer: all three once the filter is proved, none otherwise.
+    fn network_modes(&self, slot: &Slot) -> Vec<String> {
+        super::pf::modes_from_proof(self.prove_network(slot))
+    }
+}
+
+// ------------------------------------------------------------------ the filesystem walk the shares use
+
+/// Every entry under `root` (itself first), never through a symlink and never across a mount; with `skip_grants`, the
+/// top-level `.grants` (the module's secrets, tools and settings) is left out.
+pub fn walk(root: &Path, skip_grants: bool) -> Vec<(PathBuf, std::fs::Metadata)> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let Ok(top) = std::fs::symlink_metadata(root) else { return vec![] };
+    #[cfg(unix)]
+    let dev = top.dev();
+    let mut out = vec![(root.to_path_buf(), top)];
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if skip_grants && d == root && e.file_name() == ".grants" {
+                continue;
+            }
+            let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+            #[cfg(unix)]
+            if m.dev() != dev {
+                continue;
+            }
+            if m.is_dir() {
+                stack.push(p.clone());
+            }
+            out.push((p, m));
+        }
+    }
+    out
+}
+
+/// What a share grants on each entry: directories (inherited by what is created in them) and files. Regular files with
+/// more than one link are left out (a link could name a file outside the directory), and so are symlinks (an ACL on a
+/// link is meaningless) and entries neither the agent's account nor the slot's owns.
+#[cfg(unix)]
+pub fn share_targets(entries: &[(PathBuf, std::fs::Metadata)], owners: &[u32]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    use std::os::unix::fs::MetadataExt;
+    let (mut dirs, mut files) = (vec![], vec![]);
+    for (p, m) in entries {
+        if !owners.contains(&m.uid()) || m.file_type().is_symlink() {
+            continue;
+        }
+        if m.is_dir() {
+            dirs.push(p.clone());
+        } else if m.is_file() && m.nlink() == 1 {
+            files.push(p.clone());
+        }
+    }
+    (dirs, files)
+}
+
+pub const DIR_ACE: &str = "list,add_file,search,delete,add_subdirectory,delete_child,readattr,writeattr,readextattr,writeextattr,readsecurity,file_inherit,directory_inherit";
+pub const FILE_ACE: &str = "read,write,append,delete,execute,readattr,writeattr,readextattr,writeextattr,readsecurity";
+
+/// `chmod -h +a "user:<name> allow <perms>"` on many paths at once (500 a call).
+pub fn chmod_add(name: &str, perms: &str, paths: &[PathBuf]) -> Result<(), String> {
+    for chunk in paths.chunks(500) {
+        let o = Command::new("/bin/chmod").arg("-h").arg("+a").arg(format!("user:{name} allow {perms}")).args(chunk)
+            .output().map_err(|e| format!("chmod: {e}"))?;
+        if !o.status.success() {
+            return Err(format!("chmod +a: {}", String::from_utf8_lossy(&o.stderr).trim()));
+        }
+    }
+    Ok(())
+}
+
+/// The ACL API (macOS): remove every entry whose qualifier is `uid`, and ask whether one exists.
+#[cfg(target_os = "macos")]
+pub mod acl {
+    use libc::{c_char, c_int, c_void};
+    use std::path::Path;
+
+    const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+    const ACL_FIRST_ENTRY: c_int = 0;
+    const ACL_NEXT_ENTRY: c_int = -1;
+    const ID_TYPE_UID: c_int = 0;
+
+    extern "C" {
+        fn acl_get_link_np(path: *const c_char, t: c_int) -> *mut c_void;
+        fn acl_set_link_np(path: *const c_char, t: c_int, acl: *mut c_void) -> c_int;
+        fn acl_get_entry(acl: *mut c_void, id: c_int, e: *mut *mut c_void) -> c_int;
+        fn acl_get_qualifier(e: *mut c_void) -> *mut c_void;
+        fn acl_delete_entry(acl: *mut c_void, e: *mut c_void) -> c_int;
+        fn acl_free(p: *mut c_void) -> c_int;
+        fn mbr_uuid_to_id(uu: *const u8, id: *mut u32, id_type: *mut c_int) -> c_int;
+    }
+
+    fn cpath(p: &Path) -> std::io::Result<std::ffi::CString> {
+        Ok(std::ffi::CString::new(p.as_os_str().as_encoded_bytes())?)
+    }
+
+    /// The first entry of `acl` naming `uid`.
+    unsafe fn find(acl: *mut c_void, uid: u32) -> Option<*mut c_void> {
+        let mut e: *mut c_void = std::ptr::null_mut();
+        let mut id = ACL_FIRST_ENTRY;
+        while acl_get_entry(acl, id, &mut e) == 0 {
+            id = ACL_NEXT_ENTRY;
+            let q = acl_get_qualifier(e);
+            if q.is_null() {
+                continue;
+            }
+            let (mut who, mut kind) = (0u32, -1 as c_int);
+            let ok = mbr_uuid_to_id(q as *const u8, &mut who, &mut kind) == 0;
+            acl_free(q);
+            if ok && kind == ID_TYPE_UID && who == uid {
+                return Some(e);
+            }
+        }
+        None
+    }
+
+    /// Whether `path` (not through a link) has an entry for `uid`.
+    pub fn has(path: &Path, uid: u32) -> bool {
+        let Ok(c) = cpath(path) else { return false };
+        unsafe {
+            let acl = acl_get_link_np(c.as_ptr(), ACL_TYPE_EXTENDED);
+            if acl.is_null() {
+                return false;
+            }
+            let found = find(acl, uid).is_some();
+            acl_free(acl);
+            found
+        }
+    }
+
+    /// Remove every entry for `uid` from `path` (not through a link): whether any was there.
+    pub fn remove(path: &Path, uid: u32) -> std::io::Result<bool> {
+        let c = cpath(path)?;
+        unsafe {
+            let acl = acl_get_link_np(c.as_ptr(), ACL_TYPE_EXTENDED);
+            if acl.is_null() {
+                return Ok(false);                    // no ACL at all
+            }
+            let mut removed = false;
+            while let Some(e) = find(acl, uid) {
+                if acl_delete_entry(acl, e) != 0 {
+                    let err = std::io::Error::last_os_error();
+                    acl_free(acl);
+                    return Err(err);
+                }
+                removed = true;
+            }
+            let r = if removed && acl_set_link_np(c.as_ptr(), ACL_TYPE_EXTENDED, acl) != 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(removed)
+            };
+            acl_free(acl);
+            r
+        }
+    }
+}
+
+// ------------------------------------------------------------------ processes by uid (macOS)
+
+#[cfg(target_os = "macos")]
+pub fn uid_pids(uid: u32) -> Vec<i32> {
+    const PROC_UID_ONLY: u32 = 4;
+    const PROC_RUID_ONLY: u32 = 5;
+    let mut out = vec![];
+    for kind in [PROC_UID_ONLY, PROC_RUID_ONLY] {
+        let mut buf = vec![0i32; 4096];
+        let n = unsafe { libc::proc_listpids(kind, uid, buf.as_mut_ptr() as *mut libc::c_void, (buf.len() * 4) as libc::c_int) };
+        if n > 0 {
+            for p in &buf[..(n as usize / 4).min(buf.len())] {
+                if *p > 0 && !out.contains(p) {
+                    out.push(*p);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn uid_pids(_uid: u32) -> Vec<i32> {
+    vec![]
+}
+
+/// Footprint and CPU seconds of these processes (those that answer).
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]                                  // mach_timebase_info: rusage times are in mach units
+pub fn usage_of(pids: &[i32]) -> Usage {
+    let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
+    unsafe { libc::mach_timebase_info(&mut tb) };
+    let scale = if tb.denom > 0 { tb.numer as f64 / tb.denom as f64 } else { 1.0 };
+    let mut u = Usage { pids: pids.to_vec(), ..Default::default() };
+    for &pid in pids {
+        let mut ri: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        let r = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, &mut ri as *mut _ as *mut libc::rusage_info_t) };
+        if r == 0 {
+            u.footprint_bytes += ri.ri_phys_footprint;
+            u.cpu_s += (ri.ri_user_time + ri.ri_system_time) as f64 * scale / 1e9;
+        }
+    }
+    u
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn usage_of(pids: &[i32]) -> Usage {
+    Usage { pids: pids.to_vec(), ..Default::default() }
+}
+
+/// The pids of a process group (macOS: proc_listpids PROC_PGRP_ONLY).
+#[cfg(target_os = "macos")]
+pub fn group_pids(pgid: i32) -> Vec<i32> {
+    const PROC_PGRP_ONLY: u32 = 2;
+    let mut buf = vec![0i32; 1024];
+    let n = unsafe { libc::proc_listpids(PROC_PGRP_ONLY, pgid as u32, buf.as_mut_ptr() as *mut libc::c_void, (buf.len() * 4) as libc::c_int) };
+    if n <= 0 { vec![] } else { buf[..(n as usize / 4).min(buf.len())].iter().copied().filter(|p| *p > 0).collect() }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn group_pids(_pgid: i32) -> Vec<i32> {
+    vec![]
+}
+
+fn dir_bytes(root: &Path) -> u64 {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    walk(root, false).iter().map(|(_, m)| {
+        #[cfg(unix)]
+        return m.blocks() * 512;
+        #[cfg(not(unix))]
+        return m.len();
+    }).sum()
+}
+
+// ------------------------------------------------------------------ macOS, as root
+
+#[cfg(target_os = "macos")]
+pub struct MacOs {
+    exe: PathBuf,
+    pf_token: Mutex<Option<String>>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacOs {
+    pub fn new() -> MacOs {
+        MacOs { exe: std::env::current_exe().unwrap_or_else(|_| "/Library/Oarbank/bin/oarbank-launcher".into()), pf_token: Mutex::new(None) }
+    }
+
+    /// One of the launcher's own jobs at the account's uid (sweep, wipe, probe): its exit code and stderr.
+    fn as_account(&self, slot: &Slot, args: &[&str]) -> Result<(i32, String), String> {
+        use std::os::unix::process::CommandExt;
+        let o = Command::new(&self.exe).args(args).args(["--as", &slot.uid.to_string()]).env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").env("HOME", &slot.home)
+            .uid(slot.uid).gid(slot.gid).current_dir("/").stdin(Stdio::null()).output()
+            .map_err(|e| format!("{}: {e}", args[0]))?;
+        Ok((o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stderr).trim().to_string()))
+    }
+
+    fn sweep(&self, slot: &Slot, sig: &str) -> Result<(), String> {
+        match self.as_account(slot, &["host-session-sweep", "--signal", sig])? {
+            (0, _) => Ok(()),
+            (_, e) => Err(e),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl HostOs for MacOs {
+    fn check_account(&self, slot: &Slot) -> Result<(), String> {
+        let c = std::ffi::CString::new(slot.name.as_str()).map_err(|e| e.to_string())?;
+        let pw = unsafe { libc::getpwnam(c.as_ptr()) };
+        if pw.is_null() {
+            return Err(format!("no account {}", slot.name));
+        }
+        let (uid, gid) = unsafe { ((*pw).pw_uid, (*pw).pw_gid) };
+        if uid != slot.uid || gid != slot.gid || uid == 0 {
+            return Err(format!("account {} is uid {uid} gid {gid}, the registry says {} {}", slot.name, slot.uid, slot.gid));
+        }
+        Ok(())
+    }
+
+    fn spawn(&self, slot: &Slot, spec: &RunSpec) -> std::io::Result<Child> {
+        use std::os::unix::process::CommandExt;
+        Command::new("/bin/launchctl").arg("asuser").arg(slot.uid.to_string()).arg(&self.exe).arg("host-session-exec")
+            .args(["--uid", &slot.uid.to_string(), "--gid", &slot.gid.to_string(), "--user", &slot.name])
+            .arg("--cwd").arg(&spec.cwd).arg("--").args(&spec.argv)
+            .env_clear().envs(spec.env.iter().map(|(k, v)| (k, v))).current_dir("/")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn()
+    }
+
+    fn kill_all(&self, slot: &Slot) -> Result<(), String> {
+        let _ = Command::new("/bin/launchctl").args(["bootout", &format!("user/{}", slot.uid)]).output();
+        let mut last = String::new();
+        for _ in 0..50 {
+            let swept = self.sweep(slot, "KILL");
+            std::thread::sleep(Duration::from_millis(50));
+            let left = uid_pids(slot.uid);
+            if left.is_empty() {
+                return Ok(());
+            }
+            last = format!("{} processes of {} still run: {left:?}{}", left.len(), slot.name,
+                           swept.err().map(|e| format!(" ({e})")).unwrap_or_default());
+        }
+        Err(last)
+    }
+
+    fn signal_all(&self, slot: &Slot, stop: bool) -> Result<(), String> {
+        self.sweep(slot, if stop { "STOP" } else { "CONT" })
+    }
+
+    fn set_background(&self, slot: &Slot, on: bool) -> Result<(), String> {
+        const PRIO_USER: libc::c_int = 2;
+        if unsafe { libc::setpriority(PRIO_USER, slot.uid as libc::id_t, if on { 20 } else { 0 }) } != 0 {
+            return Err(format!("setpriority: {}", std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    fn usage(&self, slot: &Slot) -> Usage {
+        usage_of(&uid_pids(slot.uid))
+    }
+
+    fn share(&self, slot: &Slot, root: &Path, skip_grants: bool, reg: &Registry) -> Result<(), String> {
+        let entries = walk(root, skip_grants);
+        let (dirs, files) = share_targets(&entries, &[reg.agent_uid, slot.uid]);
+        chmod_add(&slot.name, DIR_ACE, &dirs)?;
+        chmod_add(&slot.name, FILE_ACE, &files)?;
+        // what the session creates stays usable by the agent's account
+        if !acl::has(root, reg.agent_uid) {
+            chmod_add(&reg.agent_account, DIR_ACE, &[root.to_path_buf()])?;
+        }
+        Ok(())
+    }
+
+    fn unshare(&self, slot: &Slot, root: &Path, reg: &Registry) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        let mut errs = vec![];
+        for (p, m) in walk(root, false) {
+            if m.uid() == slot.uid {
+                if let Err(e) = std::os::unix::fs::lchown(&p, Some(reg.agent_uid), Some(reg.agent_gid)) {
+                    errs.push(format!("chown {}: {e}", p.display()));
+                }
+            }
+            if !m.file_type().is_symlink() {
+                if let Err(e) = acl::remove(&p, slot.uid) {
+                    errs.push(format!("acl {}: {e}", p.display()));
+                }
+            }
+        }
+        if errs.is_empty() { Ok(()) } else { Err(errs.into_iter().take(5).collect::<Vec<_>>().join("; ")) }
+    }
+
+    fn wipe(&self, slot: &Slot) -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+        let home = slot.home.display().to_string();
+        let r = match self.as_account(slot, &["host-session-wipe", "--home", &home, "--shared", "yes"]) {
+            Ok((0, _)) => Ok(()),
+            Ok((_, e)) => Err(e),
+            Err(e) => Err(e),
+        };
+        std::fs::create_dir_all(&slot.home).map_err(|e| format!("{home}: {e}"))?;
+        std::os::unix::fs::chown(&slot.home, Some(slot.uid), Some(slot.gid)).map_err(|e| format!("{home}: {e}"))?;
+        std::fs::set_permissions(&slot.home, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("{home}: {e}"))?;
+        r
+    }
+
+    fn home_bytes(&self, slot: &Slot) -> u64 {
+        dir_bytes(&slot.home)
+    }
+
+    fn net_set(&self, rules: &BTreeMap<u32, Net>) -> Result<(), String> {
+        let mut tok = self.pf_token.lock().unwrap();
+        if !rules.is_empty() && tok.is_none() {
+            *tok = Some(super::pf::pfctl::enable()?);
+        }
+        super::pf::pfctl::load(&super::pf::rules(rules))?;
+        if rules.is_empty() {
+            if let Some(t) = tok.take() {
+                super::pf::pfctl::release(&t);
+            }
+        }
+        Ok(())
+    }
+
+    fn prove_network(&self, slot: &Slot) -> bool {
+        let mut one = BTreeMap::new();
+        one.insert(slot.uid, Net::None);
+        if self.net_set(&one).is_err() {
+            return false;
+        }
+        let proved = matches!(self.as_account(slot, &["host-session-probe", "--connect", super::pf::PROBE_ADDR]), Ok((0, _)));
+        let _ = self.net_set(&BTreeMap::new());
+        proved
+    }
+}
+
+// ------------------------------------------------------------------ test mode: the test's own account
+
+/// An unprivileged helper's OS (D65, "Verification"): never root. Each command runs in a process group of its own,
+/// and only the groups it started are signalled.
+pub struct TestOs {
+    groups: Mutex<HashMap<String, Vec<i32>>>,
+    network: Vec<String>,
+}
+
+impl TestOs {
+    pub fn new(network: Vec<String>) -> Result<TestOs, String> {
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } == 0 {
+            return Err("test mode is refused to root".into());
+        }
+        Ok(TestOs { groups: Mutex::new(HashMap::new()), network })
+    }
+
+    fn live_groups(&self, slot: &Slot) -> Vec<i32> {
+        let mut g = self.groups.lock().unwrap();
+        let v = g.entry(slot.name.clone()).or_default();
+        v.retain(|pg| group_alive(*pg));
+        v.clone()
+    }
+}
+
+#[cfg(unix)]
+fn group_alive(pg: i32) -> bool {
+    unsafe { libc::kill(-pg, 0) == 0 }
+}
+
+#[cfg(not(unix))]
+fn group_alive(_pg: i32) -> bool {
+    false
+}
+
+impl HostOs for TestOs {
+    fn check_account(&self, slot: &Slot) -> Result<(), String> {
+        #[cfg(unix)]
+        if slot.uid != unsafe { libc::getuid() } {
+            return Err(format!("test mode: slot {} is uid {}, not this account", slot.name, slot.uid));
+        }
+        Ok(())
+    }
+
+    fn spawn(&self, slot: &Slot, spec: &RunSpec) -> std::io::Result<Child> {
+        let mut c = Command::new(&spec.argv[0]);
+        c.args(&spec.argv[1..]).env_clear().envs(spec.env.iter().map(|(k, v)| (k, v))).current_dir(&spec.cwd)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
+        let child = c.spawn()?;
+        self.groups.lock().unwrap().entry(slot.name.clone()).or_default().push(child.id() as i32);
+        Ok(child)
+    }
+
+    fn kill_all(&self, slot: &Slot) -> Result<(), String> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let live = self.live_groups(slot);
+            if live.is_empty() {
+                return Ok(());
+            }
+            #[cfg(unix)]
+            for pg in &live {
+                unsafe { libc::kill(-pg, libc::SIGKILL) };
+            }
+            if Instant::now() > until {
+                return Err(format!("process groups {live:?} survive"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn signal_all(&self, slot: &Slot, stop: bool) -> Result<(), String> {
+        #[cfg(unix)]
+        for pg in self.live_groups(slot) {
+            unsafe { libc::kill(-pg, if stop { libc::SIGSTOP } else { libc::SIGCONT }) };
+        }
+        let _ = stop;
+        Ok(())
+    }
+
+    fn set_background(&self, slot: &Slot, on: bool) -> Result<(), String> {
+        #[cfg(unix)]
+        for pg in self.live_groups(slot) {
+            unsafe { libc::setpriority(libc::PRIO_PGRP, pg as libc::id_t, if on { 20 } else { 0 }) };
+        }
+        let _ = on;
+        Ok(())
+    }
+
+    fn usage(&self, slot: &Slot) -> Usage {
+        let pids: Vec<i32> = self.live_groups(slot).into_iter().flat_map(group_pids).collect();
+        usage_of(&pids)
+    }
+
+    fn share(&self, _: &Slot, _: &Path, _: bool, _: &Registry) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn unshare(&self, _: &Slot, _: &Path, _: &Registry) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn wipe(&self, slot: &Slot) -> Result<(), String> {
+        std::fs::create_dir_all(&slot.home).map_err(|e| e.to_string())?;
+        super::exec::empty_dir(&slot.home)
+    }
+
+    fn home_bytes(&self, slot: &Slot) -> u64 {
+        dir_bytes(&slot.home)
+    }
+
+    fn net_set(&self, _: &BTreeMap<u32, Net>) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn prove_network(&self, _: &Slot) -> bool {
+        !self.network.is_empty()
+    }
+
+    /// What the test asked for (OARBANK_HOST_SESSION_TEST_NETWORK): a test helper enforces none of them.
+    fn network_modes(&self, _: &Slot) -> Vec<String> {
+        self.network.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_share_covers_the_work_directory_but_its_grants_and_linked_files() {
+        let t = tempfile::Builder::new().prefix("obhs-share-").tempdir().unwrap();
+        let w = t.path().join("work");
+        std::fs::create_dir_all(w.join(".grants")).unwrap();
+        std::fs::create_dir_all(w.join("src/sub")).unwrap();
+        std::fs::write(w.join(".grants/secrets.json"), b"{}").unwrap();
+        std::fs::write(w.join("src/a.swift"), b"x").unwrap();
+        std::fs::write(w.join("src/sub/b"), b"x").unwrap();
+        std::fs::write(t.path().join("outside"), b"x").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::hard_link(t.path().join("outside"), w.join("src/linked")).unwrap();
+            std::os::unix::fs::symlink(t.path(), w.join("src/up")).unwrap();
+        }
+        let entries = walk(&w, true);
+        assert!(entries.iter().all(|(p, _)| !p.starts_with(w.join(".grants"))), "the grants are never shared");
+        assert!(entries.iter().all(|(p, _)| !p.starts_with(w.join("src/up")) || *p == w.join("src/up")), "a link is not followed");
+        #[cfg(unix)]
+        {
+            let me = unsafe { libc::getuid() };
+            let (dirs, files) = share_targets(&entries, &[me]);
+            assert_eq!(dirs, [w.clone(), w.join("src"), w.join("src/sub")].iter().filter(|d| dirs.contains(d)).cloned().collect::<Vec<_>>());
+            assert_eq!(dirs.len(), 3);
+            let mut f = files.clone();
+            f.sort();
+            assert_eq!(f, vec![w.join("src/a.swift"), w.join("src/sub/b")], "no multiply linked file, no link");
+            assert!(share_targets(&entries, &[me + 1]).0.is_empty(), "another owner's entries are never touched");
+        }
+        assert!(walk(&w, false).iter().any(|(p, _)| p.ends_with(".grants/secrets.json")));
+    }
+
+    /// The ACL entries of a share are removed by uid (macOS; the entry names `nobody`, so no privilege is needed).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_accounts_acl_entries_are_removed_by_uid_and_only_its() {
+        let t = tempfile::Builder::new().prefix("obhs-acl-").tempdir().unwrap();
+        let d = t.path().join("d");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("f"), b"x").unwrap();
+        let nobody = unsafe { libc::getpwnam(c"nobody".as_ptr()) };
+        assert!(!nobody.is_null());
+        let uid = unsafe { (*nobody).pw_uid };
+        chmod_add("nobody", DIR_ACE, &[d.clone()]).unwrap();
+        chmod_add("nobody", FILE_ACE, &[d.join("f")]).unwrap();
+        chmod_add("daemon", FILE_ACE, &[d.join("f")]).unwrap();
+        assert!(acl::has(&d, uid) && acl::has(&d.join("f"), uid));
+        assert!(acl::remove(&d.join("f"), uid).unwrap() && acl::remove(&d, uid).unwrap());
+        assert!(!acl::has(&d, uid) && !acl::has(&d.join("f"), uid));
+        let daemon = unsafe { (*libc::getpwnam(c"daemon".as_ptr())).pw_uid };
+        assert!(acl::has(&d.join("f"), daemon), "another account's entry stays");
+        assert!(!acl::remove(&d, uid).unwrap(), "nothing left to remove");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_processes_of_a_uid_are_listed_and_measured() {
+        let me = unsafe { libc::getuid() };
+        let pids = uid_pids(me);
+        assert!(pids.contains(&(std::process::id() as i32)), "this test's own process is listed by its uid");
+        let u = usage_of(&[std::process::id() as i32]);
+        assert!(u.footprint_bytes > 0 && u.cpu_s >= 0.0, "{u:?}");
+    }
+}

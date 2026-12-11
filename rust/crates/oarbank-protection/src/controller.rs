@@ -52,6 +52,9 @@ pub struct FleetJobView {
     /// Every process of the job (its group's members): whose GPU time the duty governor checks against `gpu_duty`.
     /// Empty: the group leader (`pgid`) alone.
     pub pids: Vec<i32>,
+    /// Its stage is run-to-completion (D71, docs/design/run-to-completion.md): never lowered, throttled, duty-cycled or
+    /// paused; whatever would act on it releases it (`preempt_rtc`).
+    pub rtc: bool,
 }
 
 impl FleetJobView {
@@ -304,6 +307,12 @@ pub struct ProtectionController {
     on_battery: bool,
     /// The GPU duty governor (D50): the AIMD budget under the certified ceiling and the compliance check.
     pub duty: DutyGovernor,
+    /// D71: the run-to-completion attempts released on the last tick (journaled once each), the rules acting on fleet
+    /// work this tick (lowering, pausing, protecting, gating the GPU, a during phase on), and the CPU fleet work may use
+    /// before any cap (what a CPU cap binds against).
+    last_rtc_stopped: BTreeSet<i64>,
+    acting_rules: Vec<String>,
+    last_allocatable: f64,
     /// Each process's GPU busy fraction over the last sample (the compliance check reads it; None: unknown).
     last_busy: Option<GpuBusy>,
 }
@@ -395,6 +404,9 @@ impl ProtectionController {
             on_battery: false,
             duty: DutyGovernor::new(),
             last_busy: None,
+            last_rtc_stopped: BTreeSet::new(),
+            acting_rules: vec![],
+            last_allocatable: 0.0,
         }
     }
 
@@ -1025,18 +1037,20 @@ impl ProtectionController {
         di.lowering = i.lowering;
         self.lowering = i.lowering;
         self.probe_requested = false;
+        // a run-to-completion job (D71) gets no throttle document and is never probed: whatever would act on it releases it
+        // below
         di.jobs = i
             .jobs
             .iter()
             .map(|j| DynJob {
                 attempt_id: j.attempt_id,
                 pausable: j.pausable,
-                cooperative: j.cooperative,
+                cooperative: j.cooperative && !j.rtc,
                 gpu: j.gpu,
                 footprint_gb: j.footprint_gb,
                 started_at: j.started_at,
                 bandwidth: j.bandwidth.clone(),
-                probe_exempt: false,
+                probe_exempt: j.rtc,
                 gpu_duty: None,
             })
             .collect();
@@ -1188,7 +1202,7 @@ impl ProtectionController {
         let units: Vec<DutyUnit> = i
             .jobs
             .iter()
-            .filter(|j| j.gpu)
+            .filter(|j| j.gpu && !j.rtc)
             .map(|j| {
                 let pids: Vec<i32> = if j.pids.is_empty() { j.pgid.into_iter().collect() } else { j.pids.clone() };
                 DutyUnit {
@@ -1276,7 +1290,9 @@ impl ProtectionController {
                 target,
             };
             let arm = h.tick(&t);
-            let under: Vec<&FleetJobView> = i.jobs.iter().filter(|j| h.work.matches(&j.module, &j.name, j.gpu)).collect();
+            // a run-to-completion job is never work under test (its arms pause, evict or duty work)
+            let under: Vec<&FleetJobView> =
+                i.jobs.iter().filter(|j| !j.rtc && h.work.matches(&j.module, &j.name, j.gpu)).collect();
             di.probe_suppressed = true;
             di.gpu_admit_open = h.work.includes_gpu();
             match arm {
@@ -1346,6 +1362,21 @@ impl ProtectionController {
         }
         let pause_rules: Vec<String> = di.pause_rules.iter().map(|r| r.0.clone()).collect();
         let lower_rules = di.lower_rules.clone();
+        // D71: the rules that act on fleet work now (a reserve-only rule shapes admission, never a running job)
+        let mut acting: Vec<String> = self
+            .evaluator
+            .active_rules
+            .iter()
+            .filter(|r| r.protect.is_some() || r.pause_fleet.is_some() || r.lower_fleet || r.cap_fleet.is_some() || r.evict.is_some())
+            .map(|r| r.id.clone())
+            .chain(lower_rules.iter().chain(&pause_rules).map(|k| k.split('#').next().unwrap_or(k).to_string()))
+            .chain(gate_rules.iter().cloned())
+            .chain(phase_rules.iter().cloned())
+            .collect();
+        acting.sort();
+        acting.dedup();
+        self.acting_rules = acting;
+        self.last_allocatable = di.allocatable_cores;
         let out = self.dynamic.step(&di);
         let mode = self.config.mode;
         let gpu_always = self.config.gpu_jobs == "always";
@@ -1468,6 +1499,8 @@ impl ProtectionController {
             self.last_arm = arm_now;
         }
         self.on_battery = i.on_battery;
+        // D71: before anything journals a pause or a lowering, no run-to-completion attempt is in either
+        self.release_rtc(&mut r, i);
         self.journal_fleet_action(true, &r.paused, pause_rules, &out.reason);
         self.journal_fleet_action(false, &r.lowered, lower_rules, &out.reason);
         // GPU work may not run: GPU-resident services go too (yieldable ones; the others hold their GPU)
@@ -1506,6 +1539,109 @@ impl ProtectionController {
         }
         self.last_dynamic = out.reason;
         r
+    }
+
+    /// D71 (docs/design/run-to-completion.md): take every run-to-completion attempt out of this tick's lowered and paused
+    /// sets and throttle documents, and release it (`preempt_rtc`) when protection would have acted on it: lowered,
+    /// paused, throttled, a CPU or thread cap below what fleet work may use, or a GPU gate while it uses the GPU. An
+    /// attempt the tick already evicts keeps that eviction's reason.
+    fn release_rtc(&mut self, r: &mut ProtectionTickResult, i: &TickInputs) {
+        let c = &r.constraint;
+        let ceiling = (i.allocatable_cores - c.reserved_cpu).max(0.0);
+        let cpu_cap = c.cpu_cores.is_some_and(|x| x + 1e-9 < ceiling) || c.threads.is_some();
+        let gpu_gate = c.gpu_jobs == Some(0);
+        let mut stopped: Vec<(i64, &'static str)> = vec![];
+        for j in i.jobs.iter().filter(|j| j.rtc) {
+            let id = j.attempt_id;
+            let paused = r.paused.remove(&id);
+            let lowered = r.lowered.remove(&id);
+            let throttled = r.throttle.remove(&id).is_some();
+            let why = if paused {
+                Some("paused")
+            } else if lowered {
+                Some("lowered")
+            } else if throttled {
+                Some("throttled")
+            } else if gpu_gate && j.gpu {
+                Some("gpu_gate")
+            } else if cpu_cap {
+                Some("cpu_cap")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                if !r.evicts(id) {
+                    r.evictions.push(Eviction { attempt_id: id, reason: "preempt_rtc".into() });
+                }
+                stopped.push((id, why));
+            }
+        }
+        let now: BTreeSet<i64> = stopped.iter().map(|s| s.0).collect();
+        let new: Vec<&(i64, &str)> = stopped.iter().filter(|s| !self.last_rtc_stopped.contains(&s.0)).collect();
+        if !new.is_empty() {
+            let d = obj([
+                ("attempts", Value::Array(new.iter().map(|s| Value::from(s.0)).collect())),
+                ("why", Value::Array(new.iter().map(|s| Value::from(s.1)).collect())),
+                ("rules", Value::Array(self.acting_rules.iter().map(|r| Value::from(r.as_str())).collect())),
+            ]);
+            let rule = self.acting_rules.first().map(|r| format!("rule:{r}"));
+            self.journal("attempt_rtc_stopped", "RTC_STOP", rule.as_deref(), d);
+        }
+        self.last_rtc_stopped = now;
+    }
+
+    /// D71: why fleet work would not run at full speed here now (None: it would), from the last tick: the memory guard,
+    /// the local pause, any protection constraint beyond a reservation (a CPU cap below what fleet work may use, slots,
+    /// threads, a GPU limit, a pause scope, pool-jobs-only, an evict, no admission), a rule acting on fleet work, the
+    /// dynamic layer above rung 0 or probing, or an A/B harness run in progress. The capacity adds what it knows (the
+    /// desired state, the schedule, thermal state).
+    pub fn full_speed_block(&self, r: &ProtectionTickResult) -> Option<String> {
+        let c = &r.constraint;
+        let bind = |k: &str, d: &str| c.binding.get(k).cloned().unwrap_or_else(|| d.to_string());
+        if r.guard_level != GuardLevel::Clear {
+            return Some("guard:memory".into());
+        }
+        if self.config.pause {
+            return Some("local:pause".into());
+        }
+        if let Some(h) = self.harness.as_ref().filter(|h| !h.finished()) {
+            return Some(format!("harness:{}", h.spec.run_id));
+        }
+        if c.no_admit {
+            return Some(bind("admit", "protection"));
+        }
+        if !c.paused.is_empty() {
+            return Some(bind("pause", "protection"));
+        }
+        if !c.evict.is_empty() {
+            return Some(bind("evict", "protection"));
+        }
+        if c.cpu_cores.is_some_and(|x| x + 1e-9 < self.last_allocatable) {
+            return Some(bind("cpu_cores", "protection"));
+        }
+        if c.slots.is_some() {
+            return Some(bind("slots", "protection"));
+        }
+        if c.threads.is_some() {
+            return Some(bind("threads", "protection"));
+        }
+        // the node's own `gpu_jobs = never` is a standing setting, not protection acting (claim's GPU check keeps GPU jobs off)
+        if c.gpu_jobs.is_some() && c.binding.get("gpu_jobs").map(String::as_str) != Some("node:gpu_jobs") {
+            return Some(bind("gpu_jobs", "protection:gpu"));
+        }
+        if c.pool_jobs_only.is_some() {
+            return Some(bind("pool_jobs_only", "protection"));
+        }
+        if let Some(rule) = self.acting_rules.first() {
+            return Some(format!("rule:{rule}"));
+        }
+        if r.probing {
+            return Some("dynamic:probe".into());
+        }
+        if r.rung > 0 {
+            return Some(format!("dynamic:rung{}", r.rung));
+        }
+        None
     }
 
     /// A pause or a lowering of fleet attempts, journaled when the attempts it covers or the rules behind it change

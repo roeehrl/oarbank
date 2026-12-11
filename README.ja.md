@@ -41,7 +41,7 @@ Mac、Linux マシン、Windows PC のためのセルフホスト型ジョブキ
 
 > この文書は英語版 README の翻訳で、参考情報です。**[英語版 README](README.md) が正式かつ最新の版**であり、内容に違いがある場合は英語版が優先されます。ライセンス条件については、英語の [LICENSE.md](LICENSE.md) だけが法的拘束力を持つ正文です。長い解説的な節は要約のみとし、英語版の該当箇所へのリンクを付けています。
 
-> **リリース 2.11.1**（2.11.0 の修正リリース）を公開しました。2.11 では、ノードがコンテナ VM をいつ動かすか（`always`、`on_demand`、`off`）とその規模を指定できるようになり、マシンを承認する際に開始時の状態、モジュール、設定を指定できるようになりました。また、モジュールがノードから外れた後にそのノードに残したものを削除でき、退役したノードのエージェントは再参加せずに停止するようになりました。2.10 で加わったインターネット公開型のモジュール、長時間稼働するワークロード、コテナンシー（co-tenancy）証明書の上に構築されています。アップグレード時の変更点は[変更履歴](CHANGELOG.md)を参照してください。インストーラー（Apple シリコンと Intel 向けの macOS pkg、deb と rpm、Windows MSI）、ワンライナーのインストーラー、コーディネーター用のネイティブインストーラーは[リリースページ](https://github.com/roeehrl/oarbank/releases/tag/v2.11.1)にあります。セットアップの手順は[はじめに](https://docs.codonic.dev/oarbank/get-started)で説明しています。
+> **リリース 2.12.0** を公開しました。モジュールは Mac 上のホストセッション（所有者が作成して割り当てる、サンドボックス外のプール化されたローカルアカウント）で Xcode、シミュレーター、VM ツールを実行できるようになり、ステージを「全速で実行するか、まったく実行しないか」に指定できるようになりました。また、コンテナのネットワークは、所有者が承認し、いつでも無効にできる独立した権限になりました。**アップグレードの前に[変更履歴](CHANGELOG.md)を読んでください。** 新しいオープンネットワーク権限を持たないモジュールのコンテナは、ネットワークを使えなくなります。2.11 のオンデマンドのコンテナ VM と、2.10 で加わったインターネット公開型のモジュール、長時間稼働するワークロード、コテナンシー（co-tenancy）証明書の上に構築されています。インストーラー（Apple シリコンと Intel 向けの macOS pkg、deb と rpm、Windows MSI）、ワンライナーのインストーラー、コーディネーター用のネイティブインストーラーは[リリースページ](https://github.com/roeehrl/oarbank/releases/tag/v2.12.0)にあります。セットアップの手順は[はじめに](https://docs.codonic.dev/oarbank/get-started)で説明しています。
 
 <a id="what-it-does"></a>
 
@@ -95,7 +95,7 @@ SDK の UI コントラクトにより、モジュールはコアに手を加え
 
 ## インストール
 
-[2.11.1 リリース](https://github.com/roeehrl/oarbank/releases/tag/v2.11.1)からお使いのコンピューター用のパッケージをダウンロードし、[動作要件](https://docs.codonic.dev/oarbank/operate/requirements)を確認したうえで、[はじめに](https://docs.codonic.dev/oarbank/get-started)または [docs/install.md](docs/install.md) の手順に従ってください。パッケージを自分でビルドする場合、エージェント用は `scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/package-windows.ps1`、コーディネーター用は `build-coordinator` の後に `package-coordinator` を実行します（[docs/install.md](docs/install.md) を参照）。
+[2.12.0 リリース](https://github.com/roeehrl/oarbank/releases/tag/v2.12.0)からお使いのコンピューター用のパッケージをダウンロードし、[動作要件](https://docs.codonic.dev/oarbank/operate/requirements)を確認したうえで、[はじめに](https://docs.codonic.dev/oarbank/get-started)または [docs/install.md](docs/install.md) の手順に従ってください。パッケージを自分でビルドする場合、エージェント用は `scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/package-windows.ps1`、コーディネーター用は `build-coordinator` の後に `package-coordinator` を実行します（[docs/install.md](docs/install.md) を参照）。
 
 お使いのプラットフォーム向けのコーディネーターパッケージ（`.pkg`、`.deb`/`.rpm`、`.msi`）をインストールします。「アプリケーション」フォルダーまたはアプリケーションメニューから **Oarbank Coordinator** を開きます（Windows ではスタートメニューの **Oarbank Coordinator**）。メニューバーまたはトレイのアイコンをクリックし、**Open web app** を選びます。ブラウザーのウィザードが、ノードから到達できるアドレスと、管理者の名前とパスワードを尋ねます。表示された QR コードを認証アプリで読み取り、現在の 6 桁のコードを入力します。保留中のセットアップを開き直した場合はアドレスとアカウントが保存されているので、最初に設定したパスワードを入力すれば続けられます。ウィザードはプライマリとバックアップのオーナー署名鍵を作成してピン留めします。パッケージをインストールしただけでは、フリートの構成や起動は行われません。
 
@@ -139,7 +139,7 @@ Oarbank が向いているのは、あなたが所有し実際に使っている
 
 ## よくある質問
 
-**今すぐインストールできますか？** はい。[2.11.1 リリース](https://github.com/roeehrl/oarbank/releases/tag/v2.11.1)に macOS、Linux、Windows 用のインストーラーがあります。動作要件と手順は[はじめに](https://docs.codonic.dev/oarbank/get-started)にあります。
+**今すぐインストールできますか？** はい。[2.12.0 リリース](https://github.com/roeehrl/oarbank/releases/tag/v2.12.0)に macOS、Linux、Windows 用のインストーラーがあります。動作要件と手順は[はじめに](https://docs.codonic.dev/oarbank/get-started)にあります。
 
 **何が必要ですか？** 互いに通信できる 2 台以上のコンピューターです。コーディネーター用に Mac、Linux マシン、Windows PC のいずれか 1 台（ノードを兼ねることもできます）と、ノードとして使う Mac、Linux マシン、Windows PC が必要です。
 

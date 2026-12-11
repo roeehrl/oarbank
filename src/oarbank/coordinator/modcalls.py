@@ -70,7 +70,8 @@ class ModuleInfo:
               for k, v in st.variants.items() if v.requires and v.requires.resources}
         if any(by.values()):
             out["by_platform"] = {k: p for k, p in sorted(by.items()) if p}
-        return out
+        from . import hostsessions                  # host_session -> host_session:<pool> (docs/design/host-sessions.md)
+        return hostsessions.translate(out, self.manifest)
 
     def stage_timeout(self, stage: str | None, platform: str | None) -> float:
         """The stage's timeout on a node of `platform` (its variant applied)."""
@@ -606,6 +607,23 @@ def stage_secrets(name: str, stage: str | None) -> list[str]:
     return i.manifest.secrets_of(stage or i.single_stage) if i else []
 
 
+def host_session_request(name: str) -> dict | None:
+    """The module's host-session request, {pool, network} (docs/design/host-sessions.md), or None."""
+    from . import hostsessions
+    i = CATALOG.get(name)
+    return hostsessions.request_of(i.manifest) if i else None
+
+def stage_rtc(name: str, stage: str | None) -> tuple[bool, str | None]:
+    """(run_to_completion, exclusive class) of a job's stage (oarbank-sdk stages[].run_to_completion and exclusive;
+    docs/design/run-to-completion.md): such a job runs only on a node at full speed, never beside another job of its
+    exclusive class there, and protection releases it (`preempt_rtc`) instead of slowing it."""
+    i = CATALOG.get(name)
+    st = next((s for s in i.manifest.stages if s.name == (stage or i.single_stage)), None) if i else None
+    if not st or not getattr(st, "run_to_completion", False):
+        return False, None
+    return True, getattr(st, "exclusive", None)
+
+
 def stage_bootstrap(name: str, stage: str | None) -> bool:
     """Whether a job of this stage is a bootstrap job (oarbank-sdk stages[].bootstrap): it runs where the module's runner
     starts, before its goldens pass, with the bootstrap grants, and its result must be exactly pinned datasets."""
@@ -689,7 +707,10 @@ def catalog_rows(db, with_goldens: bool = False) -> list[dict]:
         m = i.manifest
         row = {"name": name, "id": m.module.id, "version": m.module.version, "compat": m.module.compat, "path": str(i.path),
                "has_ui": bool(m.ui.pages or m.ui.panels), "icon": m.ui.icon, "description": m.module.description,
-               "stages": list(i.stages), "requires": sorted({s.name for s in m.services} | {p.name for p in m.probes}),
+               "stages": list(i.stages),
+               # run-to-completion stages (D71): {stage: exclusive class or None}
+               "run_to_completion": {s.name: getattr(s, "exclusive", None) for s in m.stages if getattr(s, "run_to_completion", False)},
+               "requires": sorted({s.name for s in m.services} | {p.name for p in m.probes}),
                "enabled": name in enabled_names, "host": health.get(name, {}), **platform_matrix(db, name)}
         if with_goldens:
             try:

@@ -41,7 +41,7 @@ x86_64 package builds on Apple silicon with the `x86_64-apple-darwin` Rust targe
 ## 1. The coordinator
 
 Download the native coordinator installer for your computer from the
-[2.11.1 release](https://github.com/roeehrl/oarbank/releases/tag/v2.11.1) and verify it against its `SHA256SUMS` file.
+[2.12.0 release](https://github.com/roeehrl/oarbank/releases/tag/v2.12.0) and verify it against its `SHA256SUMS` file.
 On macOS, double-click the `.pkg` and follow Installer, then open **Oarbank Coordinator** in Applications.
 On Linux, install the `.deb` or `.rpm` with your package manager, then launch **Oarbank Coordinator** from the
 application menu or run `oarbank-coordinator`. On Windows, run the `.msi`, then open **Oarbank Coordinator** from Start.
@@ -228,7 +228,7 @@ owner still lowers caps from the console. The keys and which way each tightens:
 
 | Key | Type | Stricter |
 |---|---|---|
-| `run_on_battery`, `inbound_listeners`, `workloads`, `delegated_processes` | boolean | off |
+| `run_on_battery`, `inbound_listeners`, `open_network`, `workloads`, `delegated_processes`, `host_sessions` | boolean | off |
 | `screen_sharing_present`, `mem_in_use_bound`, `hard_limits` | boolean | on |
 | `user_present_slots`, `max_slots`, `jobs`, `vm_cpus` | integer | lower |
 | `cpu_cores`, `mem_gb`, `vm_mem_gb`, `disk_gb`, `staging_mbps` | number | lower |
@@ -376,6 +376,42 @@ declares an inbound listener; nothing listens anywhere until you put the listene
 A managed policy can forbid listeners on a machine (`inbound_listeners = false`). Internal ports come from
 `listener_port_range` (default 41000-41999).
 
+### Containers that need the network (open network)
+
+From 2.12 a module's containers have no network unless the module version asks for **open network** for them
+(`[sandbox.net] open = ["containers"]`) and you approve it ([design/open-network.md](design/open-network.md)). The
+module's network mode (an egress allowlist, `egress-any`) covers its own processes only. The approval shows
+**OPEN NETWORK**, and the Modules page marks the version **full trust**: its containers reach any address, the node's
+local network included, and on a Mac the Mac's loopback services through the container VM. Without the grant, a
+container that asks for network is refused with `network_not_granted`; a module that ran networked containers under
+2.11 needs a new version with the grant.
+
+To take it back at once: **Disable open network** on the node page's Network card, or `oarbank open-network disable
+--node <node>` (or `--all`; `resume` undoes it, `status` shows it). Running containers with open network stop. A
+machine's managed policy can forbid it there (`open_network = false`).
+
+### Host sessions on Mac nodes
+
+A module that needs Xcode, the Simulator or Virtualization-framework VM tools can ask for a **host session**: its
+commands run as a dedicated, hidden, non-admin account of a pool you make on the Mac, outside the module sandbox
+([design/host-sessions.md](design/host-sessions.md)). It is the highest trust a module can get, and nothing runs until
+you do all three:
+
+1. **Make a pool** on the node, as an administrator (a system install of 2.12 or later): `sudo oarbank-node
+   host-session-pool create <pool> --slots N` (`--dry-run` prints every command first; `--home-max-gb`, `--modules`).
+   It creates the accounts and installs the root helper that starts and cleans them. `oarbank-node doctor` shows the
+   pool; `sudo oarbank-node host-session-pool remove <pool>` takes it away.
+2. **Approve** the module version: its approval reads **HIGHEST TRUST** and names the pool and the session's network
+   (`none`, the module's allowlist, or `open`, a separate open network line).
+3. **Assign** it to the node: the node page's **Host sessions** card, or `oarbank host-session assign <node> <module>`;
+   with release signing, sign the node's statement (`oarbank node sign <node>`).
+
+`oarbank host-session list` shows every node's pools and assignments. The `host_sessions` setting off (Settings,
+Network; a managed policy can force it) ends every session on the node. After each attempt every process of the
+account is killed and its home is wiped. A session has no GUI login: the Simulator's window and UI tests need a
+logged-in session, and Virtualization-framework VMs of macOS guests probably do too; only an account set to log in
+automatically has one (one per Mac).
+
 ## Updating
 
 From 2.10 the whole fleet updates from the coordinator, one release at a time, whole packages included
@@ -517,7 +553,7 @@ krunkit is installed; their VM starts with the first GPU job.
 ## Linux nodes
 
 Built for x86-64 and arm64; the sandbox needs Linux 6.2 or later (6.12 for every capability: see the SDK's
-spec/sandbox/backends/linux.md), and `systemd`. The published 2.11.1 Linux binaries require glibc 2.39 or newer; they are built and checked on Ubuntu 24.04.
+spec/sandbox/backends/linux.md), and `systemd`. The published 2.12.0 Linux binaries require glibc 2.39 or newer; they are built and checked on Ubuntu 24.04.
 
 ```bash
 scripts/package-linux.sh                     # on a Linux machine with nFPM: dist/*.deb, *.rpm and a tarball

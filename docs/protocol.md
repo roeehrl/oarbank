@@ -289,6 +289,7 @@ their process groups, deletes their workspaces, and does not report them.
 | `tool_pins` | Tool paths chosen among what this node found, per module (`""`: every module without values of its own). The agent grants a pinned path only when it names an installation it detected (see Host tools). |
 | `detect_tools` | Detect the host tools again now (`tools.detect`, the console's Re-detect); sent once. |
 | `listeners_disabled` | The inbound-listener kill switch for this node or the fleet: close every listener and remove every router mapping (see Inbound listeners). |
+| `open_network_disabled` | The open network kill switch for this node or the fleet (`network.disable_open`; docs/design/open-network.md): no container gets open network, and those running with it are stopped (`network_disabled`). The policy's `open_network = false` does the same. The agent allows open network only once a reply says neither (it starts with it off). |
 | `listener_probes`, `dial_probes`, `listener_reachability`, `observed_addr`, `send_listener_talkers` | Dial-back probes to expect and to make, their outcomes, the node's public source address, and a request for the listeners' top client addresses (see Inbound listeners). |
 | `uplink` | The node's site (docs/design/sites.md): `site` is `null` at no site, else its id and name, whether it holds network-heavy work now (`hold`, `code` `SITE_UPLINK_BUSY`, `why` in words, `since`) and the lease terms (`lease_ttl_s`, `poll_s`, `lease_mbps`: the pace of each lease, `null` unpaced). `salt` keys the agent's gateway fingerprint (see Site uplink). |
 
@@ -298,7 +299,7 @@ their process groups, deletes their workspaces, and does not report them.
 ```json
 {"free_cpu": 3, "free_mem_gb": 6.0, "modules": ["example", "toy"], "release_id": "r_…",
  "ready_datasets": ["tool:example-1.0", "scene:atrium", …], "pool_jobs_only": false, "gpu_jobs": null,
- "paused": [], "paused_by": null}
+ "paused": [], "paused_by": null, "full_speed": true, "full_speed_why": null}
 ```
 oarbankd grants jobs:
 
@@ -322,6 +323,11 @@ of a service whose `gpu.use` is not `none`; it waits with `GPU_BLOCKED` while th
 `paused_by` the first such rule (`rule:<id>`): none of that work is granted there while they last (`PROTECTION_ACTIVE`;
 `all` and `io` every job, `gpu` GPU jobs, `cpu` the others), since a job granted now would be paused at once, released
 after the node's longest pause (`preempt_protection`, no charge) and granted to the same node again.
+`full_speed` says whether fleet work would run at full speed on the node now (the capacity's `full_speed`, below), and
+`full_speed_why` why not: a job of a run-to-completion stage (docs/design/run-to-completion.md) is granted only while it
+is true and the node's site holds no uplink phase, else it waits (`WAITING_FOR_FULL_SPEED`); with `exclusive`, only where
+no other live job of a stage with the same class runs (this claim's grants included; else `EXCLUSIVE_CLASS_BUSY`). A
+claim without `full_speed` (an agent older than 2.12) is never at full speed.
 
 → `{"grants": [Grant, …]}`, possibly empty. A **Grant** carries a SpecEnvelope:
 ```json
@@ -354,6 +360,11 @@ after the node's longest pause (`preempt_protection`, no charge) and granted to 
   `stderr_tail`, holding back the last bytes of the log until it knows a value is not split across two chunks.
 - **`images`** (only for a job that listed them in jobs.enqueue): the container set images its runner may run. The
   broker refuses any other set image.
+- **`run_to_completion`** (only for a job of a run-to-completion stage; also in the release entry's stage): host
+  protection never lowers, throttles, duty-cycles or pauses the attempt. Whatever would (a tick's plan, an immediate
+  rule's fast path, the site's hold, a CPU or thread cap below what fleet work may use, a GPU gate while it uses the
+  GPU) stops it and releases it as `preempt_rtc` (requeued, never charged), journaled as `attempt_rtc_stopped`
+  (`RTC_STOP`, with `attempts`, `why` and `rules`).
 
 **Clocks.** oarbankd's clock is the fleet's: every absolute time it sends (a grant's deadlines, a move statement's
 `not_before` and `expires`) is in it, and a node's wall clock may be hours off. The agent never compares such a time
@@ -528,7 +539,8 @@ POST /v1/agent/uplink/network  {"gateway_fp": "<32 hex>"}
   next renewal, within `SITE_HOLD_BOUND_S` (5 s) of the phase source changing.
 - **Network-heavy jobs** (`resources.network = "heavy"` in the spec envelope) are paused while the node's site holds
   (`pause` in a cooperative runner's control document, or a freeze), and released as `preempt_site` (requeued, never
-  charged) when they can do neither or wait past the node's longest pause. oarbankd admits none at a site while it
+  charged) when they can do neither or wait past the node's longest pause; a run-to-completion one is released at once
+  (`preempt_rtc`). oarbankd admits none at a site while it
   holds, and at most the site's `max_heavy_jobs` at once.
 - **Network fingerprint.** Every 10 minutes the agent reports `gateway_fp`, an HMAC-SHA256 (keyed with
   `uplink.salt`) of its default gateway's hardware address read from the OS's route and neighbour tables, truncated to
@@ -548,7 +560,8 @@ Every node-scope value that grants access on one node travels in that node's **s
 release signing the agent applies a statement only with a valid signature by the pinned release key (`oarbank node sign
 <node>`, operation `nodes.sign_statement`) and a seq above the last one it applied; in developer mode statements are
 unsigned. The agent keeps the applied statement in `state/folders.json`. `listeners` are the owner's inbound listeners on the node (see
-Inbound listeners); a statement without the key has none.
+Inbound listeners); a statement without the key has none. `host_sessions` (`{"<module>": {"pool"}}`) are the owner's
+host-session assignments on the node (see Host sessions); a statement without the key has none.
 
 ## Folders
 
@@ -620,7 +633,12 @@ interpreter and `{bundle}` with the module's bundle directory (`modules/<name>` 
              "tools": [{"id": "jdk", "trust": "code-exec", "version": ">=17, <22", "arch": "native"}],
              "devices": {"gpu": "none"}, "exec_writable": false, "containers": []}}
 ```
-A stage's `platforms` limits where its jobs are granted (empty: every platform of the module). A service's `endpoint`
+A stage's `platforms` limits where its jobs are granted (empty: every platform of the module); `run_to_completion` and
+`exclusive` are present only when the manifest sets them (see Work). `sandbox.net.open` (present only when the
+manifest declares it) lists the surfaces approved for open network: with `containers`, the broker lets a container run
+with `network = true` (the runtime's bridge network); without it every container runs with `--network none`, whatever
+`net.mode` is, and `network = true` is refused with `network_not_granted` (`network_disabled` while the owner's kill
+switch or `open_network` setting is off; docs/design/open-network.md). A service's `endpoint`
 and `gpu` are present only when the manifest sets them (docs/design/service-endpoints.md). `runner.env` is
 `[runner].env` with the platform's variant merged, present only when the manifest declares one.
 `runner.bandwidth_class` (`low`, `medium` or `high`) is present only when the manifest declares it. Host
@@ -933,6 +951,19 @@ container runtime (through the broker), so the agent does it without the module'
   grace, and waits until it is stopped (status `E_RETIRED`). `oarbank-node leave` and a new join make it a node again;
   `oarbank-uninstall --purge` (macOS), `apt purge` (Linux) and leaving delete the whole agent home.
 
+## Host sessions
+
+docs/design/host-sessions.md is the full contract; in short:
+
+- **Facts** (hello): `"host_session": {"supported", "helper": "running"|"absent"|"unreachable", "reason"?, "assigned":
+  [modules], "pools": [{"name", "slots", "quarantined", "network": [modes proved], "modules", "home_max_gb"}]}`; the
+  node offers the pool `host_session:<pool>` with one token per slot that is not quarantined, none while the policy's
+  `host_sessions` is false. A stage's `host_session` reservation is stored on the job as `host_session:<pool>`.
+- **Statement**: `host_sessions` (above). The agent leases a slot for an attempt only for an assigned module, with the
+  policy's `host_sessions` not false; else, or when the helper gives it none, it releases the attempt with
+  `host_session_unavailable` (requeued, charged to nobody).
+- **Broker**: `host_session.run` and `status`'s `host_session` (the SDK's spec/sandbox.md, "Host sessions").
+
 ## Inbound listeners
 
 docs/design/inbound-listeners.md is the full contract; in short:
@@ -1133,8 +1164,16 @@ The agent computes `capacity` every tick and sends it in the heartbeat:
  "binding_limit": "auto|cap.jobs|cap.cpu_cores|cap.mem_gb|rule:<id>|guard:memory|thermal|battery|memory_in_use|user",
  "admit": true, "why": null, "pool_jobs_only": false, "gpu_jobs": null, "reserved_cpu": 0, "reserved_mem_gb": 6.1,
  "host_budget_gb": 14.5, "mem_binding": "reserve|in_use|cap", "mem_budget_reserve_gb": 44.0,
- "mem_budget_in_use_gb": 14.5, "mem_in_use_gb": 40.9, "mem_margin_gb": 8.68, "paused": [], "paused_by": null}
+ "mem_budget_in_use_gb": 14.5, "mem_in_use_gb": 40.9, "mem_margin_gb": 8.68, "paused": [], "paused_by": null,
+ "full_speed": true, "full_speed_why": null}
 ```
+`full_speed` (core 2.12; docs/design/run-to-completion.md) is true while the node admits work, its thermal state is
+nominal and nothing in host protection limits or may act on fleet work: no constraint beyond a reservation (a CPU cap
+below what fleet work may use, slots, threads, a GPU job limit other than the node's own `gpu_jobs = never`, a pause
+scope, pool-jobs-only, an evict, no admission), the memory guard clear, no active rule that protects, pauses, lowers,
+caps or evicts (a `during` phase that is on included), the dynamic layer at rung 0 and not probing, and no A/B harness
+run in progress. `full_speed_why` is the first reason it is not (`rule:<id>`, `guard:memory`, `local_pause`,
+`harness:<run>`, `thermal`, `dynamic:rung<n>`, …).
 `paused` and `paused_by` are what the claim sends (see Work): a rule pausing `all` or `io` also stops admission
 (`admit` false, `why` and `binding_limit` the rule), one pausing `gpu` sets `gpu_jobs` to 0.
 `host_budget_gb` is the smaller of the reserve bound (RAM minus the OS and user reserves, the services' and protection's

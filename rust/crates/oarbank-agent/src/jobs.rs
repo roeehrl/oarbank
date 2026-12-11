@@ -59,6 +59,21 @@ pub struct JobState {
     /// The agent is stopping (agent.rs `stop_jobs`): the runner is killed at this instant at the latest, whatever its
     /// own grace, so the agent ends within its service manager's stop timeout.
     pub stop_by: Option<Instant>,
+    /// The attempt's host session (docs/design/host-sessions.md, D69): its processes are the attempt's, paused, lowered
+    /// and measured with it through the root helper.
+    pub host_session: Option<Arc<crate::hostsession::Lease>>,
+    /// Its stage is run-to-completion (D71, docs/design/run-to-completion.md): protection never lowers, throttles or
+    /// pauses it; whatever would releases it (`preempt_rtc`). A host session started for the attempt gets the same.
+    pub rtc: bool,
+}
+
+/// Whether the job runs a run-to-completion stage (D71): the grant says so, or the module's entry in the signed release
+/// marks its stage (either only ever makes the job yield by stopping instead of slowing).
+pub fn is_rtc(grant: &Value, entry: &Value) -> bool {
+    let stage = grant["spec"]["stage"].as_str();
+    grant["run_to_completion"].as_bool() == Some(true) || stage.is_some_and(|st| entry["stages"].as_array().is_some_and(|ss| {
+        ss.iter().any(|s| s["name"].as_str() == Some(st) && s["run_to_completion"].as_bool() == Some(true))
+    }))
 }
 
 /// Whether the job runs a stage the release marks `bootstrap` (spec/sandbox.md, "Bootstrap jobs"): taken from the
@@ -115,6 +130,8 @@ pub struct Ctx {
     pub services: Option<Arc<Mutex<crate::services::ServiceManager>>>,
     /// The node statement this node applies (folders.rs): which folders runners may get, and where.
     pub folders: crate::folders::Folders,
+    /// A system install (the agent runs as its own account beside the root helpers): host sessions need one.
+    pub system_install: bool,
 }
 
 /// How long a job waits for the services providing its pools to become ready.
@@ -411,9 +428,60 @@ async fn execute(ctx: &Ctx, grant: &Value, ws: &Path, hard_deadline: Option<Inst
     // a broker only for a job whose stage runs containers (it reserves the agent's containers pool); a module's other
     // stages, its goldens among them, need no container runtime on the node
     let runs_containers = (!images.is_empty() || !sets.is_empty()) && needs.iter().any(|p| p == "containers");
+    // a host session (docs/design/host-sessions.md): the module requests one and the stage reserves its pool; never a
+    // bootstrap job's. The agent checks the gates again and leases a slot for the whole attempt, or releases the attempt
+    // (host_session_unavailable: requeued, charged to nobody)
+    let hs_req = &entry["sandbox"]["host_session"];
+    let hs_pool = hs_req["pool"].as_str().map(str::to_string);
+    let wants_session = !bootstrap && hs_pool.as_ref().is_some_and(|p| needs.iter().any(|n| *n == format!("host_session:{p}")));
+    let host_session = if !wants_session {
+        crate::broker::HostSession::None
+    } else {
+        let pool = hs_pool.clone().unwrap_or_default();
+        let network = hs_req["network"].as_str().unwrap_or("none").to_string();
+        let mut gate = crate::hostsession::gate(&ctx.policy, &ctx.folders.host_sessions, module, &pool, ctx.system_install);
+        if gate.is_ok() && network == "open" && !crate::opennet::flag().load(std::sync::atomic::Ordering::SeqCst) {
+            gate = Err("open network is off on this node (network.disable_open or open_network; D70)".into());
+        }
+        if let Err(why) = gate {
+            warn!(attempt = aid, "host session refused: {why}");
+            return Ok(Outcome::Stopped(Stop::Release("host_session_unavailable".into())));
+        }
+        let want = crate::hostsession::Want { pool: &pool, module, attempt: aid, network: &network,
+                                              proxy_port: proxy.as_ref().map(|p| p.port), work: ws, data: &data };
+        match crate::hostsession::Lease::acquire(want).await {
+            Ok(lease) => {
+                if let Some(j) = ctx.table.lock().unwrap().get_mut(&aid) {
+                    j.host_session = Some(lease.clone());
+                }
+                let accounts = crate::hostsession::helper_status().ok().and_then(|s| s["pools"].as_array()?.iter()
+                    .find(|p| p["name"] == pool.as_str()).and_then(|p| p["slots"].as_i64())).unwrap_or(0);
+                crate::broker::HostSession::Leased { lease, pool, network, accounts }
+            }
+            Err((code, detail)) => {
+                warn!(attempt = aid, code = %code, "no host-session slot: {detail}");
+                return Ok(Outcome::Stopped(Stop::Release("host_session_unavailable".into())));
+            }
+        }
+    };
+    let hs_open = hs_req["network"].as_str() == Some("open");
+    let mut hs_lease = match &host_session {
+        crate::broker::HostSession::Leased { lease, .. } => Some(lease.clone()),
+        _ => None,
+    };
     let mut image_rt = None;
-    let broker = if !runs_containers {
+    let broker = if !runs_containers && hs_lease.is_none() {
         None
+    } else if !runs_containers {
+        let bind = crate::broker::bind_for(&ctx.layout.home, aid)?;
+        let res = &spec["resources"];
+        let grant = crate::broker::BrokerGrant { attempt_id: aid, module: module.to_string(), approved_images: vec![], sets: vec![],
+            job_images: vec![], gpu: false, workdir: ws.to_path_buf(), module_data: data.clone(), network_granted: false,
+            open_network: crate::opennet::flag(),
+            #[cfg(windows)]
+            sandbox_id: entry["module_id"].as_str().unwrap_or(module).to_string(),
+            cpus: res["cpu"].as_f64().unwrap_or(1.0), mem_gb: res["mem_gb"].as_f64().unwrap_or(1.0), host_session: host_session.clone() };
+        Some(crate::broker::Broker::start(bind, grant, Arc::new(crate::broker::NoRuntime), ctx.images.clone()).await?)
     } else {
         let rts = ctx.containers.clone().context("the module runs containers but this node has no container runtime")?;
         let bind = crate::broker::bind_for(&ctx.layout.home, aid)?;
@@ -428,10 +496,13 @@ async fn execute(ctx: &Ctx, grant: &Value, ws: &Path, hard_deadline: Option<Inst
             .filter_map(|i| i.as_str().map(str::to_string)).collect();
         let grant = crate::broker::BrokerGrant { attempt_id: aid, module: module.to_string(), approved_images: images, sets,
             job_images, gpu,
-            workdir: ws.to_path_buf(), module_data: data.clone(), network_granted: net != "none",
+            workdir: ws.to_path_buf(), module_data: data.clone(),
+            // D70: open container network only with the approved `open` grant for containers, never from net.mode
+            network_granted: entry["sandbox"]["net"]["open"].as_array().is_some_and(|o| o.iter().any(|s| s == "containers")),
+            open_network: crate::opennet::flag(),
             #[cfg(windows)]
             sandbox_id: entry["module_id"].as_str().unwrap_or(module).to_string(),
-            cpus: res["cpu"].as_f64().unwrap_or(1.0), mem_gb: res["mem_gb"].as_f64().unwrap_or(1.0) };
+            cpus: res["cpu"].as_f64().unwrap_or(1.0), mem_gb: res["mem_gb"].as_f64().unwrap_or(1.0), host_session: host_session.clone() };
         Some(crate::broker::Broker::start(bind, grant, rt, ctx.images.clone()).await?)
     };
     let runner = &entry["runner"];
@@ -588,7 +659,20 @@ async fn execute(ctx: &Ctx, grant: &Value, ws: &Path, hard_deadline: Option<Inst
             escaped = Some(e);
             break child.wait().await?;
         }
-        let usage = procs::group_usage(pid);
+        let mut usage = procs::group_usage(pid);
+        // an open session ends when the owner turns open network off (D70), as a container with open network does
+        if let (Some(l), true) = (&hs_lease, hs_open) {
+            if !crate::opennet::flag().load(std::sync::atomic::Ordering::SeqCst) && l.stopped().is_none() {
+                l.stop("network_disabled");
+            }
+        }
+        if let Some(l) = &hs_lease {
+            // the session's processes are the attempt's (D69): their memory and CPU time count with the runner's
+            let u = l.usage();
+            usage.footprint_gb += u.footprint_gb;
+            usage.cpu_s += u.cpu_s;
+            usage.procs += u.pids.len();
+        }
         let log_len = std::fs::metadata(ws.join(".runner.log")).map(|m| m.len()).unwrap_or(0);
         #[cfg(unix)]
         if let Some(r) = record.as_mut() {
@@ -716,6 +800,12 @@ async fn execute(ctx: &Ctx, grant: &Value, ws: &Path, hard_deadline: Option<Inst
         used_images = b.used_images();
     }
     drop(broker);                                              // stops serving and removes this attempt's containers
+    if let Some(l) = hs_lease.take() {
+        l.release();                                           // the helper kills every process of the slot and cleans it
+        if let Some(j) = ctx.table.lock().unwrap().get_mut(&aid) {
+            j.host_session = None;
+        }
+    }
     if let (Some((rt, gpu)), false) = (image_rt, used_images.is_empty()) {
         // the module's images on this node, removed when it is deleted here (cleanup.rs)
         let (l, m) = (Layout::new(ctx.layout.home.clone()), module.to_string());

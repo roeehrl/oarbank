@@ -183,7 +183,8 @@ SECTIONS = {
                                  "scope apply together; they are edited on the protection pages."),
     "storage": ("Module data", "What a module leaves on the node, and how long the node keeps it once the module is turned "
                               "off there (docs/protocol.md, \"Module cleanup\")."),
-    "network": ("Network", "Inbound listeners and how they are checked from outside (docs/design/inbound-listeners.md)."),
+    "network": ("Network", "Inbound listeners and how they are checked from outside (docs/design/inbound-listeners.md), "
+                           "and host sessions (docs/design/host-sessions.md)."),
     "updates": ("Updates", "How new Oarbank releases reach the coordinator and the nodes (docs/design/fleet-updates.md)."),
     "containers": ("Containers", "The container runtime modules' sandboxed containers run in: a VM on macOS and Windows, the "
                                  "host's engine on Linux (docs/design/macos-containers.md, \"When the runtime runs\")."),
@@ -320,6 +321,16 @@ SETTINGS = (
             "Off: no module listener opens on this computer and every router mapping is removed (a machine's managed policy "
             "can forbid listeners).", {"type": "boolean"}, default=True, wire="policy", section="network", tighten="lower",
             managed=True),
+    # host sessions (docs/design/host-sessions.md): the kill switch, which a machine's managed policy can force off
+    Setting("host_sessions", "Host sessions",
+            "Off: no module runs commands as a host-session account on this computer; running sessions end at once and "
+            "their accounts are cleaned (a machine's managed policy can forbid host sessions).", {"type": "boolean"},
+            default=True, wire="policy", section="network", tighten="lower", managed=True),
+    Setting("open_network", "Open container networking",
+            "Off: no container (and no host session) on this computer gets open network, whatever its module's approved "
+            "`open` grant (a machine's managed policy can force it off); their requests are refused with network_disabled "
+            "and those running with it are stopped.", {"type": "boolean"}, default=True, wire="policy", section="network",
+            tighten="lower", managed=True),
     Setting("listener_port_range", "Internal listener ports",
             "The local ports listeners bind when their entry names no internal port (each listener gets the same port on "
             "every start while it is free).", {"type": "string", "pattern": r"^\d{4,5}-\d{4,5}$", "maxLength": 11},

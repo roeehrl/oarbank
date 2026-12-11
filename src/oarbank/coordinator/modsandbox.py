@@ -6,8 +6,8 @@ the SDK read-only; `<home>/modules/data/<name>` and `<home>/tmp/modules/<name>` 
 paths, no GPU (verbs are pure and reach state only through host callbacks). The module host refuses a process that
 is not confined after its handshake.
 
-Node-side grants (`[sandbox]`: network, host tools, GPU, written-file execution, containers, folders, inbound listeners)
-are approved per module version by an operator.
+Node-side grants (`[sandbox]`: network, host tools, GPU, written-file execution, containers, folders, inbound listeners,
+host sessions) are approved per module version by an operator.
 A version that requests anything cannot be enabled, canaried, pinned or promoted until its exact requests (by digest)
 are approved. Releases then carry the approved grants to agents, which enforce them.
 """
@@ -202,6 +202,11 @@ def requests(manifest, bundle) -> dict:
            "containers": sorted(({"image": c.image, "platform": c.platform} for c in sb.containers), key=lambda c: c["image"])}
     if sb.container_sets:
         out["container_sets"] = modimages.set_requests(manifest, bundle)
+    # open network (D70, docs/design/open-network.md): one request key for every surface that asks for it (containers
+    # through `[sandbox.net] open`; host sessions through their `network = "open"`), only when requested
+    scopes = open_scopes(manifest)
+    if scopes:
+        out["network_open"] = scopes
     if any("gpu" in s.requires.pools for s in manifest.stages):
         out["container_gpu"] = True
     if sb.folders:
@@ -209,7 +214,15 @@ def requests(manifest, bundle) -> dict:
     if getattr(sb.net, "inbound", None):              # inbound listeners (docs/design/inbound-listeners.md): a grant of its own
         from .releases import inbound_entries
         out["inbound"] = sorted(inbound_entries(sb), key=lambda x: x["name"])
+    hs = getattr(sb, "host_session", None)
+    if hs is not None:                                # host sessions (docs/design/host-sessions.md): the highest trust
+        out["host_session"] = {"pool": hs.pool, "network": hs.network}     # `open` is in network_open (D70)
     return out
+
+
+def highest_trust(req: dict) -> bool:
+    """A request the approval UI marks as the highest trust: commands outside the sandbox (host sessions)."""
+    return bool(req.get("host_session"))
 
 
 def digest(req: dict) -> str:
@@ -261,6 +274,12 @@ def describe(req: dict) -> str:
     if not req:
         return "nothing"
     out = []
+    hs = req.get("host_session")
+    if hs:
+        net = {"none": "no network", "allowlist": "network only to the module's allow list, through the agent's proxy",
+               "open": "network to ANY address but loopback and link-local"}.get(hs.get("network"), hs.get("network"))
+        out.append(f"HIGHEST TRUST: runs commands OUTSIDE the sandbox as a local account of pool {hs['pool']} on nodes the "
+                   f"owner assigns ({net}; ICMP and virtual machines' own traffic unfiltered)")
     net = req.get("net") or {}
     if net.get("mode") == "egress-allowlist":
         out.append("network egress to " + ", ".join(net.get("allow") or []))
@@ -268,6 +287,8 @@ def describe(req: dict) -> str:
         out.append("network egress to ANY public address (full trust)")
     elif net.get("mode") not in (None, "none"):
         out.append(f"network mode {net['mode']}")
+    if req.get("network_open"):                  # D70 (docs/design/open-network.md)
+        out.append(open_text(req["network_open"]))
     if req.get("tools"):
         out.append("host tools " + ", ".join(
             t["id"] + (f" {t['version']}" if t.get("version") else "") + "".join(
@@ -290,6 +311,36 @@ def describe(req: dict) -> str:
         out.append(f"reads folder {f['id']} (on Windows its files are executable)" if f["access"] == "read" else
                    f"writes into folder {f['id']} (files it creates may replace files there)")
     return "; ".join(out)
+
+
+OPEN_SCOPE_WORDS = {"containers": "containers", "host_session": "host sessions"}
+
+
+def open_scopes(manifest) -> list[str]:
+    """The surfaces a manifest asks open network for (D70): `containers` from `[sandbox.net] open`, and `host_session`
+    when its host session declares `network = "open"` (docs/design/host-sessions.md)."""
+    sb = getattr(manifest, "sandbox", None)
+    out = set(getattr(getattr(sb, "net", None), "open", None) or [])
+    hs = getattr(sb, "host_session", None)
+    if hs is not None and getattr(hs, "network", None) == "open":
+        out.add("host_session")
+    return sorted(out)
+
+
+def open_text(scopes: list[str]) -> str:
+    """The approval's words for the open network grant: one line for every surface it covers."""
+    text = ("OPEN NETWORK (any address, not filtered by the agent) for: "
+            + ", ".join(OPEN_SCOPE_WORDS.get(s, s) for s in scopes))
+    if "containers" in scopes:
+        text += " (containers also reach this computer's local network and, through the container VM, its loopback services)"
+    return text + "; full trust"
+
+
+def full_trust(req: dict) -> list[str]:
+    """The full-trust grants a version requests (the approval page marks each): egress to any public address, and each
+    open network surface (D70)."""
+    net = req.get("net") or {}
+    return (["egress-any"] if net.get("mode") == "egress-any" else []) + [f"open:{s}" for s in req.get("network_open") or []]
 
 
 def _listener_text(x: dict) -> str:
