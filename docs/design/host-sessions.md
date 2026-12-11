@@ -306,4 +306,8 @@ built, same answer. Both compile and the broker refuses with `host_session_unsup
    (in a throwaway VM: it stops the node's helper while it runs).
 3. Whether `launchctl asuser` reaches CoreSimulatorService for an account that never logged in (the test's `simctl
    list`), and whether pf's `user` rules match on that macOS version (the helper's start-up proof, in its log).
-4. `sudo oarbank-node host-session-pool remove e2e`.
+4. From the pool's account (`sudo launchctl asuser <uid> sudo -u <account> ...`, as the helper runs it): one
+   Virtualization-framework start (`lume run <vm>`, or any `VZVirtualMachine` start) and one `xcrun simctl boot <device>`
+   followed by `xcodebuild test` against that simulator. Note for each whether it works headless or needs the account
+   logged in: that decides whether a VM lane needs an auto-login (`gui: true`) slot.
+5. `sudo oarbank-node host-session-pool remove e2e`.

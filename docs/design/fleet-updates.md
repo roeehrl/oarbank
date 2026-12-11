@@ -215,7 +215,7 @@ Steps, each journaled:
    | pkg | `installer -pkg <copy> -target /` | The pkg's postinstall refreshes and restarts the launcher and helper daemons, and now also points `current` at the package's agent |
    | msi | `msiexec /i <copy> /qn /norestart /L*v <log>` | 1618 retries after 5, 15 and 60 min; 3010/1641 count as success with `reboot_pending`; `MajorUpgrade Schedule="afterInstallInitialize" AllowDowngrades="yes"` |
    | deb | `dpkg -i <copy>` | Waits for the dpkg lock up to 20 min; on a half-configured state, `dpkg --configure -a` once |
-   | rpm | `rpm -U --replacepkgs <copy>` | `--oldpackage` for a rollback |
+   | rpm | `rpm -U --replacepkgs --nosignature <copy>` (rpm 6 refuses unsigned packages; the copy was checked against the manifest) | `--oldpackage` for a rollback |
    | tar | unpack into `<prefix>/versions/<version>/`, then an atomic `current` flip | The Linux tarball install, and the test format |
 
 3. **Point the agent.** Run `oarbank-launcher install <the package's agent>`, so the package's agent is `current`, and

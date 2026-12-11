@@ -42,7 +42,7 @@ if [[ "${1:-}" == --inside ]]; then
         [[ "$t" == "versions/$1-"*/oarbank-agent ]] || fail "current points at $t, not $1"
     }
 
-    if [[ "$fmt" == deb ]]; then dpkg -i "/dist/$pkg1"; else rpm -i "/dist/$pkg1"; fi
+    if [[ "$fmt" == deb ]]; then dpkg -i "/dist/$pkg1"; else rpm -i --nosignature "/dist/$pkg1"; fi
     [[ "$(installed)" == "$v1" ]] || fail "the first install is $(installed)"
     current_is "$v1"
     "$L" update-trust --unsigned

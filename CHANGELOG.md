@@ -78,6 +78,11 @@ Upgrade notes before you update.** Coming from 2.11.0, the [2.11.1](#2111-2026-1
 
 ### Fixed
 
+- **Fleet updates install on Fedora 45 and later.** rpm 6 refuses a package with no OpenPGP signature, and the
+  agent's rpm carries none, so the update runner's `rpm -U` failed ("does not verify: no signature"). The runner now
+  passes `--nosignature`: it has already checked its copy of the package against the release's manifest, as it does
+  for a deb. The install script, which uses `dnf install`, was not affected; install by hand with `dnf install` or
+  `rpm -i --nosignature`.
 - **A Linux node with an Intel or AMD GPU and no CDI spec passes its GPU into containers.** The agent gave a GPU
   job's containers the GPU only through a CDI spec (`/etc/cdi`, `/var/run/cdi`), which stock Docker and Podman with an
   Intel or AMD GPU do not have, so such a node offered no `gpu` pool and `containers doctor --probe --gpu` said "this
