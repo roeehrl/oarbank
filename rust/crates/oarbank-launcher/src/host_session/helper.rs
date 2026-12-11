@@ -538,10 +538,12 @@ fn start_run(h: &Arc<Helper>, conn: &Arc<Conn>, l: &Lease, req: &Value, running:
             Some(s) => (s.code(), s.signal()),
             None => (None, None),
         };
+        // free the lease for its next run before saying this one ended: an agent that sends the next run as soon as
+        // it reads `exit` must not find it still busy
+        running.store(false, Ordering::SeqCst);
         conn.send(&json!({"event": "exit", "id": id, "exit_code": if timed_out { None } else { code },
                           "signal": if timed_out { None } else { sig }, "timed_out": timed_out,
                           "duration_s": (t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0}));
-        running.store(false, Ordering::SeqCst);
     });
     Ok(())
 }
