@@ -1,0 +1,368 @@
+//! `oarbank-node host-session-pool create|list|remove` (docs/design/host-sessions.md, "The node side"): an
+//! administrator's pool of dedicated accounts, one per slot, and the root helper's LaunchDaemon.
+//!
+//! Each account is `obhs-<pool>-<n>`: a uid and a group of its own from 600 up, shell `/usr/bin/false`, hidden, no
+//! password (`*`) and Secure Token disabled, so nobody logs in as it and it never takes part in FileVault; its home is
+//! under /Users, 0700. `--dry-run` prints every command and changes nothing.
+
+use super::{valid_pool_name, Pool, Registry, Slot, HOME_MAX_GB, LABEL, REGISTRY};
+use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub const USAGE: &str = "usage: oarbank-node host-session-pool create <pool> --slots N [--home-max-gb G] [--modules m1,m2] [--dry-run]
+       oarbank-node host-session-pool list [--json]
+       oarbank-node host-session-pool remove <pool> [--dry-run]";
+pub const AGENT_ACCOUNT: &str = "_oarbank";
+pub const AGENT_HOME: &str = "/Library/Application Support/Oarbank/agent";
+pub const FIRST_ID: u32 = 600;
+const PLIST_DIR: &str = "/Library/LaunchDaemons";
+const LOG: &str = "/Library/Application Support/Oarbank/host-sessions/helper.log";
+
+fn flag(opts: &[String], name: &str) -> Option<String> {
+    opts.iter().position(|o| o == name).and_then(|i| opts.get(i + 1)).cloned()
+}
+
+pub fn slot_name(pool: &str, i: usize) -> String {
+    format!("obhs-{pool}-{i}")
+}
+
+/// The dscl steps that make one slot's account and group (D68: no password, no shell, hidden, no Secure Token).
+pub fn account_steps(name: &str, uid: u32, gid: u32, pool: &str, i: usize) -> Vec<Vec<String>> {
+    let (u, g) = (format!("/Users/{name}"), format!("/Groups/{name}"));
+    let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    vec![
+        v(&["-create", &g]), v(&["-create", &g, "PrimaryGroupID", &gid.to_string()]),
+        v(&["-create", &g, "RealName", &format!("Oarbank host session {pool} {i}")]),
+        v(&["-create", &u]), v(&["-create", &u, "UniqueID", &uid.to_string()]), v(&["-create", &u, "PrimaryGroupID", &gid.to_string()]),
+        v(&["-create", &u, "UserShell", "/usr/bin/false"]), v(&["-create", &u, "NFSHomeDirectory", &format!("/Users/{name}")]),
+        v(&["-create", &u, "RealName", &format!("Oarbank host session {pool} {i}")]), v(&["-create", &u, "IsHidden", "1"]),
+        v(&["-create", &u, "Password", "*"]), v(&["-create", &u, "AuthenticationAuthority", ";DisabledTags;SecureToken;"]),
+    ]
+}
+
+/// The helper's LaunchDaemon (D65): root, kept alive, its own log, listed under Oarbank Node in Login Items.
+pub fn plist(launcher: &Path) -> String {
+    format!(r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The host-session root helper (docs/design/host-sessions.md, D65), installed by `oarbank-node host-session-pool create`
+  with the first pool and removed with the last. It serves only the agent's account, on /var/run/oarbank-hostsession.sock.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{}</string>
+        <string>host-session-helper</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>Umask</key>
+    <integer>18</integer>
+    <key>StandardOutPath</key>
+    <string>{LOG}</string>
+    <key>StandardErrorPath</key>
+    <string>{LOG}</string>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>dev.codonic.oarbank.node</string>
+    </array>
+    <key>ProcessType</key>
+    <string>Standard</string>
+</dict>
+</plist>
+"#, xml(&launcher.display().to_string()))
+}
+
+fn xml(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// The first `n` ids from FIRST_ID that no account or group uses (the same number for both, so uid = gid).
+pub fn free_ids(used: &[u32], n: usize) -> Vec<u32> {
+    (FIRST_ID..60000).filter(|i| !used.contains(i)).take(n).collect()
+}
+
+struct Plan {
+    dry: bool,
+}
+
+impl Plan {
+    fn run(&self, argv: &[&str]) -> Result<()> {
+        if self.dry {
+            println!("{}", argv.iter().map(|a| if a.contains(' ') { format!("'{a}'") } else { a.to_string() }).collect::<Vec<_>>().join(" "));
+            return Ok(());
+        }
+        let o = Command::new(argv[0]).args(&argv[1..]).output().with_context(|| argv[0].to_string())?;
+        if !o.status.success() {
+            bail!("{}: {}", argv.join(" "), String::from_utf8_lossy(&o.stderr).trim());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn is_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(not(unix))]
+fn is_root() -> bool {
+    false
+}
+
+fn used_ids() -> Result<Vec<u32>> {
+    let mut used = vec![];
+    for (path, key) in [("/Users", "UniqueID"), ("/Groups", "PrimaryGroupID")] {
+        let o = Command::new("/usr/bin/dscl").args([".", "-list", path, key]).output()?;
+        used.extend(String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.split_whitespace().last()?.parse::<u32>().ok()));
+    }
+    Ok(used)
+}
+
+#[cfg(unix)]
+fn account(name: &str) -> Option<(u32, u32)> {
+    let c = std::ffi::CString::new(name).ok()?;
+    let pw = unsafe { libc::getpwnam(c.as_ptr()) };
+    (!pw.is_null()).then(|| unsafe { ((*pw).pw_uid, (*pw).pw_gid) })
+}
+
+#[cfg(not(unix))]
+fn account(_name: &str) -> Option<(u32, u32)> {
+    None
+}
+
+fn registry_path() -> PathBuf {
+    super::Paths::from_env().registry
+}
+
+pub fn main(rest: &[String]) -> Result<i32> {
+    if !cfg!(target_os = "macos") {
+        eprintln!("host sessions are built for macOS only (host_session_unsupported)");
+        return Ok(2);
+    }
+    let action = rest.first().map(String::as_str);
+    let dry = rest.iter().any(|a| a == "--dry-run");
+    if matches!(action, Some("create" | "remove")) && !dry && !is_root() {
+        eprintln!("this changes accounts and a LaunchDaemon: run it with sudo (or --dry-run to see the commands)");
+        return Ok(77);
+    }
+    match action {
+        Some("create") => create(rest, Plan { dry }),
+        Some("remove") => remove(rest, Plan { dry }),
+        Some("list") => list(rest),
+        _ => {
+            eprintln!("{USAGE}");
+            Ok(2)
+        }
+    }
+}
+
+fn create(rest: &[String], plan: Plan) -> Result<i32> {
+    let name = rest.get(1).filter(|n| !n.starts_with("--")).context("host-session-pool create <pool> --slots N")?.clone();
+    if !valid_pool_name(&name) {
+        bail!("{name:?} is not a pool name (^[a-z][a-z0-9-]{{0,31}}$, as a module's sandbox.host_session.pool)");
+    }
+    let slots: usize = flag(rest, "--slots").and_then(|n| n.parse().ok()).filter(|n| (1..=32).contains(n))
+        .context("--slots N, from 1 to 32")?;
+    let home_max_gb: f64 = flag(rest, "--home-max-gb").map(|g| g.parse()).transpose()?.unwrap_or(HOME_MAX_GB);
+    let modules: Vec<String> = flag(rest, "--modules").map(|m| m.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+        .unwrap_or_default();
+    let reg_path = registry_path();
+    let mut reg = match Registry::load(&reg_path) {
+        Ok(r) => r,
+        Err(_) if !reg_path.exists() => {
+            let agent = flag(rest, "--agent-account").unwrap_or_else(|| AGENT_ACCOUNT.into());
+            let (uid, gid) = account(&agent).with_context(|| format!("no account {agent}: is this a system install of the node?"))?;
+            Registry { version: 1, agent_account: agent, agent_uid: uid, agent_gid: gid,
+                       agent_home: flag(rest, "--agent-home").map(PathBuf::from).unwrap_or_else(|| AGENT_HOME.into()), pools: vec![] }
+        }
+        Err(e) => return Err(e),
+    };
+    if reg.pool(&name).is_some() {
+        bail!("pool {name} exists (remove it first to change its size)");
+    }
+    let ids = if plan.dry { free_ids(&[], slots) } else { free_ids(&used_ids()?, slots) };
+    let mut pool = Pool { name: name.clone(), slots: vec![], home_max_gb, modules };
+    for (i, id) in ids.iter().enumerate() {
+        let n = slot_name(&name, i + 1);
+        if account(&n).is_some() {
+            bail!("an account {n} exists already");
+        }
+        for s in account_steps(&n, *id, *id, &name, i + 1) {
+            let mut argv = vec!["/usr/bin/dscl", "."];
+            argv.extend(s.iter().map(String::as_str));
+            plan.run(&argv)?;
+        }
+        let home = PathBuf::from(format!("/Users/{n}"));
+        plan.run(&["/bin/mkdir", "-p", &home.display().to_string()])?;
+        plan.run(&["/usr/sbin/chown", &format!("{id}:{id}"), &home.display().to_string()])?;
+        plan.run(&["/bin/chmod", "700", &home.display().to_string()])?;
+        pool.slots.push(Slot { name: n, uid: *id, gid: *id, home });
+    }
+    reg.pools.push(pool);
+    if plan.dry {
+        println!("# write {} with pool {name} ({slots} slots)", reg_path.display());
+    } else {
+        reg.save(&reg_path)?;
+    }
+    install_helper(&plan)?;
+    println!("pool {name}: {slots} slots; the helper cleans them and proves the network, then the node reports them");
+    Ok(0)
+}
+
+fn install_helper(plan: &Plan) -> Result<()> {
+    let exe = std::fs::canonicalize(std::env::current_exe()?)?;
+    let p = PathBuf::from(PLIST_DIR).join(format!("{LABEL}.plist"));
+    if plan.dry {
+        println!("# write {}\n{}", p.display(), plist(&exe));
+    } else {
+        std::fs::create_dir_all(Path::new(LOG).parent().unwrap())?;
+        std::fs::write(&p, plist(&exe))?;
+    }
+    let _ = plan.run(&["/bin/launchctl", "bootout", &format!("system/{LABEL}")]);
+    plan.run(&["/bin/launchctl", "bootstrap", "system", &p.display().to_string()])
+}
+
+fn remove(rest: &[String], plan: Plan) -> Result<i32> {
+    let name = rest.get(1).filter(|n| !n.starts_with("--")).context("host-session-pool remove <pool>")?.clone();
+    let reg_path = registry_path();
+    let mut reg = Registry::load(&reg_path)?;
+    let pool = reg.pool(&name).cloned().with_context(|| format!("no pool {name}"))?;
+    // the helper stops first: its leases end; then every process of the pool's accounts is killed here
+    let _ = plan.run(&["/bin/launchctl", "bootout", &format!("system/{LABEL}")]);
+    for s in &pool.slots {
+        #[cfg(target_os = "macos")]
+        if !plan.dry {
+            use super::os::HostOs;
+            let os = super::os::MacOs::new();
+            if let Err(e) = os.kill_all(s) {
+                eprintln!("warning: {}: {e}", s.name);
+            }
+        }
+        plan.run(&["/usr/bin/dscl", ".", "-delete", &format!("/Users/{}", s.name)])?;
+        plan.run(&["/usr/bin/dscl", ".", "-delete", &format!("/Groups/{}", s.name)])?;
+        plan.run(&["/bin/rm", "-rf", &s.home.display().to_string()])?;
+    }
+    reg.pools.retain(|p| p.name != name);
+    if plan.dry {
+        println!("# write {} without pool {name}", reg_path.display());
+    } else {
+        reg.save(&reg_path)?;
+    }
+    if reg.pools.is_empty() {
+        let p = PathBuf::from(PLIST_DIR).join(format!("{LABEL}.plist"));
+        plan.run(&["/bin/rm", "-f", &p.display().to_string()])?;
+    } else {
+        install_helper(&plan)?;
+    }
+    println!("pool {name} removed");
+    Ok(0)
+}
+
+fn list(rest: &[String]) -> Result<i32> {
+    let reg_path = registry_path();
+    let reg = match Registry::load(&reg_path) {
+        Ok(r) => r,
+        Err(_) if !reg_path.exists() => {
+            println!("no host-session pools on this node");
+            return Ok(0);
+        }
+        Err(e) => {
+            eprintln!("{e:#} (the registry is root's: run it with sudo)");
+            return Ok(77);
+        }
+    };
+    let status = helper_status();
+    if rest.iter().any(|a| a == "--json") {
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({"registry": reg, "helper": status}))?);
+        return Ok(0);
+    }
+    println!("helper: {}", status.as_ref().map(|_| "running".to_string()).unwrap_or_else(|| "not running".into()));
+    for p in &reg.pools {
+        let st = status.as_ref().and_then(|s| s["pools"].as_array()?.iter().find(|x| x["name"] == p.name.as_str()).cloned());
+        println!("{}: {} slots, home at most {} GB{}", p.name, p.slots.len(), p.home_max_gb,
+                 if p.modules.is_empty() { String::new() } else { format!(", modules {}", p.modules.join(", ")) });
+        if let Some(st) = st {
+            println!("  free {} leased {} cleaning {} quarantined {}; network {}", st["free"], st["leased"], st["cleaning"],
+                     st["quarantined"], st["network"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default());
+            for q in st["quarantine"].as_array().cloned().unwrap_or_default() {
+                println!("  quarantined {}: {}", q["slot"].as_str().unwrap_or(""), q["why"].as_str().unwrap_or(""));
+            }
+        }
+        for s in &p.slots {
+            println!("  {} uid {} home {}", s.name, s.uid, s.home.display());
+        }
+    }
+    // S32 over the helper's journal (D67): no slot leased twice at once, none leased before its cleaning finished
+    let journal = super::Paths::from_env().journal;
+    if let Ok(text) = std::fs::read_to_string(&journal) {
+        let ts: Vec<super::machine::Transition> = text.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|v| serde_json::from_value(v["transition"].clone()).ok()).collect();
+        match super::machine::check_s32(&ts) {
+            Ok(()) => println!("S32: {} slot transitions journaled, none leased twice or dirty", ts.len()),
+            Err(e) => println!("S32 VIOLATED: {e}"),
+        }
+    }
+    let _ = REGISTRY;
+    Ok(0)
+}
+
+/// The helper's status (root may ask it), or None when it does not answer.
+#[cfg(unix)]
+pub fn helper_status() -> Option<serde_json::Value> {
+    use std::io::{BufRead, BufReader, Write};
+    let mut s = std::os::unix::net::UnixStream::connect(super::Paths::from_env().socket).ok()?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
+    s.write_all(b"{\"op\":\"status\"}\n").ok()?;
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).ok()?;
+    serde_json::from_str(&line).ok().filter(|v: &serde_json::Value| v["ok"] == true)
+}
+
+#[cfg(not(unix))]
+pub fn helper_status() -> Option<serde_json::Value> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_account_is_hidden_shell_less_password_less_and_takes_no_secure_token() {
+        let steps = account_steps("obhs-ci-1", 601, 601, "ci", 1);
+        let has = |want: &[&str]| steps.iter().any(|s| s.iter().map(String::as_str).collect::<Vec<_>>() == want);
+        assert!(has(&["-create", "/Users/obhs-ci-1", "UniqueID", "601"]));
+        assert!(has(&["-create", "/Users/obhs-ci-1", "UserShell", "/usr/bin/false"]));
+        assert!(has(&["-create", "/Users/obhs-ci-1", "IsHidden", "1"]));
+        assert!(has(&["-create", "/Users/obhs-ci-1", "Password", "*"]));
+        assert!(has(&["-create", "/Users/obhs-ci-1", "AuthenticationAuthority", ";DisabledTags;SecureToken;"]));
+        assert!(has(&["-create", "/Groups/obhs-ci-1", "PrimaryGroupID", "601"]));
+        assert!(!steps.iter().flatten().any(|s| s.contains("admin")), "never an administrator");
+        assert_eq!(slot_name("macos-ci", 2), "obhs-macos-ci-2");
+        assert_eq!(free_ids(&[600, 601, 603], 3), vec![602, 604, 605]);
+    }
+
+    #[test]
+    fn the_helpers_daemon_runs_the_helper_as_root_kept_alive() {
+        let p = plist(Path::new("/Library/Oarbank/bin/oarbank-launcher"));
+        assert!(p.contains("<string>dev.codonic.oarbank.agent.hostsession</string>"));
+        assert!(p.contains("<string>/Library/Oarbank/bin/oarbank-launcher</string>\n        <string>host-session-helper</string>"));
+        assert!(p.contains("<key>KeepAlive</key>\n    <true/>") && !p.contains("UserName"), "root, kept alive");
+    }
+
+    #[test]
+    fn create_refuses_bad_names_and_sizes_before_touching_anything() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(create(&s(&["create", "Bad_Name", "--slots", "2"]), Plan { dry: true }).unwrap_err().to_string().contains("not a pool name"));
+        assert!(create(&s(&["create", "ci", "--slots", "0"]), Plan { dry: true }).unwrap_err().to_string().contains("--slots"));
+        assert!(create(&s(&["create", "ci"]), Plan { dry: true }).is_err());
+    }
+}

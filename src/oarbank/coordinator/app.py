@@ -1045,6 +1045,19 @@ def admin_app(db: DB, bus: "EventBus | None" = None, console_secret: str | None 
             raise core.ApiError(404, "not_found", f"node {nid}")
         return d
 
+    # ---------------- the open network kill switch (docs/design/open-network.md): `oarbank open-network status`
+    @app.get("/api/v1/open-network")
+    def api_open_network(node: str | None = None, actor=Depends(who)):
+        """The kill switch for the fleet and every node (or one node), and each node's `open_network` setting."""
+        from . import opennet
+        rows = db.q("SELECT node_id, hostname, open_network_disabled FROM nodes WHERE lifecycle!='retired'"
+                    + (" AND (node_id=? OR hostname=?)" if node else "") + " ORDER BY hostname", (node, node) if node else ())
+        if node and not rows:
+            raise core.ApiError(404, "not_found", f"node {node}")
+        st = opennet.state(db)
+        return {"fleet": st["fleet"], "nodes": [{"node_id": r["node_id"], "hostname": r["hostname"],
+                                                 "disabled": st["fleet"] or bool(r["open_network_disabled"])} for r in rows]}
+
     # ---------------- inbound listeners (docs/design/inbound-listeners.md): what `oarbank listener list|show|mappings` print
     @app.get("/api/v1/listeners")
     def api_listeners(node: str | None = None, actor=Depends(who)):
@@ -1066,6 +1079,12 @@ def admin_app(db: DB, bus: "EventBus | None" = None, console_secret: str | None 
         if row is None:
             raise core.ApiError(404, "not_found", f"{n['hostname']} has no listener {key}")
         return {**{k: v for k, v in doc.items() if k != "listeners"}, "listener": row}
+    # ---------------- host sessions (docs/design/host-sessions.md): what `oarbank host-session list` prints
+    @app.get("/api/v1/host-sessions")
+    def api_host_sessions(node: str | None = None, actor=Depends(who)):
+        """Every node's host-session report and the owner's assignments (or one node's)."""
+        from . import hostsessions
+        return hostsessions.fleet_doc(db, node)
     # ---------------- sites (docs/design/sites.md; `oarbank sites`)
     @app.get("/api/v1/sites")
     def api_sites(actor=Depends(who)):

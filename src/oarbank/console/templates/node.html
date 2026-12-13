@@ -33,6 +33,7 @@
       {%- elif s.held %}{{ n.live }} running · <b>no new jobs: {{ s.held }}</b>
       {%- elif s.zero_why %}{{ n.live }} running · <b>no CPU slots: {{ s.zero_why }}</b>
       {%- else %}{{ n.live }} running / {{ s.slots }} CPU slots{% if s.auto is not none %} (auto {{ s.auto }}){% endif %} · binding: <b>{{ s.binding or 'automatic capacity' }}</b>{% endif %}</span>
+    {% if n.cap.full_speed is defined %}<span class="mut">full speed</span><span>{% if n.cap.full_speed %}<span class="chip ok">yes</span> run-to-completion jobs may start here{% else %}<span class="chip warn">no</span> {{ n.cap.full_speed_why or 'host protection is acting' }}: run-to-completion jobs wait (WAITING_FOR_FULL_SPEED){% endif %}</span>{% endif %}
     {% if n.cap.mem_gb_free is known %}<span class="mut">memory for jobs</span><span>{{ n.cap.mem_gb_free | num(1) }} GB free</span>{% endif %}
     {% if n.cap.pools %}<span class="mut">pools</span><span>{% for p, k in n.cap.pools | dictsort %}{{ p }} {{ k }}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}
     {% set ct = n.facts.containers %}
@@ -146,6 +147,7 @@
 </div>
 
 {% include "_node_network.html" %}
+{% include "_node_host_sessions.html" %}
 
 <h2>Protection <span class="small mut">(owner-set)</span> <a class="small" href="/nodes/{{ n.node_id }}/protection">edit rules, mode, versions and timeline →</a></h2>
 {% set P = n.protection or {} %}{% set T = n.tel.protection or {} %}

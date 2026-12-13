@@ -256,7 +256,9 @@ impl Installer for OsInstaller {
             },
             "deb" => self.package_tool(vec!["dpkg".into(), "-i".into()], package, release),
             "rpm" => {
-                let mut argv: Vec<String> = vec!["rpm".into(), "-U".into(), "--replacepkgs".into()];
+                // --nosignature: rpm 6 (Fedora 45 and later) refuses a package with no OpenPGP signature, and ours carry
+                // none. The runner has already checked this copy against the release's manifest, as for a deb
+                let mut argv: Vec<String> = vec!["rpm".into(), "-U".into(), "--replacepkgs".into(), "--nosignature".into()];
                 if rollback {
                     argv.push("--oldpackage".into());
                 }

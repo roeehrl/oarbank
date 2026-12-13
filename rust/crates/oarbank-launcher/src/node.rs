@@ -18,7 +18,9 @@ pub const USAGE: &str = "usage: oarbank-node join [--code-stdin | --code-file PA
        oarbank-node check [--code-stdin | --code-file PATH | --coordinator URL] [--json]
        oarbank-node status [--json] [--follow]
        oarbank-node leave
-       oarbank-node doctor [--json]";
+       oarbank-node doctor [--json]
+       oarbank-node host-session-pool create <pool> --slots N [--home-max-gb G] [--modules m1,m2] [--dry-run]
+       oarbank-node host-session-pool list [--json] | remove <pool> [--dry-run]";
 
 /// A directory removed when this is dropped: on every way out of its scope, an error or a panic included.
 struct RemovedOnDrop(PathBuf);
@@ -610,6 +612,32 @@ fn helpers_row(st: &Value) -> Option<Value> {
     })
 }
 
+/// The doctor's `host_session` row (docs/design/host-sessions.md, "Facts and doctor"): the root helper, each pool's
+/// slots and the network modes it proved. Informational: a node without host sessions is healthy; a helper that a pool
+/// needs and that does not answer, or a quarantined slot, fails the row.
+pub fn host_session_row(st: &Value) -> Option<Value> {
+    let h = st.get("host_session").filter(|h| h.is_object())?;
+    if h["supported"] != true {
+        return Some(json!({"row": "host_session", "ok": true, "detail": format!("unsupported: {}", h["reason"].as_str().unwrap_or(""))}));
+    }
+    let pools = h["pools"].as_array().cloned().unwrap_or_default();
+    if h["helper"] != "running" {
+        return Some(json!({"row": "host_session", "ok": true, "detail": format!("no root helper ({}): no pool on this node",
+                                                                              h["helper"].as_str().unwrap_or("absent"))}));
+    }
+    let off = if h["enabled"] == false { " (host_sessions is off: no pool is offered)" } else { "" };
+    let mut ok = true;
+    let parts: Vec<String> = pools.iter().map(|p| {
+        let q = p["quarantined"].as_i64().unwrap_or(0);
+        ok &= q == 0;
+        let net: Vec<&str> = p["network"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+        format!("pool {} {}/{} free{}, network {}", p["name"].as_str().unwrap_or("?"), p["free"].as_i64().unwrap_or(0),
+                p["slots"].as_i64().unwrap_or(0), if q > 0 { format!(", {q} quarantined") } else { String::new() },
+                if net.is_empty() { "none proved".to_string() } else { net.join(" ") })
+    }).collect();
+    Some(json!({"row": "host_session", "ok": ok, "detail": format!("running: {}{off}", if parts.is_empty() { "no pools".into() } else { parts.join("; ") })}))
+}
+
 fn doctor(explicit_home: Option<&Path>, o: &Opts) -> Result<i32> {
     let mut report = json!({});
     let mut ok = true;
@@ -637,6 +665,13 @@ fn doctor(explicit_home: Option<&Path>, o: &Opts) -> Result<i32> {
                 }
             }
             report["checks"] = json!(rows);
+        }
+        if let Some(row) = host_session_row(&st) {
+            ok &= row["ok"] == true;
+            match report["checks"].as_array_mut() {
+                Some(rows) => rows.push(row),
+                None => report["checks"] = json!([row]),
+            }
         }
         if let Some(row) = helpers_row(&st) {
             ok &= row["ok"] == true;
@@ -777,6 +812,21 @@ mod tests {
 
     /// `oarbank-node doctor` says whether the system service serves its session helpers, from the status document, and
     /// fails while it does not: rules may then miss other accounts' processes.
+    #[test]
+    fn the_doctor_reports_host_session_pools_and_fails_on_a_quarantined_slot() {
+        use serde_json::json;
+        assert!(super::host_session_row(&json!({})).is_none());
+        let r = super::host_session_row(&json!({"host_session": {"supported": false, "reason": "not built for linux yet"}})).unwrap();
+        assert_eq!((r["ok"].as_bool(), r["detail"].as_str()), (Some(true), Some("unsupported: not built for linux yet")));
+        let st = json!({"host_session": {"supported": true, "helper": "running", "enabled": true, "pools": [
+            {"name": "macos-ci", "slots": 2, "free": 1, "quarantined": 0, "network": ["none", "allowlist", "open"]}]}});
+        let r = super::host_session_row(&st).unwrap();
+        assert_eq!(r["detail"], "running: pool macos-ci 1/2 free, network none allowlist open");
+        let mut bad = st.clone();
+        bad["host_session"]["pools"][0]["quarantined"] = json!(1);
+        assert_eq!(super::host_session_row(&bad).unwrap()["ok"], false);
+    }
+
     #[test]
     fn doctor_fails_while_the_session_helpers_are_not_served() {
         use serde_json::json;

@@ -17,6 +17,13 @@ Generated from `oarbank.contracts.reason_codes`. Module codes use `<module-short
 | `POOL_ABSENT` | The node offers no {pool} pool | P1 | – | – | – |
 | `CONTAINERS_DISABLED` | Containers are off on this node (containers = off): its container stages run elsewhere; set containers to on_demand or always there to run them | P1 | – | `settings.apply` | – |
 | `CONTAINERS_STOPPED` | The node's container runtime is stopped (containers = on_demand): it starts when container work waits for it and the fleet's running runtimes are busy, in about {seconds} s | P1 | – | – | – |
+| `HOST_SESSION_DISABLED` | Host sessions are off on this node (host_sessions = off, or the machine's managed policy): its host-session stages run elsewhere | P1 | – | `settings.apply` | – |
+| `HOST_SESSION_NOT_ASSIGNED` | Module {module} is not assigned host sessions on this node (or the node has not applied the signed statement yet) | P1 | – | `hostsessions.assign`, `nodes.sign_statement` | – |
+| `HOST_SESSION_UNSUPPORTED` | This node runs no host sessions ({detail}): they need a macOS system install of core 2.12 or later | P1 | – | – | – |
+| `HOST_SESSION_POOL_MISSING` | This node has no host-session pool {pool} for {module}, or its root helper is not running (oarbank-node host-session-pool create on the node) | P1 | – | – | – |
+| `HOST_SESSION_NETWORK_UNENFORCED` | This node cannot enforce the host-session network {network} for pool {pool} (its packet filter did not prove it): the job runs only where it can | P1 | – | – | – |
+| `HOST_SESSION_OPEN_NETWORK_OFF` | Open network is off on this node (the owner's kill switch or the open_network setting): its open host sessions run elsewhere | P1 | – | `network.resume_open`, `settings.apply` | – |
+| `HOST_SESSION_BUSY` | Every slot of host-session pool {pool} is in use ({free} free): the job waits | P1 | – | – | – |
 | `INSUFFICIENT_CPU` | Needs {need} cores, {free} allocatable | P1 | – | – | – |
 | `INSUFFICIENT_MEM` | Needs {need} GB, {free} GB allocatable | P1 | – | – | – |
 | `USER_CAP_BINDING` | Owner cap {cap} is binding | P1 | – | `settings.apply` | – |
@@ -51,6 +58,8 @@ Generated from `oarbank.contracts.reason_codes`. Module codes use `<module-short
 | `DATASETS_NOT_STAGED` | The node has not staged {missing} yet | P1 | – | – | – |
 | `SITE_UPLINK_BUSY` | Network-heavy: site {site} holds such work while {why} | P1 | – | – | – |
 | `SITE_UPLINK_BUDGET` | Network-heavy: site {site} already runs {running} of its {max} network-heavy jobs | P1 | – | `sites.update` | – |
+| `WAITING_FOR_FULL_SPEED` | Run to completion: waits for a node at full speed (here: {why}) | P1 | – | – | – |
+| `EXCLUSIVE_CLASS_BUSY` | Run to completion: {running} job(s) of class {exclusive} already run here | P1 | – | – | – |
 
 ## node_admission
 
@@ -90,6 +99,7 @@ Generated from `oarbank.contracts.reason_codes`. Module codes use `<module-short
 | `PROTECTION_EVICT` | Evicted by rule {rule}; requeued | P1 | no / no | – | `preempt_protection` |
 | `PROTECTION_PAUSE` | Fleet attempts paused by rule {rule} | P1 | no / no | – | – |
 | `PROTECTION_LOWER` | Fleet attempts lowered by rule {rule} | P1 | no / no | – | – |
+| `RTC_STOP` | Run-to-completion attempts {attempts} released instead of being slowed ({why}) | P1 | no / no | – | – |
 | `PROTECTION_RESUME` | Paused attempts resumed | P1 | no / no | – | – |
 | `PROTECTION_RESTORE` | Lowered attempts restored | P1 | no / no | – | – |
 | `MEMORY_CLEAR` | Memory guard clear (free {free_pct}%) | P1 | – | – | – |
@@ -199,6 +209,8 @@ Generated from `oarbank.contracts.reason_codes`. Module codes use `<module-short
 | `OOM` | Killed for memory | P1 | no / yes | – | `oom` |
 | `SANDBOX_ESCAPE` | A process of the attempt ran outside the module sandbox; the attempt was killed | P1 | no / yes | – | `sandbox_escape` |
 | `PREEMPT_MEMORY` | Preempted by the memory guard | P1 | no / no | – | `preempt_memory` |
+| `HOST_SESSION_UNAVAILABLE` | Released: the node's host-session pool could give it no slot (being cleaned, or its helper stopped); requeued | P1 | no / no | – | `host_session_unavailable` |
+| `PREEMPT_RTC` | Released: a run-to-completion job that host protection would have slowed or paused; requeued | P1 | no / no | – | `preempt_rtc` |
 | `PREEMPT_SITE` | Released: a network-heavy job that cannot pause, or paused too long, while its site was in an uplink phase; requeued | P1 | no / no | – | `preempt_site` |
 | `RELEASED_CAP_CPU` | Released: the CPU cap was lowered | P1 | no / no | – | `limit_cpu` |
 | `RELEASED_CAP_MEM` | Released: over its declared memory under a memory floor, or the memory cap was lowered | P1 | no / no | – | `limit_mem` |

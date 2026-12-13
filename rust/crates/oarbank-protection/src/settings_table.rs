@@ -33,6 +33,8 @@ pub const DEFS: &[Def] = &[
     Def { key: "containers", section: Section::Policy, kind: Kind::Choice, nullable: false, min: None, exclusive_min: false, max: None, choices: &["always", "on_demand", "off"], default: "\"always\"", tighten: Tighten::Higher, managed: true },
     Def { key: "containers_idle_stop_s", section: Section::Policy, kind: Kind::Integer, nullable: false, min: Some(60.0), exclusive_min: false, max: Some(86400.0), choices: &[], default: "600", tighten: Tighten::None, managed: false },
     Def { key: "inbound_listeners", section: Section::Policy, kind: Kind::Bool, nullable: false, min: None, exclusive_min: false, max: None, choices: &[], default: "true", tighten: Tighten::Lower, managed: true },
+    Def { key: "host_sessions", section: Section::Policy, kind: Kind::Bool, nullable: false, min: None, exclusive_min: false, max: None, choices: &[], default: "true", tighten: Tighten::Lower, managed: true },
+    Def { key: "open_network", section: Section::Policy, kind: Kind::Bool, nullable: false, min: None, exclusive_min: false, max: None, choices: &[], default: "true", tighten: Tighten::Lower, managed: true },
     Def { key: "listener_port_range", section: Section::Policy, kind: Kind::Text, nullable: false, min: None, exclusive_min: false, max: None, choices: &[], default: "\"41000-41999\"", tighten: Tighten::None, managed: false },
     Def { key: "listener_probe_endpoint", section: Section::Policy, kind: Kind::Text, nullable: true, min: None, exclusive_min: false, max: None, choices: &[], default: "null", tighten: Tighten::None, managed: false },
     Def { key: "listener_stun_server", section: Section::Policy, kind: Kind::Text, nullable: true, min: None, exclusive_min: false, max: None, choices: &[], default: "null", tighten: Tighten::None, managed: false },
@@ -61,3 +63,5 @@ pub const DELEGATED_PROCESSES: bool = false;
 pub const MODULE_RETENTION_DAYS: f64 = 7.0;
 pub const CONTAINERS_IDLE_STOP_S: i64 = 600;
 pub const INBOUND_LISTENERS: bool = true;
+pub const HOST_SESSIONS: bool = true;
+pub const OPEN_NETWORK: bool = true;

@@ -374,6 +374,32 @@ fn certified_gpu_work_runs_only_up_to_a_valid_certificate() {
     assert_eq!(r.constraint.gpu_jobs, Some(1), "no new GPU work beyond what the certificate covers");
 }
 
+/// D71: under gpu_jobs = certified a run-to-completion GPU job is never a duty unit: where certified cooperative work
+/// would run at the certificate's duty, it is released (`preempt_rtc`) and never sent a `gpu_duty` or paused.
+#[test]
+fn a_run_to_completion_gpu_job_is_released_never_duty_cycled() {
+    let (mut ctl, host, _src, _journal) = trainer_controller("certified");
+    let central = json!({"schema": 1, "node": {"mode": "moderate", "gpu_jobs": "certified",
+                                                "implicit": {"frontmost_app": false, "owner_stall": null}},
+        "rule": [{"id": "trainer", "match": {"path_prefix": "/opt/trainer/"}, "active_when": "present", "enter_for_s": 0,
+                  "protect": {"metric": "gpu_share", "max": 0.99}}]});
+    ctl.apply(Some(&central), &LocalProtection::Absent);
+    let rtc = FleetJobView { rtc: true, ..gpu_job(3, true) };
+    let jobs = vec![gpu_job(1, true), rtc];
+    host.0.lock().unwrap().gpu = Some(GpuTimes::known(HashMap::from([(7, 0.0)])));
+    ctl.tick(&inputs(0.0, jobs.clone()));
+    host.0.lock().unwrap().gpu = Some(GpuTimes::known(HashMap::from([(7, 1.8e9)])));
+    ctl.tick(&inputs(2.0, jobs.clone()));
+    let id = ctl.identity("trainer").expect("the trainer's identity").to_string();
+    let ctx = CertContext { hardware: "Mac16,9".into(), os_major: "26".into(), agent_version: "2.10.0".into() };
+    ctl.set_certificates(vec![cert(&id, 0.35, 1e12)], ctx);
+    host.0.lock().unwrap().gpu = Some(GpuTimes::known(HashMap::from([(7, 3.6e9)])));
+    let r = ctl.tick(&inputs(4.0, jobs));
+    assert_eq!(r.throttle.get(&1).and_then(|d| d.gpu_duty), Some(0.35), "the cooperative job holds the duty");
+    assert!(!r.paused.contains(&3) && !r.lowered.contains(&3) && !r.throttle.contains_key(&3));
+    assert_eq!(r.evictions.iter().find(|e| e.attempt_id == 3).map(|e| e.reason.as_str()), Some("preempt_rtc"));
+}
+
 /// An immediate rule's during block applies on the tick as soon as its group is present, before the rule's own
 /// enter_for_s has passed; a process trigger (on_exec) is evaluated from the process table.
 #[test]

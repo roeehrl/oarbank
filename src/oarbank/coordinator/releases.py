@@ -130,6 +130,9 @@ def module_entry(name: str, version: str, digest: str, path, platform: str = pla
                "platforms": list(st.requires.platforms), **({"bootstrap": True} if st.bootstrap else {}),
                **({"checkpoint": {"max_mb": st.checkpoint.max_mb, "min_interval_s": st.checkpoint.min_interval_s}}
                   if st.checkpoint else {}),
+               # run-to-completion (D71): the agent releases such a job (preempt_rtc) instead of slowing it
+               **({"run_to_completion": True, **({"exclusive": st.exclusive} if st.exclusive else {})}
+                  if getattr(st, "run_to_completion", False) else {}),
                # the cleanup stage: the agent runs it before it deletes the module's data on the node (cleanup.rs)
                **({"cleanup": True, "timeout_s": st.for_platform(platform).timeout_s,
                    "cpu": st.for_platform(platform).requires.resources.cpu,
@@ -175,14 +178,20 @@ def module_entry(name: str, version: str, digest: str, path, platform: str = pla
                         # inbound listeners (docs/design/inbound-listeners.md; only when declared, so other entries keep
                         # their bytes): the module's ceilings; the owner's per-node entries are in the node statement
                         "net": {"mode": sb.net.mode, "allow": list(sb.net.allow),
-                                **({"inbound": inbound_entries(sb)} if getattr(sb.net, "inbound", None) else {})},
+                                **({"inbound": inbound_entries(sb)} if getattr(sb.net, "inbound", None) else {}),
+                                # open network (D70): the scopes approved for it, only when declared
+                                **({"open": list(sb.net.open)} if getattr(sb.net, "open", None) else {})},
                         "tools": [{"id": t.id, "trust": t.trust, "version": t.version, "arch": t.arch} for t in sb.tools],
                         "devices": {"gpu": sb.devices.gpu}, "exec_writable": sb.exec_writable,
                         "containers": [{"image": c.image, "platform": c.platform} for c in sb.containers],
                         # image sets with their keys (only when declared, so other entries keep their bytes)
                         **({"container_sets": modimages.release_sets(m, path)} if sb.container_sets else {}),
                         # folders: ids only; where they are on each node is the node's signed statement
-                        **({"folders": [{"id": f.id, "access": f.access} for f in sb.folders]} if sb.folders else {})}}
+                        **({"folders": [{"id": f.id, "access": f.access} for f in sb.folders]} if sb.folders else {}),
+                        # a host session (docs/design/host-sessions.md; only when requested, so other entries keep their
+                        # bytes): the pool's name, never account names; which nodes is the node statement's
+                        **({"host_session": {"pool": sb.host_session.pool, "network": sb.host_session.network}}
+                           if getattr(sb, "host_session", None) is not None else {})}}
 
 
 def inbound_entries(sb) -> list[dict]:

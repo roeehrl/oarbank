@@ -115,6 +115,8 @@ def node(r, nid: str, now: float, manifest_for: Callable[[str], object]) -> dict
         # inbound listeners: each with the owner's entry, the agent's report and the latest probe; router mappings, the
         # network view and reachability (listeners.py, docs/design/inbound-listeners.md)
         "listeners": _listeners(r, n, now),
+        # the open network kill switch for the fleet and this node (opennet.py, docs/design/open-network.md)
+        "open_network": _open_network(r, n),
         # per module what it keeps there and when what is leaving goes; the dataset cache (modcleanup.py)
         "storage": _storage(n, now)}
 
@@ -122,6 +124,11 @@ def node(r, nid: str, now: float, manifest_for: Callable[[str], object]) -> dict
 def _storage(n: dict, now: float) -> dict:
     from . import modcleanup
     return modcleanup.node_doc(n, now)
+
+
+def _open_network(r, n: dict) -> dict:
+    from . import opennet
+    return opennet.state(r, n)
 
 
 def _listeners(r, n: dict, now: float) -> dict:

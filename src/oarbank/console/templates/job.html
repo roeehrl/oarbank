@@ -9,7 +9,7 @@
 
 <div class="kv small card">
   <span class="mut">campaign</span><span>{% if j.campaign_id %}<a href="/campaigns/{{ j.campaign_id }}">{{ j.campaign_id }}</a>{% endif %}{% for k, v in (j.labels or {}).items() %} · {{ k }} <span class="mono">{{ v }}</span>{% endfor %}</span>
-  <span class="mut">module / stage</span><span>{{ j.module }}{% if j.stage %} · {{ j.stage }}{% endif %}</span>
+  <span class="mut">module / stage</span><span>{{ j.module }}{% if j.stage %} · {{ j.stage }}{% endif %}{% if j.run_to_completion %} <span class="chip" title="admitted only on a node at full speed; released (preempt_rtc), never slowed, when host protection must act">run to completion{% if j.exclusive %} · exclusive {{ j.exclusive }}{% endif %}</span>{% endif %}</span>
   <span class="mut">dataset</span><span class="mono">{{ j.dataset_id or '–' }}</span>
   <span class="mut">generation</span><span>{{ j.generation }} · failures {{ j.exec_failures }} · expirations {{ j.expirations }}</span>
   <span class="mut">target node</span><span>{{ j.target_node or 'any' }}</span>

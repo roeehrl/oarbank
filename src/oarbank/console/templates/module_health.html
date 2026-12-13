@@ -20,6 +20,7 @@
 </div>
 <div class="card"><b>Manifest</b>
   <div class="kv small"><span class="mut">stages</span><span>{{ mod.stages | join(', ') }}</span>
+  {% if mod.run_to_completion %}<span class="mut">run to completion</span><span>{% for st, cls in mod.run_to_completion | dictsort %}<span class="chip" title="admitted only on a node at full speed, never slowed: released (preempt_rtc) when host protection must act">{{ st }}{% if cls %} · exclusive {{ cls }}{% endif %}</span> {% endfor %}<span class="mut">waits for a node at full speed (WAITING_FOR_FULL_SPEED)</span></span>{% endif %}
   <span class="mut">requires</span><span>{{ mod.requires | join(', ') }}</span><span class="mut">enabled</span><span>{{ mod.enabled }}</span></div></div>
 </div>
 <h2>Platforms</h2>

@@ -358,6 +358,17 @@ Windows paths mounted as they are, its host's architecture only, and GPU-PV thro
 (`cdi:microsoft.com/wslc`; container APIs `directml`, and `cuda` with NVIDIA's WSL library). The broker's endpoint there
 is a named pipe only the agent's account and the module's AppContainer may open.
 
+## Host sessions
+
+A stage whose module version is approved for a host session, on a node the owner assigned it to, holds one account of
+a pool an administrator made on the node for its whole attempt ([host-sessions.md](host-sessions.md), D64-D69). The
+agent, unprivileged, leases the slot from a root helper (`oarbank-launcher host-session-helper`, a LaunchDaemon of its
+own) over a socket only its account may use; the runner, still sandboxed, runs commands there through its broker's
+`host_session.run`, and the helper starts each with `launchctl asuser` and a shim that drops to the account. The lease
+lives as long as the agent's connection: whatever ends the attempt or the agent, the helper kills every process of the
+account (from a child at the account's uid, so nothing else can be reached), revokes the shares, wipes the home and
+frees the slot. The account's network is filtered per uid in pf. macOS only.
+
 ## Packaging and CI
 
 - **One declarative install plan** (`deploy/install-plan.json`: scopes, home, directories with modes, the join code,

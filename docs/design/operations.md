@@ -2,7 +2,7 @@
 
 Generated from `oarbank.contracts.operations` by `python -m oarbank.contracts.docs`. Tiers, reasons and previews follow PLAN D14–D15.
 
-125 operations. Module operations (`mod.<module>.<verb>`) are registered per installed module and listed in the console.
+129 operations. Module operations (`mod.<module>.<verb>`) are registered per installed module and listed in the console.
 
 ## fleet
 
@@ -40,10 +40,14 @@ Generated from `oarbank.contracts.operations` by `python -m oarbank.contracts.do
 | `nodes.label` — Add or remove a node's labels (or several nodes'): a label can move nodes into or out of groups | T1 | prompted | yes | operator | declarative · versioned | – | `POST /api/v1/ops/{op}` (op=nodes.label)<br>`POST /do/{op}` (op=nodes.label) | oarbank node label <node> <labels> [--remove] |
 | `tools.detect` — Ask a node's agent to detect its host tools again (Re-detect) | T0 | optional | – | operator | natural | – | `POST /api/v1/ops/{op}` (op=tools.detect)<br>`POST /do/{op}` (op=tools.detect) | oarbank tools detect <node> |
 | `nodes.sign_statement` — Attach the owner's signature to a node's statement: its folders, added tool paths and listeners (signing mode) | T1 | prompted | – | admin | natural | – | `POST /api/v1/ops/{op}` (op=nodes.sign_statement)<br>`POST /do/{op}` (op=nodes.sign_statement) | oarbank node sign <node> |
+| `hostsessions.assign` — Let a module's jobs run commands as a host-session account (outside the sandbox, the highest trust) on a node, in the account pool its version requests (the node statement; signing mode: oarbank node sign) | T2 | required | yes | admin | declarative | hostsessions.unassign | `POST /api/v1/ops/{op}` (op=hostsessions.assign)<br>`POST /do/{op}` (op=hostsessions.assign) | oarbank host-session assign <node> <module> |
+| `hostsessions.unassign` — Take a module's host sessions away from a node: once the node applies its new statement, no new session starts and running ones end | T1 | prompted | – | admin | natural | – | `POST /api/v1/ops/{op}` (op=hostsessions.unassign)<br>`POST /do/{op}` (op=hostsessions.unassign) | oarbank host-session unassign <node> <module> |
 | `listeners.configure` — Assign a module's inbound listener to a node, or change its entry: external port, fallback, mapping, IPv6, bind, internal port, lowered limits, allowed addresses (the node statement; signing mode: oarbank node sign) | T2 | required | yes | admin | declarative | listeners.remove | `POST /api/v1/ops/{op}` (op=listeners.configure)<br>`POST /do/{op}` (op=listeners.configure) | oarbank listener set <node> <key> |
 | `listeners.remove` — Remove a listener's entry from a node: the agent closes it and removes its router mapping once it applies the new statement | T1 | prompted | – | admin | natural | – | `POST /api/v1/ops/{op}` (op=listeners.remove)<br>`POST /do/{op}` (op=listeners.remove) | oarbank listener remove <node> <key> |
 | `listeners.disable` — The listener kill switch for a node or the fleet: every listener closes and every router mapping is removed at the next heartbeat | T0 | optional | – | operator | declarative | listeners.resume | `POST /api/v1/ops/{op}` (op=listeners.disable)<br>`POST /do/{op}` (op=listeners.disable) | oarbank listener disable --node <node><br>oarbank listener disable --all |
 | `listeners.resume` — Lift the listener kill switch for a node or the fleet | T1 | prompted | – | operator | declarative | listeners.disable | `POST /api/v1/ops/{op}` (op=listeners.resume)<br>`POST /do/{op}` (op=listeners.resume) | oarbank listener resume --node <node><br>oarbank listener resume --all |
+| `network.disable_open` — The open network kill switch for a node or the fleet: no container gets open network, and containers running with it are stopped, at the next heartbeat | T0 | optional | – | operator | declarative | network.resume_open | `POST /api/v1/ops/{op}` (op=network.disable_open)<br>`POST /do/{op}` (op=network.disable_open) | oarbank open-network disable --node <node><br>oarbank open-network disable --all |
+| `network.resume_open` — Lift the open network kill switch for a node or the fleet (modules approved for open network may use it again) | T1 | prompted | – | operator | declarative | network.disable_open | `POST /api/v1/ops/{op}` (op=network.resume_open)<br>`POST /do/{op}` (op=network.resume_open) | oarbank open-network resume --node <node><br>oarbank open-network resume --all |
 | `listeners.probe` — Check a listener from outside now: a fleet node on another network dials its external address (at most once a minute) | T0 | optional | – | operator | natural | – | `POST /api/v1/ops/{op}` (op=listeners.probe)<br>`POST /do/{op}` (op=listeners.probe) | oarbank listener probe <node> <key> |
 
 ## jobs
