@@ -392,7 +392,13 @@ def test_the_elevation_quotes_every_argument_for_applescript(monkeypatch):
     script = [argv[i + 1] for i in range(1, len(argv) - 4, 2)]
     assert "set cmd to cmd & quoted form of (a as text) & \" \"" in script
     assert "do shell script cmd with prompt \"Say 'hi'\" with administrator privileges" in script
-    assert sysmigrate.elevated(["/x"], "p", terminal=True) == ["sudo", "/x"]
+    monkeypatch.setattr(sysmigrate, "gui_session", lambda: False)        # over SSH, or someone else at the screen
+    assert sysmigrate.elevated(["/x"], "Why 100%.", terminal=True) == ["sudo", "-p", "Why 100%%. Password for %u: ", "/x"]
+    assert sysmigrate.elevation(terminal=True) == "terminal"
+    monkeypatch.setattr(sysmigrate, "gui_session", lambda: True)         # in Terminal at the Mac: the dialog, which says why
+    if sys.platform == "darwin":
+        assert sysmigrate.elevated(["/x"], "p", terminal=True)[0] == "/usr/bin/osascript"
+        assert sysmigrate.elevation(terminal=True) == "dialog"
 
 
 # ------------------------------------------------------------------------------------------------- a real home's copy

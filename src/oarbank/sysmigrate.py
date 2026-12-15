@@ -713,22 +713,47 @@ def run_as_person(dry_run: bool = False, out=print, layout: Layout | None = None
     return elevate(argv, "Oarbank Coordinator needs an administrator to move the coordinator to a system service.")
 
 
-def elevated(argv: list[str], prompt: str, terminal: bool | None = None) -> list[str]:
-    """`argv` run as root: itself when root; with no terminal, through the system's administrator prompt on a Mac
-    (AppleScript's `do shell script … with administrator privileges`, every argument through `quoted form of`, so
-    nothing is interpreted by a shell) or pkexec on Linux; else sudo."""
+def gui_session() -> bool:
+    """On a Mac: this account is the one at the screen and the command was not started over SSH, so the system's
+    administrator dialog reaches the person who started it."""
+    if sys.platform != "darwin" or os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
+        return False
+    try:
+        return os.stat("/dev/console").st_uid == os.getuid()
+    except OSError:
+        return False
+
+
+def elevation(terminal: bool | None = None) -> str:
+    """How `elevated` will ask for an administrator: `none` (already root), `dialog` (the system's administrator
+    prompt) or `terminal` (sudo, in the terminal that started the command)."""
     if getattr(os, "geteuid", lambda: -1)() == 0:                       # (tests run it on Windows, which has none)
-        return list(argv)
+        return "none"
     terminal = sys.stdin.isatty() if terminal is None else terminal
-    if sys.platform == "darwin" and not terminal:
+    if sys.platform == "darwin" and (not terminal or gui_session()):
+        return "dialog"
+    if sys.platform != "darwin" and not terminal and shutil.which("pkexec"):
+        return "dialog"
+    return "terminal"
+
+
+def elevated(argv: list[str], prompt: str, terminal: bool | None = None) -> list[str]:
+    """`argv` run as root: itself when root; through the system's administrator prompt on a Mac with no terminal or
+    with its person at the screen (AppleScript's `do shell script … with administrator privileges`, every argument
+    through `quoted form of`, so nothing is interpreted by a shell), or pkexec on Linux with no terminal; else sudo,
+    whose password prompt says what it is for."""
+    how = elevation(terminal)
+    if how == "none":
+        return list(argv)
+    if sys.platform == "darwin" and how == "dialog":
         script = ['on run argv', 'set cmd to ""', 'repeat with a in argv',
                   'set cmd to cmd & quoted form of (a as text) & " "', 'end repeat',
                   'do shell script cmd with prompt "' + prompt.replace('"', "'") + '" with administrator privileges',
                   'end run']
         return ["/usr/bin/osascript"] + [x for line in script for x in ("-e", line)] + [str(a) for a in argv]
-    if sys.platform != "darwin" and not terminal and shutil.which("pkexec"):
+    if how == "dialog":
         return ["pkexec", *map(str, argv)]
-    return ["sudo", *map(str, argv)]
+    return ["sudo", "-p", prompt.replace("%", "%%") + " Password for %u: ", *map(str, argv)]
 
 
 def elevate(argv: list[str], prompt: str) -> int:

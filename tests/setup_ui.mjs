@@ -12,10 +12,10 @@ function page(fail=false,{gate=null,hang=false}={}){
  const requests=[],intervals=[],timers=[];let failure=fail;
  const document={getElementById:node,createElement:()=>({dataset:{}}),querySelector:selector=>node(selector==='button'?'submit':selector)};
  const context=vm.createContext({document,location:{hash:'#synthetic',replace(){}},FormData:class{constructor(){return Object.entries({address:'100.64.0.2',name:'demo',password:'synthetic password',confirmation:''});}},setInterval(fn){intervals.push(fn);return intervals.length;},clearInterval(){},timers,setTimeout(fn){timers.push(fn);return timers.length;},clearTimeout(){},AbortController,
- fetch:async(path,request)=>{requests.push({path,body:JSON.parse(request.body)});if(failure)throw Error('Failed to fetch');if(path==='/start'&&gate)await gate;if(path==='/finish'&&hang)await new Promise((_,reject)=>request.signal.addEventListener('abort',()=>reject(Object.assign(Error('aborted'),{name:'AbortError'}))));return{ok:true,json:async()=>path==='/state'?{addresses:[{address:'100.64.0.2',label:'Tailscale'}],pending:{name:'demo',address:'100.64.0.2'}}:path==='/start'?{totp_secret:'synthetic',totp_qr:'data:image/png;base64,test',otpauth:'otpauth://synthetic',primary_key:'primary',backup_key:'backup'}:{console:'http://127.0.0.1/console'}};}});
+ fetch:async(path,request)=>{requests.push({path,body:JSON.parse(request.body)});if(failure)throw Error('Failed to fetch');if(path==='/start'&&gate)await gate;if(path==='/finish'&&hang)await new Promise((_,reject)=>request.signal.addEventListener('abort',()=>reject(Object.assign(Error('aborted'),{name:'AbortError'}))));return{ok:true,json:async()=>path==='/state'?{addresses:[{address:'100.64.0.2',label:'Tailscale'}],pending:{name:'demo',address:'100.64.0.2'},elevation:'terminal'}:path==='/start'?{totp_secret:'synthetic',totp_qr:'data:image/png;base64,test',otpauth:'otpauth://synthetic',primary_key:'primary',backup_key:'backup'}:{console:'http://127.0.0.1/console'}};}});
  assert.equal(form.hidden,true,'no editable first step before state loads');
  vm.runInContext(source,context);
- return{node,context,requests,timers,retry(){failure=false;return context.loadState();}};
+ return{node,context,requests,timers,retry(){failure=false;return context.loadState();},fail(now=true){failure=now;}};
 }
 const failed=page(true);await new Promise(resolve=>setImmediate(resolve));
 assert.equal(failed.node('setup').hidden,true);
@@ -53,6 +53,7 @@ const flush=()=>new Promise(resolve=>setImmediate(resolve));
  assert.ok(button.classList.contains('busy')&&button.disabled,'busy and not clickable twice');
  assert.equal(form.attrs['aria-busy'],'true');
  assert.match(p.node('progress').textContent,/Installing services/);
+ assert.match(p.node('progress').textContent,/type your password in the terminal where you ran oarbank-setup/,'it says where the administrator prompt is');
  assert.ok(!p.node('progress').classList.contains('working'),'one spinner: the button\'s');
  release();await pending;
  assert.equal(button.textContent,'Continue authenticator setup','the label comes back');
@@ -75,4 +76,20 @@ const flush=()=>new Promise(resolve=>setImmediate(resolve));
  for(const fn of p.timers.splice(0))fn();await pending;
  assert.match(p.node('error').textContent,/did not answer within 30 seconds/);
  assert.ok(!button.disabled&&!button.classList.contains('busy'));
+}
+{
+ // a lost setup service is shown and retried, never final: the form stays, its button waits, and it all comes back
+ const p=page(false);await flush();
+ const form=p.node('setup'),button=p.node('submit');
+ assert.equal(form.hidden,false);
+ p.fail();await p.context.heartbeat();await flush();
+ assert.match(p.node('error').textContent,/Lost contact with the setup service/);
+ assert.equal(form.hidden,false,'the form is not taken away');
+ assert.equal(button.disabled,true,'nothing is sent while the service does not answer');
+ p.fail(false);await p.context.heartbeat();await flush();
+ assert.equal(p.node('error').textContent,'','the message goes once it answers again');
+ assert.equal(button.disabled,false);
+ // another error on screen is left alone when the service answers
+ p.node('error').textContent='Wrong password';p.fail(false);await p.context.heartbeat();await flush();
+ assert.equal(p.node('error').textContent,'Wrong password');
 }
