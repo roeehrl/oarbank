@@ -4,6 +4,18 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## Unreleased
+
+### Fixed
+
+- **A Mac joins from an MDM profile.** The node's managed-policy job (`dev.codonic.oarbank.agent.policy`), which
+  launchd runs as root with no `HOME`, stopped at "HOME is not set" before it read the profile, so a Mac given a
+  `JoinCode` by MDM never joined. The system service's home never needed `HOME`; the launcher now reads it only for
+  the personal scope.
+- **`oarbank-node leave` stays left on a Mac.** It wrote "unjoined" while the agent it had just stopped was still
+  exiting, and the agent's last status write could put the old coordinator back. Removing the service now waits for
+  the agent's process to end (at most its stop timeout) before `leave` writes the status.
+
 ## 2.12.0 (2026-12-11)
 
 Module SDK: **oarbank-sdk 1.9.0**, which adds host sessions, run-to-completion stages and open network for containers
