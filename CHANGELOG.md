@@ -4,7 +4,10 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
-## Unreleased
+## 2.12.1 (2026-12-15)
+
+A fix release for 2.12.0. Module SDK: **oarbank-sdk 1.9.0**, unchanged. Coming from 2.11, read the
+[2.12.0](#2120-2026-12-11) section as well.
 
 ### Fixed
 
