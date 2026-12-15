@@ -531,7 +531,7 @@ def test_helper_fixed_argv_no_password(wizard, monkeypatch, platform):
             assert argv[0] == "/usr/bin/osascript" and argv[-len(tail):] == tail
             assert "quoted form of (a as text)" in " ".join(argv) and "with administrator privileges" in " ".join(argv)
         else:
-            assert argv[0] in ("pkexec", "sudo") and argv[1:] == tail
+            assert argv[1:] == tail if argv[0] == "pkexec" else (argv[:2] == ["sudo", "-p"] and argv[3:] == tail)
     assert PASSWORD not in str(recorded) and kwargs["stdin"] == subprocess.DEVNULL and kwargs["capture_output"]
 
 
@@ -786,3 +786,47 @@ def test_real_backend_with_temporary_coordinator_and_console_children(tmp_path, 
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
+
+
+def test_ping_and_state_answer_while_start_waits_for_an_administrator(wizard, monkeypatch):
+    """A sudo prompt in a terminal can hold /start for minutes: the page's heartbeat and state still answer, a second
+    step is refused rather than queued, and the wizard stays open however long the step takes."""
+    gate, entered = threading.Event(), threading.Event()
+    real = wizard.backend.install
+
+    def slow(root, address):
+        entered.set()
+        assert gate.wait(10)
+        return real(root, address)
+    monkeypatch.setattr(wizard.backend, "install", slow)
+    monkeypatch.setattr(wizard.backend, "elevation", lambda: "terminal")
+    with serving(wizard) as server:
+        results = []
+        t = threading.Thread(target=lambda: results.append(post(server)), daemon=True)
+        t.start()
+        assert entered.wait(10)
+        assert post(server, "/ping", {}).json() == {"ok": True}
+        assert post(server, "/state", {}).json()["elevation"] == "terminal"
+        assert server.inflight == 1
+        second = post(server)
+        assert second.status_code == 409 and "still working" in second.json()["error"]
+        gate.set()
+        t.join(10)
+        assert results[0].status_code == 200 and server.inflight == 0
+    assert len(wizard.backend.installs) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no sudo on Windows")
+def test_setup_refuses_to_run_through_sudo(monkeypatch, capsys):
+    monkeypatch.setattr(setup.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setenv("SUDO_USER", "someone")
+    monkeypatch.setattr(setup, "Wizard", lambda *_: pytest.fail("refused before anything is touched"))
+    assert setup.main(["--root", "/missing"]) == 2
+    assert "without sudo" in capsys.readouterr().err
+    monkeypatch.setenv("SUDO_USER", "root")                              # root's own shell: allowed (a server with no other account)
+    assert setup.sudo_user() is None
+    monkeypatch.delenv("SUDO_USER")
+    assert setup.sudo_user() is None
+    monkeypatch.setattr(setup.os, "geteuid", lambda: 501, raising=False)
+    monkeypatch.setenv("SUDO_USER", "someone")
+    assert setup.sudo_user() is None

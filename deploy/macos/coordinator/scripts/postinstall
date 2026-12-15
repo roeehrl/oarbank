@@ -51,7 +51,7 @@ pin_trust() {
 }
 
 if [ -f "$RECORD" ]; then
-    /bin/bash "$ROOT/install-oarbankd.sh" --refresh --installed "$ROOT" || echo "Oarbank: the coordinator's services could not be refreshed; run: sudo oarbank-setup"
+    /bin/bash "$ROOT/install-oarbankd.sh" --refresh --installed "$ROOT" || echo "Oarbank: the coordinator's services could not be refreshed; run oarbank-setup as yourself (not with sudo), or open Oarbank Coordinator"
     pin_trust
     exit 0
 fi

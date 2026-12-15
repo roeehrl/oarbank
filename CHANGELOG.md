@@ -4,6 +4,24 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## Unreleased
+
+### Fixed
+
+- **The coordinator's setup says where it is waiting for an administrator, and no longer looks disconnected while it
+  waits.** Started from Terminal on a Mac, setup asked for the administrator password with a bare sudo `Password:` prompt
+  in the terminal, while the browser page said nothing about it; the page's setup service could not answer while it
+  waited, so after 30 seconds the tab said it had disconnected and the form stopped working. Setup now asks with the
+  Mac's administrator dialog whenever the person who started it is at the Mac's screen (sudo only over SSH, with a
+  prompt that says what the password is for), the page says where to look ("enter your password in the dialog your
+  computer shows", or "in the terminal where you ran oarbank-setup"), and the page keeps answering while the services
+  start. A tab that does lose its setup service says so, keeps its form and retries, and recovers by itself when the
+  service answers again.
+- **`sudo oarbank-setup` is refused.** Run through sudo, setup made root the would-be owner: its signing keys and
+  journal were written root-owned into the person's home, and nobody was added to the coordinator's owners' group, so
+  `oarbank` needed a token. It now stops at once and says to run it as yourself; it asks for an administrator itself.
+  The macOS package's hint when it cannot refresh the services no longer says `sudo oarbank-setup`.
+
 ## 2.12.0 (2026-12-11)
 
 Module SDK: **oarbank-sdk 1.9.0**, which adds host sessions, run-to-completion stages and open network for containers
