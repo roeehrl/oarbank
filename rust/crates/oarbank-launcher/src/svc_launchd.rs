@@ -105,6 +105,27 @@ fn helpers_in_gui_sessions(label: &str, plist: Option<&Path>, dry: bool) -> Resu
     Ok(())
 }
 
+/// The running process of a loaded job (`launchctl print`'s `pid = N`), if any.
+fn job_pid(target: &str) -> Option<i32> {
+    let out = Command::new("/bin/launchctl").args(["print", target]).output().ok()?;
+    parse_pid(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_pid(print: &str) -> Option<i32> {
+    print.lines().map(str::trim).find_map(|l| l.strip_prefix("pid = ")).and_then(|v| v.trim().parse().ok()).filter(|p| *p > 0)
+}
+
+/// Waits until `pid` has exited, at most `limit` (the job's own exit timeout bounds how long launchd lets it stop).
+fn wait_gone(pid: i32, limit: std::time::Duration) {
+    let end = std::time::Instant::now() + limit;
+    while std::time::Instant::now() < end {
+        if unsafe { libc::kill(pid, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 fn launchctl(args: &[&str], dry: bool) -> Result<std::process::Output> {
     if dry {
         println!("launchctl {}", args.join(" "));
@@ -250,7 +271,13 @@ pub fn service(home: &Home, rest: &[String]) -> Result<()> {
             Ok(())
         }
         Some("uninstall") => {
+            // bootout can return while the agent is still stopping; an agent that writes its status as it exits would
+            // then overwrite what the caller writes next (`leave`'s "unjoined"): wait for its process to be gone
+            let pid = if dry { None } else { job_pid(&target) };
             let _ = launchctl(&["bootout", &target], dry)?;
+            if let Some(pid) = pid {
+                wait_gone(pid, std::time::Duration::from_secs(150));
+            }
             if dry {
                 println!("rm {}", t.plist.display());
             } else if t.plist.exists() {
@@ -284,3 +311,19 @@ pub fn service(home: &Home, rest: &[String]) -> Result<()> {
     }
 }
 
+
+#[cfg(test)]
+mod uninstall_wait_tests {
+    #[test]
+    fn the_pid_comes_from_launchctl_print_and_a_stopped_process_ends_the_wait() {
+        assert_eq!(super::parse_pid("system/x = {\n\tstate = running\n\tpid = 4242\n}"), Some(4242));
+        assert_eq!(super::parse_pid("system/x = {\n\tstate = not running\n}"), None);
+        let mut child = std::process::Command::new("/bin/sleep").arg("0.5").spawn().unwrap();
+        let pid = child.id() as i32;
+        let reaper = std::thread::spawn(move || child.wait());             // launchd reaps the real agent
+        let began = std::time::Instant::now();
+        super::wait_gone(pid, std::time::Duration::from_secs(10));
+        assert!(began.elapsed() >= std::time::Duration::from_millis(300) && began.elapsed() < std::time::Duration::from_secs(5));
+        reaper.join().unwrap().unwrap();
+    }
+}

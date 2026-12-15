@@ -61,7 +61,16 @@ pub fn scope_home(scope: &str, explicit: Option<&Path>) -> Result<PathBuf> {
     }
     let p = plan();
     let tpl = p["scopes"][scope]["home"].as_str().with_context(|| format!("unknown scope {scope:?} (personal or system)"))?;
-    let s = tpl.replace("{user_data}", &user_data()?.display().to_string()).replace("{system_data}", &system_data().display().to_string());
+    expand_home(tpl, user_data)
+}
+
+/// A scope's home from its template. The person's data folder (from HOME) is read only where the template is in it:
+/// launchd runs the root policy job with no HOME, and the system scope's home never needs one.
+fn expand_home(tpl: &str, user: impl FnOnce() -> Result<PathBuf>) -> Result<PathBuf> {
+    let mut s = tpl.replace("{system_data}", &system_data().display().to_string());
+    if s.contains("{user_data}") {
+        s = s.replace("{user_data}", &user()?.display().to_string());
+    }
     Ok(PathBuf::from(s))
 }
 
@@ -395,6 +404,17 @@ pub fn remove(explicit_home: Option<&Path>, opts: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_system_scope_home_needs_no_home_variable() {
+        // launchd starts the managed-policy job as root with no HOME: the system scope must still resolve
+        let p = super::plan();
+        let no_home = || -> anyhow::Result<std::path::PathBuf> { anyhow::bail!("HOME is not set") };
+        let system = super::expand_home(p["scopes"]["system"]["home"].as_str().unwrap(), no_home).unwrap();
+        assert!(system.starts_with(super::system_data()), "{system:?}");
+        assert!(super::expand_home(p["scopes"]["personal"]["home"].as_str().unwrap(), no_home).is_err(),
+                "the personal scope still says HOME is missing");
+    }
+
     #[test]
     fn the_plan_parses_and_names_both_scopes() {
         let p = super::plan();

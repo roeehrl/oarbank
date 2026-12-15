@@ -22,9 +22,11 @@ import secrets
 import socket
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -157,6 +159,13 @@ class Backend:
         except (Exception, SystemExit):
             pass
         return None
+
+    def elevation(self):
+        """How starting the services asks for an administrator (`dialog`, `terminal` or `none`), for the page to say."""
+        if sys.platform == "win32":
+            return "none"
+        from .sysmigrate import elevation
+        return elevation(sys.stdin.isatty())
 
     def install(self, root, address):
         terminal = sys.stdin.isatty()
@@ -405,10 +414,16 @@ class Wizard:
         return self.backend.login_url()
 
 
-class SetupServer(HTTPServer):
+class SetupServer(ThreadingMixIn, HTTPServer):
+    """One thread per request, so the page's /ping and /state still answer while /start waits for an administrator
+    (a sudo prompt in a terminal can take minutes): a tab must never look disconnected because setup is busy."""
+    daemon_threads = True
+
     def __init__(self, wizard, port=0, idle_timeout=180):
         self.wizard = wizard
         self.finished = False
+        self.steps = threading.Lock()        # /start and /finish one at a time
+        self.inflight = 0                    # a step in progress keeps the wizard open whatever the idle time
         self.idle_timeout = idle_timeout
         self.last_activity = time.monotonic()
         super().__init__(("127.0.0.1", port), Handler)
@@ -544,18 +559,26 @@ class Handler(BaseHTTPRequestHandler):
                     raise SetupError("State takes no parameters.")
                 result = {"existing": wizard.existing(), "console": wizard.backend.console,
                           "pending": {k: wizard.pending[k] for k in ("name", "address")} if wizard.pending else None,
-                          "addresses": wizard.backend.addresses()}
+                          "addresses": wizard.backend.addresses(), "elevation": wizard.backend.elevation()}
             elif self.path in ("/ping", "/close"):
                 if body:
                     raise SetupError("This request takes no parameters.")
                 result = {"ok": True}
                 if self.path == "/close":
                     self.server.finished = True
-            elif self.path == "/start":
-                result = wizard.start(body)
             else:
-                result = wizard.finish(body)
-                self.server.finished = True
+                if not self.server.steps.acquire(blocking=False):
+                    raise SetupError("Setup is still working on your last step. Wait for it to finish.", 409)
+                self.server.inflight += 1
+                try:
+                    if self.path == "/start":
+                        result = wizard.start(body)
+                    else:
+                        result = wizard.finish(body)
+                        self.server.finished = True
+                finally:
+                    self.server.inflight -= 1
+                    self.server.steps.release()
             self._reply(200, result)
         except (SetupError, SystemExit) as e:
             if not body_read_started:
@@ -642,6 +665,15 @@ def running_setup(home):
     return None
 
 
+def sudo_user():
+    """The person who ran setup through sudo (macOS and Linux), or None. Setup run that way would make root the
+    would-be owner: root-owned keys and journal in that person's home, and nobody added to the owners' group."""
+    if sys.platform == "win32" or getattr(os, "geteuid", lambda: -1)() != 0:
+        return None
+    user = os.environ.get("SUDO_USER", "")
+    return user if user and user != "root" else None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Set up the coordinator in a private loopback browser wizard.")
     parser.add_argument("--root", required=True, type=Path)
@@ -650,6 +682,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
+    if sudo_user():
+        print("oarbank-setup: run it as yourself, without sudo. Setup makes the account that runs it the coordinator's "
+              "owner (its signing keys and setup files go in that account's home), and it asks for an administrator "
+              "itself when it starts the services.", file=sys.stderr)
+        return 2
     try:
         home = journal_dir(os.environ.get("OARBANKD_HOME") or paths.coordinator_home())
         url = running_setup(home)
@@ -677,7 +714,8 @@ def main(argv=None):
                     webbrowser.open(url)
                 server.timeout = .5
                 try:
-                    while not server.finished and time.monotonic() - server.last_activity < server.idle_timeout:
+                    while not server.finished and (server.inflight
+                                                   or time.monotonic() - server.last_activity < server.idle_timeout):
                         server.handle_request()
                 finally:
                     active_path.unlink(missing_ok=True)
