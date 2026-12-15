@@ -8,6 +8,13 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 
 ### Fixed
 
+- **A Mac joins from an MDM profile.** The node's managed-policy job (`dev.codonic.oarbank.agent.policy`), which
+  launchd runs as root with no `HOME`, stopped at "HOME is not set" before it read the profile, so a Mac given a
+  `JoinCode` by MDM never joined. The system service's home never needed `HOME`; the launcher now reads it only for
+  the personal scope.
+- **`oarbank-node leave` stays left on a Mac.** It wrote "unjoined" while the agent it had just stopped was still
+  exiting, and the agent's last status write could put the old coordinator back. Removing the service now waits for
+  the agent's process to end (at most its stop timeout) before `leave` writes the status.
 - **The coordinator's setup says where it is waiting for an administrator, and no longer looks disconnected while it
   waits.** Started from Terminal on a Mac, setup asked for the administrator password with a bare sudo `Password:` prompt
   in the terminal, while the browser page said nothing about it; the page's setup service could not answer while it
