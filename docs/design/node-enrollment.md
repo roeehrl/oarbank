@@ -458,10 +458,11 @@ the same DTS note calls "by far the easiest"). So:
   from a process whose code signature satisfies a requirement compiled in at package time
   (`xpc_connection_set_peer_code_signing_requirement`, macOS 12+, checked on the peer's audit token): `anchor apple
   generic and identifier "dev.codonic.oarbank.node" and` the Developer ID intermediate and leaf markers `and certificate
-  leaf[subject.OU] = "MKNM96EU7J"` (`OARBANK_TEAM_ID`); an ad-hoc test package pins its own app's cdhash instead
-  (`identifier "dev.codonic.oarbank.node" and cdhash H"…"`), which only that build satisfies, but an ad-hoc app has no
-  hardened runtime, so a local process able to start it with an injected library passes too (the administrator still
-  authenticates). `package-macos.sh` checks the app it ships satisfies the requirement (`codesign -R`).
+  leaf[subject.OU] = "J9WSQUD2PU"` (`OARBANK_TEAM_ID`, the default since the 2.12 signer change); an ad-hoc test
+  package pins its own app's cdhash instead (`identifier "dev.codonic.oarbank.node" and cdhash H"…"`), which only
+  that build satisfies, but an ad-hoc app has no hardened runtime, so a local process able to start it with an
+  injected library passes too (the administrator still authenticates). `package-macos.sh` checks the app it ships
+  satisfies the requirement (`codesign -R`).
 - **Two authorization rights**, registered by the postinstall (`oarbank-node-helper register-rights`, i.e.
   `AuthorizationRightSet` as root) and removed by `oarbank-uninstall`: `dev.codonic.oarbank.node.join` ("Oarbank Node
   wants to join this Mac to an Oarbank fleet.") and `dev.codonic.oarbank.node.leave` ("Oarbank Node wants to make this
