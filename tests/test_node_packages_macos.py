@@ -865,7 +865,7 @@ def test_the_package_builds_the_helper_for_the_app_it_signed():
     assert '"$REPO/deploy/macos/node/NodeHelper.swift" "$REPO/deploy/macos/node/Elevation.swift" "$WORK/HelperBuild.swift"' in text
     assert "cdhash=\"$(codesign -dvvv \"$APP\" 2>&1 | sed -n 's/^CDHash=//p')\"" in text
     assert 'pin=".adHoc(cdhash: \\"$cdhash\\")"' in text and 'pin=".developerID(team: \\"$team\\")"' in text
-    assert 'team="${OARBANK_TEAM_ID:-MKNM96EU7J}"' in text
+    assert 'team="${OARBANK_TEAM_ID:-J9WSQUD2PU}"' in text
     # checked like the other binaries, signed under its identifier (hardened with a Developer ID), and the app it
     # serves satisfies its requirement
     assert 'check-package.py" --build-path "$WORK" --platform "$PLATFORM" \\\n    "$PAYLOAD/oarbank-node-helper"' in text

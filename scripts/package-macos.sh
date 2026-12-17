@@ -24,10 +24,11 @@
 #   OARBANK_CODESIGN_IDENTITY   "Developer ID Application: …" for the binaries and the app (default: ad-hoc, for local
 #                               tests)
 #   OARBANK_TEAM_ID             the Developer ID team the helper requires its client app to be signed by (default
-#                               MKNM96EU7J). An ad-hoc package's helper requires instead exactly the app binary that
-#                               package holds, by its cdhash: only that build's app can ask it, but an ad-hoc app has no
-#                               hardened runtime, so any local process that can start it with an injected library can
-#                               ask too (the administrator's password is still required). Ad-hoc packages are for tests.
+#                               J9WSQUD2PU, Codonic Dev LLC, the signer since 2.12). An ad-hoc package's helper
+#                               requires instead exactly the app binary that package holds, by its cdhash: only that
+#                               build's app can ask it, but an ad-hoc app has no hardened runtime, so any local
+#                               process that can start it with an injected library can ask too (the administrator's
+#                               password is still required). Ad-hoc packages are for tests.
 #   OARBANK_INSTALLER_IDENTITY  "Developer ID Installer: …" to sign the pkg (default: unsigned)
 #   OARBANK_NOTARY_PROFILE      a notarytool keychain profile: notarize and staple the signed pkg
 #   OARBANK_TUF_ROOT            the vendor's TUF root.json, compiled into the agent (scripts/tuf_vendor.py)
@@ -168,7 +169,7 @@ if [[ "$ID" == "-" ]]; then
     [[ "$cdhash" =~ ^[0-9a-f]{40}$ ]] || { echo "no cdhash for the ad-hoc Oarbank Node.app" >&2; exit 1; }
     pin=".adHoc(cdhash: \"$cdhash\")"
 else
-    team="${OARBANK_TEAM_ID:-MKNM96EU7J}"
+    team="${OARBANK_TEAM_ID:-J9WSQUD2PU}"
     [[ "$team" =~ ^[A-Z0-9]{10}$ ]] || { echo "bad OARBANK_TEAM_ID $team" >&2; exit 1; }
     pin=".developerID(team: \"$team\")"
 fi
