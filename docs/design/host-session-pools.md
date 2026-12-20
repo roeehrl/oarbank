@@ -92,6 +92,8 @@ adds no power that key did not have.
   "<base64>"}`. Root reads it, and `agent.json`, without following a link in the home (the directory and the file
   opened `O_NOFOLLOW`), without blocking (`O_NONBLOCK`: a FIFO is refused, never waited on), only as a regular file
   with one link (no other file hard-linked in) and at most 256 KiB; anything else is `HOST_SESSION_POOLS_BAD_REQUEST`.
+  The agent makes the directory itself (0700); root makes nothing there. The file is 0600, written through a
+  rename only when its content changes.
 - **Checks, in order**, each a whole-statement refusal in `result.json`'s `error` as `"CODE: message"`, nothing changed:
   the request's shape (`HOST_SESSION_POOLS_BAD_REQUEST`); the managed policy (`HOST_SESSION_POOLS_FORBIDDEN`: the
   key `host_session_pools = "local"` at the top of the `dev.codonic.oarbank.agent` domain or in its `Settings`); root's
@@ -212,7 +214,8 @@ adds no power that key did not have.
   and tighten-only towards `local`, so a machine's managed policy (MDM profile, ADMX) can keep its pools local.
 - **States.** The agent reports `host_session.pools[].origin` (`local` | `declared`; missing: local) and, once the root
   job ran, `host_session.declared = {seq, applied_at, error, pools: {<pool>: {ok, error, slots}}}`; when it withholds
-  the request it sets `error` to `HOST_SESSION_POOLS_FORBIDDEN: …` or `HOST_SESSION_POOLS_UNSIGNED: …` and `seq` to
+  the request (the effective `host_session_pools` setting is `local`, the owner's or a machine's managed policy
+  tightening it; or the fleet does not sign) it sets `error` to `HOST_SESSION_POOLS_FORBIDDEN: …` or `HOST_SESSION_POOLS_UNSIGNED: …` and `seq` to
   null. `hostsessions.pool_rows` gives each pool `{name, origin, declared, actual, state, error}`, `state` one of
   `local` (made on the node, not declared), `pending signature` (the statement that declares it is unsigned),
   `applying` (signed, `declared.seq` below its seq), `applied`, `failed` (the pool's or the statement's error, or
@@ -252,8 +255,16 @@ Linux or Windows reconciler comes with host sessions on those platforms.
   0600).
 - Only as root on a real Mac: `dscl` creation and deletion (partial records, a group left without its user), `launchctl
   print/bootstrap` of the helper, launchd's `WatchPaths` on a request whose directory appears later.
-- End to end without root: the helper's test mode with a fake registry; the coordinator's operations, statements and
-  CLI in the Python suite.
+- End to end without root (`tests/rust/test_agent_host_session_pools.py`): a coordinator in signing mode, the agent,
+  and the helper and `host-session-reconcile --once` in test mode on one directory (agent home D/agent, trust
+  D/update/trust.json, policy D/policy.json; the test runs the reconciler where launchd's WatchPaths would and restarts
+  the helper after it). It declares a pool, signs, and follows the state from `pending signature` through `applying` to
+  `applied`; resizes; releases a slot quarantined by an unusable home; refuses a tampered and a replayed request, an
+  unsigned trust and a managed policy of `local`; adopts a pool made on the node; removes the declared pool; and sees
+  the agent withhold the request once the coordinator's setting is `local`. The account commands, launchd and the
+  root-only check of the trust file's owner are not covered there (the owner check on a real Mac below).
+- The coordinator's operations, statements and CLI in the Python suite; the console card renders the real node document
+  (`tests/test_console_host_pools.py`).
 - Owner check on a real Mac: declare a pool of 1 slot, sign, see it appear in `oarbank-node host-session-pool list`
   with `origin: declared`; resize to 2; quarantine a slot by hand (break its home's permissions), release it from the
   coordinator; remove the pool; check `dscl . -list /Users` has no `obhs-` accounts left.

@@ -53,7 +53,7 @@
   </table>
   {% if can_pools and R.supported %}<details class="small"><summary>Add pool…</summary>
   {% call m.op_form("hostsessions.pool_set", n.node_id, "Review…", cls="pri", inline=False, return_to=back) %}
-    <label>name <input name="p.pool" class="mono" required pattern="[a-z0-9][a-z0-9-]*" maxlength="32" placeholder="macos-ci" autocomplete="off" spellcheck="false"></label>
+    <label>name <input name="p.pool" class="mono" required pattern="[a-z][a-z0-9-]*" maxlength="32" placeholder="macos-ci" autocomplete="off" spellcheck="false"></label>
     <label>slots (1 to 8) <input name="p.slots" type="number" min="1" max="8" required class="mono" value="1"></label>
     <label>modules <input name="p.modules" class="mono" placeholder="empty: any assigned module" autocomplete="off" spellcheck="false"></label>
     <label>home size limit, GB <input name="p.home_max_gb" type="number" min="1" step="any" class="mono" placeholder="the Mac's default"></label>

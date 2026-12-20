@@ -2111,10 +2111,13 @@ impl Agent {
         self.status.put("host_session", line);
     }
 
-    /// (signing mode, this machine's managed policy keeps pools local): what the request to the root job depends on
-    /// besides the statement.
+    /// (signing mode, this node keeps its pools local): what the request to the root job depends on besides the
+    /// statement. Local: the effective `host_session_pools` setting is `local` (the owner's, at fleet, group or node
+    /// scope, or this machine's managed policy tightening it), as the coordinator reads it to call the pools forbidden;
+    /// or the managed policy sets it before any directive came.
     fn host_session_gate_now(&self) -> (bool, bool) {
-        (self.signing.pinned_key.is_some(), crate::hostsession::local_only(&self.managed))
+        let setting = self.directives["policy"]["host_session_pools"].as_str() == Some("local");
+        (self.signing.pinned_key.is_some(), setting || crate::hostsession::local_only(&self.managed))
     }
 
     /// Hand the applied statement to the root job that applies declared pools (hostsession.rs `sync_request`; D72):
@@ -2717,7 +2720,20 @@ pub mod tests {
         agent.managed.insert("host_session_pools".into(), json!("local"));
         agent.host_sessions(&mut Default::default());
         assert!(agent.facts["host_session"]["declared"]["error"].as_str().unwrap().starts_with("HOST_SESSION_POOLS_FORBIDDEN: "));
+        // the owner's setting keeps this node's pools local (no managed policy): withheld the same way
+        agent.managed.clear();
+        agent.host_sessions(&mut Default::default());
+        assert!(!agent.facts["host_session"]["declared"]["error"].as_str().unwrap_or("").starts_with("HOST_SESSION_POOLS_"));
+        agent.directives["policy"]["host_session_pools"] = json!("local");
+        agent.host_sessions(&mut Default::default());
+        assert!(agent.facts["host_session"]["declared"]["error"].as_str().unwrap().starts_with("HOST_SESSION_POOLS_FORBIDDEN: "));
+        let s3 = stmt(3);
+        let sig3 = b64.encode(owner.sign(s3.as_bytes()).to_bytes());
+        agent.observe_statement(&json!({"statement": s3, "signature": sig3}));
+        assert_eq!(agent.folders.seq, 3);
+        let v: Value = serde_json::from_slice(&std::fs::read(&req).unwrap()).unwrap();
+        assert_eq!(v["signature"], json!(sig), "a statement accepted while pools are local is not handed to root");
         // a restart keeps the raw statement, so the request can be synced again
-        assert_eq!(crate::folders::Folders::load(&home.join("state/folders.json")).signature.as_deref(), Some(sig.as_str()));
+        assert_eq!(crate::folders::Folders::load(&home.join("state/folders.json")).signature.as_deref(), Some(sig3.as_str()));
     }
 }

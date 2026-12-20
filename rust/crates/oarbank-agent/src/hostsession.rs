@@ -86,6 +86,15 @@ pub fn sync_request(path: &Path, statement: Option<&str>, signature: Option<&str
     if std::fs::read(path).ok().as_deref() == Some(body.as_slice()) {
         return Ok(false);
     }
+    // the directory is the agent's alone (0700), as the package makes it; made so here when it is missing
+    if let Some(dir) = path.parent().filter(|d| !d.is_dir()) {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
     crate::fsutil::write_private(path, &body)?;
     Ok(true)
 }
@@ -572,6 +581,8 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(p.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700,
+                       "the directory the agent makes is its own alone");
         }
     }
 
