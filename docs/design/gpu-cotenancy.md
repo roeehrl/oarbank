@@ -34,7 +34,7 @@ block's `source` (a phase). It is owner configuration, never a module's.
 | Log progress | `log_regex`, `path` | count regex matches in new lines |
 | Probe progress | `exec` | an owner-written program printing a rate (run by the agent, never by a helper) |
 | Event phase | `jsonl`, `enter`, `exit`, `enter_soon`, `event_key` | on after an `enter` or `enter_soon` event, off after `exit` |
-| Field phase | `jsonl`, `event`, `field`, `on`, `soon` | on while the dotted `field` of the `event` lines holds one of `on` or `soon` |
+| Field phase | `jsonl`, `event`, `field`, `on`, `soon` | on while the dotted `field` of the `event` lines holds one of `on` or `soon`; `field` may be a list of paths, and the first present on a line (with a text value) decides it; a line with none says nothing |
 | Process trigger | `on_exec = { match, tree }` | on while a matching owner process runs |
 
 ```toml
@@ -47,11 +47,15 @@ protect   = { metric = "progress_rate", max_slowdown = 0.05,
               source = { jsonl = "~/Library/Application Support/Example/events-*.jsonl", event = "backward_complete" } }
 [[rule.during]]
 source      = { jsonl = "~/Library/Application Support/Example/events-*.jsonl", event = "heartbeat_response",
-                field = "response.phase", on = ["weights_uploading", "merging_partitions"] }
+                field = ["response.phase", "response.error_dict.actual_status"],
+                on = ["weights_uploading", "merging_partitions"] }
 pause_fleet = { scope = "gpu" }
 cap_fleet   = { staging_mbps = 0 }
 tags        = ["uplink"]
 ```
+
+The example's `heartbeat_response` lines carry the phase in `response.phase`, and in
+`response.error_dict.actual_status` when the response is an error; the list reads either form.
 
 - **Newest file.** A path's last component may hold `*`. The reader follows the newest matching file (by
   modification time): a program that starts `events-<session>.jsonl` on every restart is picked up when the new file

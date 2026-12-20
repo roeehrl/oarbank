@@ -173,7 +173,9 @@ class Source(_M):
     exit: str | list[str] | None = None
     enter_soon: str | list[str] | None = Field(None, description="An event announcing the phase: on from then (fleet "
                                                "work clears before it starts).")
-    field: str | None = Field(None, description="A phase from a field of the event type (a dotted path).")
+    field: str | Annotated[list[Annotated[str, Field(min_length=1)]], Field(min_length=1)] | None = Field(
+        None, description="A phase from a field of the event type: a dotted path, or a list of them (the first "
+        "present on a line decides it; a line with none says nothing).")
     on: str | list[str] | None = Field(None, description="Field values meaning the phase is on.")
     soon: str | list[str] | None = Field(None, description="Field values announcing it (on from then).")
     log_regex: str | None = None

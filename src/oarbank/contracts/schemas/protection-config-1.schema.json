@@ -1004,11 +1004,19 @@
               "type": "string"
             },
             {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "A phase from a field of the event type (a dotted path).",
+          "description": "A phase from a field of the event type: a dotted path, or a list of them (the first present on a line decides it; a line with none says nothing).",
           "title": "Field"
         },
         "jsonl": {

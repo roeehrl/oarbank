@@ -164,6 +164,12 @@ fn phase_sources_immediate_rules_tags_and_process_triggers() {
     };
     assert!(bad(json!({"jsonl": "/p"})).contains("during source needs"));
     assert!(bad(json!({"jsonl": "/p", "field": "x"})).contains("during source needs"));
+    // a field may be a list of paths; an empty list or a non-path entry is refused
+    let list = json!({"jsonl": "/p", "field": ["a.b", "c"], "on": ["x"]});
+    assert!(ProtectionRule::from_json(&json!({"id": "x", "match": {"name": "a"}, "during": [{"source": list}]})).is_ok());
+    assert!(bad(json!({"jsonl": "/p", "field": [], "on": ["x"]})).contains("during source needs"));
+    assert!(bad(json!({"jsonl": "/p", "field": ["a", ""], "on": ["x"]})).contains("during source needs"));
+    assert!(bad(json!({"jsonl": "/p", "field": ["a", 1], "on": ["x"]})).contains("during source needs"));
     assert!(bad(json!({"on_exec": {}})).contains("on_exec needs a match"));
     assert!(bad(json!({"on_exec": {"match": {"name": "u"}, "tree": "up"}})).contains("unknown tree"));
     // gpu_jobs: certified is a value, and ranks between always and when_no_gpu_protected in the union
