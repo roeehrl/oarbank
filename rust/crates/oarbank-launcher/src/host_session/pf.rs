@@ -2,13 +2,12 @@
 //! anchor `com.apple/oarbank.hostsession`, which the stock /etc/pf.conf already evaluates (`anchor "com.apple/*"`), so
 //! nothing of the owner's is edited; pf is enabled with a reference (`pfctl -E` gives a token, `pfctl -X <token>`
 //! releases it) only while some slot has rules. Every rule matches `user <uid>` (pf attributes only TCP and UDP
-//! sockets to users) and blocks with a reset, so a refused connection fails at once.
+//! sockets to users) and blocks with a reset where the system delivers one (macOS 27 does not: a blocked connection
+//! there times out), so nothing may depend on the reset.
 
 use std::collections::BTreeMap;
 
 pub const ANCHOR: &str = "com.apple/oarbank.hostsession";
-/// TEST-NET-1 (RFC 5737): nobody answers it, so a reset from it can only be a local rule's.
-pub const PROBE_ADDR: &str = "192.0.2.1:9";
 const LOCAL: &str = "{ 127.0.0.0/8, ::1, 169.254.0.0/16, fe80::/10 }";
 
 /// What one leased slot may reach.
@@ -48,6 +47,23 @@ pub fn rules(slots: &BTreeMap<u32, Net>) -> String {
         }
     }
     out
+}
+
+/// The proof of the `user` match, by difference (D66), from what the slot's account did against a listener of the
+/// helper's on loopback: without a rule it must connect and the listener must see it (the control: the account can
+/// run the probe and loopback works), and under its own `none` rule it must not connect and the listener must see
+/// nothing. A reset is not asked for: a blocked connection may be refused or time out.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn proved(control_connected: bool, control_seen: usize, blocked_connected: bool, blocked_seen: usize) -> Result<(), String> {
+    if !control_connected || control_seen != 1 {
+        return Err(format!("the control failed: without a rule the account {} the helper's listener ({control_seen} seen)",
+                           if control_connected { "reported reaching" } else { "could not reach" }));
+    }
+    if blocked_connected || blocked_seen != 0 {
+        return Err(format!("the account's rule did not block it: under the rule the probe {} and the listener saw {blocked_seen}",
+                           if blocked_connected { "connected" } else { "did not connect" }));
+    }
+    Ok(())
 }
 
 /// The modes a proof makes available: all three rest on the same `user` match, so one proof shows them all; none
@@ -110,5 +126,16 @@ mod tests {
         assert!(Net::parse("any", None).is_err());
         assert_eq!(modes_from_proof(false), Vec::<String>::new());
         assert_eq!(modes_from_proof(true), ["none", "allowlist", "open"]);
+    }
+
+    #[test]
+    fn the_proof_needs_the_control_to_connect_and_the_rule_to_block() {
+        assert!(proved(true, 1, false, 0).is_ok());
+        // no control, no proof: a probe that cannot run, or loopback filtered by something else, would look blocked
+        assert!(proved(false, 0, false, 0).unwrap_err().contains("control failed"));
+        assert!(proved(true, 0, false, 0).unwrap_err().contains("control failed"));
+        // the rule did not match the account's sockets
+        assert!(proved(true, 1, true, 1).unwrap_err().contains("did not block"));
+        assert!(proved(true, 1, false, 1).unwrap_err().contains("did not block"));
     }
 }

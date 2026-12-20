@@ -42,7 +42,7 @@ body:
     attributes:
       label: Oarbank version
       description: "`oarbank --version` on the coordinator, and the node's version if it differs."
-      placeholder: "2.13.2"
+      placeholder: "2.13.3"
     validations:
       required: true
   - type: input

@@ -444,14 +444,36 @@ impl HostOs for MacOs {
     }
 
     fn prove_network(&self, slot: &Slot) -> bool {
-        let mut one = BTreeMap::new();
-        one.insert(slot.uid, Net::None);
-        if self.net_set(&one).is_err() {
-            return false;
+        // by difference (D66, pf::proved): a listener of the helper's on loopback, which the account reaches without
+        // a rule and must not reach under its own `none` rule. Nothing rests on a reset, which macOS 27 does not
+        // deliver for a blocked connection.
+        let r = (|| -> Result<(), String> {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("listen on loopback: {e}"))?;
+            l.set_nonblocking(true).map_err(|e| format!("listen on loopback: {e}"))?;
+            let addr = l.local_addr().map_err(|e| format!("listen on loopback: {e}"))?.to_string();
+            let seen = || {
+                let mut n = 0;
+                while l.accept().is_ok() {
+                    n += 1;
+                }
+                n
+            };
+            let probe = || self.as_account(slot, &["host-session-probe", "--connect", &addr]).map(|(code, _)| code == 0);
+            let control = probe()?;
+            let control_seen = seen();
+            let mut one = BTreeMap::new();
+            one.insert(slot.uid, Net::None);
+            self.net_set(&one)?;
+            let blocked = probe();
+            let blocked_seen = seen();
+            let _ = self.net_set(&BTreeMap::new());
+            super::pf::proved(control, control_seen, blocked?, blocked_seen)
+        })();
+        match &r {
+            Ok(()) => eprintln!("host-session helper: network proof on {}: the account's pf rule blocks it", slot.name),
+            Err(e) => eprintln!("host-session helper: network proof on {} failed, no network mode is offered: {e}", slot.name),
         }
-        let proved = matches!(self.as_account(slot, &["host-session-probe", "--connect", super::pf::PROBE_ADDR]), Ok((0, _)));
-        let _ = self.net_set(&BTreeMap::new());
-        proved
+        r.is_ok()
     }
 }
 
