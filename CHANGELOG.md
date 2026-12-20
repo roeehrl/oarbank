@@ -18,7 +18,10 @@ pools.
   Remove, Release quarantine and Manage from here on the node page's Host sessions card. On the Mac a new root job,
   `dev.codonic.oarbank.agent.pools`, verifies the statement against the owner keys in root's update trust, checks the
   node, fleet and seq, and creates, resizes and removes only declared pools, within 8 slots per pool and 4 pools per
-  node. A pool made by hand stays local until it is adopted, which declares it at its current size. Each pool shows its
+  node. A pool made by hand stays local until it is adopted (`pool adopt`, which declares it at its current size and
+  marks it adopted; `pool set` on its name is refused). Root pins the node's id at the first statement it applies and
+  refuses any other; `oarbank-node leave` clears the pin, and so does `sudo oarbank-node host-session-pool repin`
+  after a re-join. Root reads the agent's request as untrusted input and writes nothing in the agent's home. Each pool shows its
   declared and actual slots and its state (pending signature, applying, applied, failed, forbidden), and explain says
   `HOST_SESSION_POOL_APPLYING` or `HOST_SESSION_POOL_FAILED` for a declared pool that is not there yet. It needs signing
   mode; the managed setting `host_session_pools = local` keeps a machine's pools local. **Applying a pool change
@@ -30,6 +33,11 @@ pools.
 
 ### Changed
 
+- **`oarbank node sign` checks and shows what it signs.** It checks the statement on the owner's machine (type, node
+  id, fleet, a seq above the last one signed there, no unknown fields), prints what the signature grants and what
+  changed since the last statement signed, with host-session pools and quarantine releases spelled out, and the
+  statement's sha256, and keeps a record in `node-statements.json` beside the key. A change to host-session pools is
+  never signed by `--yes` alone: confirm at a terminal or pass `--expect-sha256 <hex>`. `--show` signs nothing.
 - **`containers` defaults to `on_demand`.** The container VM (Colima on macOS, the WSL session on Windows) starts with
   the first job that needs it and stops when idle, instead of holding its memory all the time. Set
   `containers = always` to keep it running. Linux has no VM and is unchanged.
@@ -43,6 +51,9 @@ pools.
   "--home is required" and a new pool's slots went to quarantine at their first clean (the helper's retries failed
   the same way). From a `host-session-*` subcommand on, every argument is now the subcommand's own. A slot already
   quarantined by this is cleaned by the helper's next retry, within 5 minutes of the new agent starting.
+- **The macOS package no longer changes ownership inside the agent's home as root.** An upgrade ran the launcher's
+  install as root and then chowned `versions` and `current` to the node's account, which owns that home and could
+  have swapped either for a link. The install now runs as the node's account.
 - **`oarbank node state <node> <state> --module-on|--module-off <module>` applies the module switches**; it ignored
   them. The approval options given to any other `oarbank node` action are refused with the command to use.
 - **`oarbank host-session assign|unassign` reach their operations**; the CLI called names that were not registered.
