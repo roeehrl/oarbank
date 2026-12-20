@@ -217,3 +217,262 @@ def test_the_console_marks_the_highest_trust_and_shows_the_node_card(db):
     assert card["report"]["pools"][0]["name"] == "macos-ci" and card["assignments"][0]["applied"]
     assert card["choices"] == []                          # assigned already
     assert "helper running; macos-ci 1 slots (network none allowlist open)" == card["summary"]
+
+
+# ------------------------------------------------------------------ pools declared by the owner (host-session-pools.md, D72)
+
+@pytest.fixture
+def signing(monkeypatch):
+    """A fleet in signing mode with the owner's key pinned: (the key, sign(node) -> the owner signs its statement)."""
+    import base64
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from oarbank.coordinator import config as C
+    monkeypatch.setattr(C, "RELEASE_SIGNING", True)
+    owner = Ed25519PrivateKey.generate()
+
+    def sign(db, n):
+        db.set_state("release_pubkey", base64.b64encode(owner.public_key().public_bytes_raw()).decode())
+        stmt = statements.statement(db, n["node_id"])["statement"]
+        return run_op(db, "nodes.sign_statement", n["node_id"],
+                      params={"statement": stmt, "signature": base64.b64encode(owner.sign(stmt.encode())).decode()})
+    return sign
+
+
+def stmt_of(db, n) -> dict:
+    return json.loads(statements.statement(db, n["node_id"])["statement"])
+
+
+def refused(db, op, target, params, code):
+    with pytest.raises(Exception) as e:
+        run_op(db, op, target, params=params)
+    assert code in str(getattr(e.value, "code", "")) + str(e.value), (code, e.value)
+
+
+def test_declared_pools_are_absent_until_declared_and_stay_as_empty_after_the_last_goes(db, signing):
+    n = node(db, report(assigned=(), slots=2))           # a local pool of the declared size: the node adopts it
+    run_op(db, "hostsessions.assign", n["node_id"], params={"module": "toy"})
+    assert "host_session_pools" not in stmt_of(db, n) and "host_session_release" not in stmt_of(db, n)
+    seq = stmt_of(db, n)["seq"]
+    r = run_op(db, "hostsessions.pool_set", n["node_id"], params={"pool": "macos-ci", "slots": 2,
+                                                                  "modules": ["toy"], "home_max_gb": 20})["result"]
+    assert r["pending_signature"] == [n["node_id"]] and r["slots"] == 2
+    s = stmt_of(db, n)
+    assert s["host_session_pools"] == {"macos-ci": {"slots": 2, "modules": ["toy"], "home_max_gb": 20.0}}
+    assert s["seq"] == seq + 1 and {"host_session_pools", "host_session_release"} <= statements.SIGNED_FIELDS
+    signing(db, n)
+    assert statements.statement(db, n["node_id"])["signature"]
+    # the same declaration again: no new seq
+    run_op(db, "hostsessions.pool_set", n["node_id"], params={"pool": "macos-ci", "slots": 2, "modules": ["toy"],
+                                                             "home_max_gb": 20})
+    assert stmt_of(db, n)["seq"] == seq + 1
+    run_op(db, "hostsessions.pool_remove", n["node_id"], params={"pool": "macos-ci"})
+    s = stmt_of(db, n)
+    assert s["host_session_pools"] == {} and s["seq"] == seq + 2, "{} tells the node to remove the pools it made"
+    signing(db, n)                                       # a statement with {} pools is signable
+    statements.refresh(db, [n["node_id"]])
+    assert stmt_of(db, n)["seq"] == seq + 2, "stable: no new seq"
+    refused(db, "hostsessions.pool_remove", n["node_id"], {"pool": "macos-ci"}, "unknown_pool")
+
+
+def test_a_statement_without_pools_still_signs_and_a_new_node_with_only_an_empty_declaration_gets_one(db, signing):
+    n = node(db, report(assigned=()))
+    run_op(db, "hostsessions.assign", n["node_id"], params={"module": "toy"})
+    signing(db, n)                                       # no host_session_pools field: optional for the signature
+    from oarbank.coordinator import hostsessions as H
+    m = node(db, report(assigned=()), name="mini2")
+    H.set_declared(db, m["node_id"], "x", None)          # declared, nothing in it
+    assert statements.refresh(db, [m["node_id"]]) == [m["node_id"]] and stmt_of(db, m)["host_session_pools"] == {}
+
+
+def test_pool_set_bounds_and_refusals(db, signing, monkeypatch):
+    n = node(db, report(assigned=()))
+    nid = n["node_id"]
+    refused(db, "hostsessions.pool_set", nid, {"pool": "Bad_Name", "slots": 1}, "bad_pool_name")
+    refused(db, "hostsessions.pool_set", nid, {"pool": "x" * 33, "slots": 1}, "bad_pool_name")
+    for slots in (0, 9, True, "2", None):
+        refused(db, "hostsessions.pool_set", nid, {"pool": "ci", "slots": slots}, "bad_slots")
+    refused(db, "hostsessions.pool_set", nid, {"pool": "ci", "slots": 1, "modules": ["-bad"]}, "bad_modules")
+    refused(db, "hostsessions.pool_set", nid, {"pool": "ci", "slots": 1, "home_max_gb": 0}, "bad_home_max_gb")
+    refused(db, "hostsessions.pool_set", "nowhere", {"pool": "ci", "slots": 1}, "not_found")
+    for p in ("a", "b", "c", "d"):
+        run_op(db, "hostsessions.pool_set", nid, params={"pool": p, "slots": 1})
+    refused(db, "hostsessions.pool_set", nid, {"pool": "e", "slots": 1}, "too_many_pools")
+    run_op(db, "hostsessions.pool_set", nid, params={"pool": "d", "slots": 8})      # resizing one of the four is fine
+    # a pool made on the node with another size is adopted first
+    n = beat(db, n, report(slots=3), tokens=0)
+    run_op(db, "hostsessions.pool_remove", nid, params={"pool": "a"})
+    refused(db, "hostsessions.pool_set", nid, {"pool": "macos-ci", "slots": 2}, "pool_is_local")
+    run_op(db, "hostsessions.pool_set", nid, params={"pool": "macos-ci", "slots": 3})   # same size: the node adopts it
+    # the managed policy keeps pools local
+    set_node(db, n, "host_session_pools", "local")
+    refused(db, "hostsessions.pool_set", nid, {"pool": "b", "slots": 2}, "HOST_SESSION_POOLS_FORBIDDEN")
+    refused(db, "hostsessions.release_quarantine", nid, {"pool": "b"}, "HOST_SESSION_POOLS_FORBIDDEN")
+    set_node(db, n, "host_session_pools", reset=True)
+    run_op(db, "hostsessions.pool_set", nid, params={"pool": "b", "slots": 2})
+    # without owner signing root has no key to check: refused
+    from oarbank.coordinator import config as C
+    monkeypatch.setattr(C, "RELEASE_SIGNING", False)
+    beat(db, n, report(), tokens=0)
+    for op, p in (("hostsessions.pool_set", {"pool": "b", "slots": 2}), ("hostsessions.pool_remove", {"pool": "b"}),
+                  ("hostsessions.pool_adopt", {"pool": "macos-ci"}), ("hostsessions.release_quarantine", {"pool": "b"})):
+        refused(db, op, nid, p, "HOST_SESSION_POOLS_UNSIGNED")
+
+
+def test_adopt_takes_the_local_pool_as_it_is_and_only_a_local_one(db, signing):
+    n = node(db, report(assigned=(), slots=2, modules=["toy"], home_max_gb=30, origin="local"))
+    n = beat(db, n, report(assigned=(), slots=2, modules=["toy"], home_max_gb=30, origin="local"), tokens=0)
+    refused(db, "hostsessions.pool_adopt", n["node_id"], {"pool": "other"}, "unknown_pool")
+    r = run_op(db, "hostsessions.pool_adopt", n["node_id"], params={"pool": "macos-ci"})["result"]
+    assert (r["slots"], r["modules"], r["home_max_gb"]) == (2, ["toy"], 30.0)
+    assert stmt_of(db, n)["host_session_pools"] == {"macos-ci": {"slots": 2, "modules": ["toy"], "home_max_gb": 30.0}}
+    refused(db, "hostsessions.pool_adopt", n["node_id"], {"pool": "macos-ci"}, "pool_not_local")
+    n = beat(db, n, report(assigned=(), origin="declared"), tokens=0)
+    from oarbank.coordinator import hostsessions as H
+    H.set_declared(db, n["node_id"], "macos-ci", None)
+    refused(db, "hostsessions.pool_adopt", n["node_id"], {"pool": "macos-ci"}, "pool_not_local")
+
+
+def test_release_bumps_its_pools_number_which_outlives_the_pool(db, signing):
+    n = node(db, report(assigned=(), quarantined=1))
+    refused(db, "hostsessions.release_quarantine", n["node_id"], {"pool": "nope"}, "unknown_pool")
+    r = run_op(db, "hostsessions.release_quarantine", n["node_id"], params={"pool": "macos-ci"})["result"]
+    assert r["release"] == 1 and r["quarantined"] == 1 and r["pending_signature"] == [n["node_id"]]
+    s = stmt_of(db, n)
+    assert s["host_session_release"] == {"macos-ci": 1} and "host_session_pools" not in s, "a local pool stays local"
+    run_op(db, "hostsessions.release_quarantine", n["node_id"], params={"pool": "macos-ci"})
+    assert stmt_of(db, n)["host_session_release"] == {"macos-ci": 2} and stmt_of(db, n)["seq"] == s["seq"] + 1
+    signing(db, n)
+
+
+def test_a_group_target_declares_the_pool_on_every_member_with_a_statement_each(db, signing):
+    a, b, c = node(db, report(assigned=()), "a"), node(db, report(assigned=()), "b"), node(db, report(assigned=()), "c")
+    run_op(db, "groups.create", "lab", {"name": "lab", "members": [a["node_id"], b["node_id"]]})
+    r = run_op(db, "hostsessions.pool_set", "lab", params={"pool": "ci", "slots": 2})["result"]
+    assert sorted(r["nodes"]) == sorted([a["node_id"], b["node_id"]]) and sorted(r["statements"]) == sorted(r["nodes"])
+    for x in (a, b):
+        assert stmt_of(db, x)["node_id"] == x["node_id"] and stmt_of(db, x)["host_session_pools"] == {
+            "ci": {"slots": 2, "modules": None, "home_max_gb": None}}
+    assert statements.statement(db, c["node_id"]) is None or "host_session_pools" not in stmt_of(db, c)
+    plan = ops_plan(db, "hostsessions.pool_remove", "lab", {"pool": "ci"})
+    assert len(plan["impact"]["nodes"]) == 2 and "every host session running on that node ends" in plan["impact"]["means"]
+    run_op(db, "hostsessions.pool_remove", "lab", params={"pool": "ci"})
+    assert stmt_of(db, a)["host_session_pools"] == {} == stmt_of(db, b)["host_session_pools"]
+
+
+def ops_plan(db, op, target, params):
+    from oarbank.coordinator import ops
+    return ops.execute(db, ops.OpRequest(op=op, actor="test", source="system", target=target, params=params,
+                                         reason="test", dry_run=True))["plan"]
+
+
+def declared_report(seq=None, error=None, pools=None, applied_at=None, **kw):
+    import time
+    return {**report(**kw), "declared": {"seq": seq, "applied_at": applied_at or time.time() + 5, "error": error,
+                                         "pools": pools or {}}}
+
+
+def test_each_pools_state_comes_from_the_statement_and_the_root_jobs_report(db, signing):
+    from oarbank.coordinator import hostsessions as H
+    n = node(db, report(assigned=()))
+    state = lambda: {r["name"]: (r["state"], r["error"]) for r in H.pool_rows(db, fresh(db, n))}
+    assert state() == {"macos-ci": ("local", None)}
+    run_op(db, "hostsessions.pool_set", n["node_id"], params={"pool": "ios", "slots": 2})
+    assert state()["ios"] == ("pending signature", None)
+    row = next(r for r in H.node_doc(db, fresh(db, n))["pools"] if r["name"] == "ios")
+    assert row == {"name": "ios", "origin": "declared", "declared": {"slots": 2, "modules": None, "home_max_gb": None},
+                   "actual": None, "state": "pending signature", "error": None}
+    signing(db, n)
+    seq = stmt_of(db, n)["seq"]
+    assert state()["ios"] == ("applying", None)
+    beat(db, n, declared_report(seq=seq - 1), tokens=0)
+    assert state()["ios"] == ("applying", None), "an older seq applied"
+    beat(db, n, declared_report(seq=seq, pools={"ios": {"ok": False, "error": "no free uid", "slots": 0}}), tokens=0)
+    assert state()["ios"] == ("failed", "no free uid")
+    beat(db, n, declared_report(seq=seq, pools={"ios": {"ok": False, "error": "HOST_SESSION_POOL_LOCAL: clash",
+                                                        "slots": 0}}), tokens=0)
+    assert state()["ios"] == ("failed", "HOST_SESSION_POOL_LOCAL: clash")
+    beat(db, n, declared_report(seq=None, error="HOST_SESSION_POOLS_BAD_SIGNATURE: no pinned key"), tokens=0)
+    assert state()["ios"] == ("failed", "HOST_SESSION_POOLS_BAD_SIGNATURE: no pinned key"), \
+        "the whole statement refused after it was built"
+    hs = declared_report(seq=seq, pools={"ios": {"ok": True, "error": None, "slots": 2}})
+    hs["pools"].append({"name": "ios", "slots": 2, "quarantined": 1, "network": ["none"], "origin": "declared"})
+    beat(db, n, hs, tokens=0)
+    row = next(r for r in H.node_doc(db, fresh(db, n))["pools"] if r["name"] == "ios")
+    assert row["state"] == "applied" and row["actual"]["slots"] == 2 and row["actual"]["quarantined"] == 1
+    assert H.node_doc(db, fresh(db, n))["managed"] == "coordinator"
+    withheld = lambda code: {**hs, "declared": {"seq": None, "applied_at": 1, "error": f"{code}: withheld", "pools": {}}}
+    beat(db, n, withheld("HOST_SESSION_POOLS_FORBIDDEN"), tokens=0)
+    assert state()["ios"] == ("forbidden", None) and state()["macos-ci"] == ("local", None)
+    beat(db, n, withheld("HOST_SESSION_POOLS_UNSIGNED"), tokens=0)
+    assert state()["ios"] == ("failed", "HOST_SESSION_POOLS_UNSIGNED: withheld")
+    assert H.declared_reason(H.pool_states(db, fresh(db, n))["ios"], "ios")[0] == "HOST_SESSION_POOLS_UNSIGNED"
+    assert {r["state"] for r in H.pool_rows(db, fresh(db, n))} <= {"pending signature", "applying", "applied", "failed",
+                                                                    "forbidden", "local"}
+
+
+def test_explain_names_why_a_declared_pool_is_not_there_yet(db, signing):
+    n = node(db, report(assigned=()))
+    run_op(db, "hostsessions.assign", n["node_id"], params={"module": "toy"})
+    n = beat(db, n, {**report(), "pools": []}, tokens=0)
+    assert "HOST_SESSION_POOL_MISSING" in golden_codes(db, n)
+    run_op(db, "hostsessions.pool_set", n["node_id"], params={"pool": "macos-ci", "slots": 1})
+    codes = golden_codes(db, n)
+    assert "HOST_SESSION_POOL_APPLYING" in codes and "HOST_SESSION_POOL_MISSING" not in codes
+    signing(db, n)
+    seq = stmt_of(db, n)["seq"]
+    assert "HOST_SESSION_POOL_APPLYING" in golden_codes(db, n)
+    n = beat(db, n, {**declared_report(seq=seq, pools={"macos-ci": {"ok": False, "error": "disk full", "slots": 0}}),
+                     "pools": []}, tokens=0)
+    assert "HOST_SESSION_POOL_FAILED" in golden_codes(db, n)
+    assert {"HOST_SESSION_POOL_APPLYING", "HOST_SESSION_POOL_FAILED", "HOST_SESSION_POOLS_UNSIGNED",
+            "HOST_SESSION_POOLS_FORBIDDEN"} <= {c.code for c in RC.CODES}
+    # applied: the pool is there and the job runs
+    n = beat(db, n, declared_report(seq=seq, pools={"macos-ci": {"ok": True, "error": None, "slots": 1}},
+                                    origin="declared"))
+    assert len(claim(db, n)) == 1
+
+
+def test_the_cli_runs_every_pool_subcommand_and_lists_declared_next_to_actual(db, signing, monkeypatch, capsys):
+    import argparse
+    from fastapi.testclient import TestClient
+    from oarbank.cli import main as cli
+    from oarbank.coordinator import app as coord_app
+    from helpers import admin_headers
+    n = node(db, report(assigned=()))
+    run_op(db, "hostsessions.pool_set", n["node_id"], params={"pool": "ios", "slots": 2})
+    api = TestClient(coord_app.admin_app(db), base_url="http://127.0.0.1:7401")
+    monkeypatch.setattr(cli, "api", lambda method, path, body=None, timeout=600:
+                        api.request(method, path, headers=admin_headers(db), json=body).json())
+    calls = []
+    monkeypatch.setattr(cli, "run_op", lambda op, target=None, params=None, reason=None, yes=False, **k:
+                        calls.append((op, target, params)) or {"result": {"pending_signature": [target]}})
+    p = cli.parser()
+    run = lambda *argv: cli.cmd_host_session(p.parse_args(["host-session", *argv]))
+    run("pool", "list")
+    out = capsys.readouterr().out
+    assert "pools managed on the coordinator" in out and "macos-ci" in out and "local" in out
+    assert "ios" in out and "declared 2, actual none" in out and "pending signature" in out
+    run("pool", "list", "mini", "--json")
+    assert json.loads(capsys.readouterr().out)["nodes"][0]["pools"][0]["name"] == "ios"
+    run("pool", "set", "lab", "ios", "--slots", "3", "--modules", "toy,other", "--home-max-gb", "25", "--yes")
+    assert "pending signature: oarbank node sign lab" in capsys.readouterr().out
+    run("pool", "remove", "mini", "ios", "--yes")
+    run("pool", "adopt", "mini", "macos-ci", "--yes")
+    run("pool", "release", "mini", "macos-ci")
+    run("assign", "mini", "toy", "--yes")
+    run("unassign", "mini", "toy")
+    assert calls == [("hostsessions.pool_set", "lab", {"pool": "ios", "slots": 3, "modules": ["toy", "other"],
+                                                       "home_max_gb": 25.0}),
+                     ("hostsessions.pool_remove", "mini", {"pool": "ios"}),
+                     ("hostsessions.pool_adopt", "mini", {"pool": "macos-ci"}),
+                     ("hostsessions.release_quarantine", "mini", {"pool": "macos-ci"}),
+                     ("hostsessions.assign", "mini", {"module": "toy"}), ("hostsessions.unassign", "mini", {"module": "toy"})]
+    run("list")
+    assert "ios" in capsys.readouterr().out
+    for bad in (["pool", "set", "mini", "ios"], ["pool", "remove", "mini"], ["pool", "frob", "a", "b"], ["assign", "mini"]):
+        with pytest.raises(SystemExit):
+            run(*bad)
+    from oarbank.contracts import operations, parity
+    for op in ("hostsessions.pool_set", "hostsessions.pool_remove", "hostsessions.pool_adopt",
+               "hostsessions.release_quarantine"):
+        assert all(parity.cli_exists(c) for c in operations.REGISTRY[op].cli), op

@@ -2297,6 +2297,229 @@ def _hs_unassign(db, req):
     return {"node": node["node_id"], "module": module, "removed": True, "statements": changed}
 
 
+# ------------------------------------------------------------------ declared host-session pools (host-session-pools.md, D72)
+
+def _hs_nodes(db, target) -> list[dict]:
+    """The nodes a pool operation targets: one node (id or hostname), or every member of a group (statements stay per
+    node)."""
+    n = db.one("SELECT * FROM nodes WHERE (node_id=? OR hostname=?) AND lifecycle!='retired'", (target, target))
+    if n:
+        return [n]
+    from .settings import groups, store
+    g = groups.find(db, target or "")
+    if g is None:
+        raise core.ApiError(404, "not_found", f"no node or group {target!r}")
+    labels = store.labels(db)
+    rows = [r for r in db.q("SELECT * FROM nodes WHERE lifecycle!='retired' ORDER BY hostname")
+            if groups.membership(g, r, groups.labels_of(labels, r)["all"])["member"]]
+    if not rows:
+        raise core.ApiError(409, "empty_group", f"group {g['name']} has no member nodes")
+    return rows
+
+
+def _hs_pool_name(req) -> str:
+    pool = (req.params or {}).get("pool")
+    if not isinstance(pool, str) or not pool.strip():
+        raise core.ApiError(400, "missing_pool", "params.pool: the host-session pool")
+    return pool.strip()
+
+
+def _hs_pool_snap(db, req):
+    from . import hostsessions
+    try:
+        nodes = _hs_nodes(db, req.target)
+    except core.ApiError:
+        return None
+    return {n["node_id"]: {"declared": hostsessions.declared(db, n["node_id"]),
+                           "release": hostsessions.releases(db, n["node_id"])} for n in nodes}
+
+
+def _hs_leased(db, node_id: str, pool: str) -> int:
+    from . import hostsessions
+    return core._pool_usage(db, node_id).get(hostsessions.pool_key(pool), 0)
+
+
+def _hs_then(nodes) -> str:
+    names = ", ".join(n["hostname"] for n in nodes)
+    return (f"{'each node gets' if len(nodes) > 1 else 'the node gets'} a new statement; sign it (oarbank node sign "
+            f"<node>: {names}), then root on the node applies it and reports the outcome")
+
+
+@_hs_err
+def _hs_pool_set_plan(db, req) -> list[tuple[dict, dict | None, dict]]:
+    """[(node, the pool's current declaration or None, the new one)], every refusal checked first."""
+    from . import hostsessions
+    p = req.params or {}
+    pool = _hs_pool_name(req)
+    entry = hostsessions.check_pool_entry(pool, p.get("slots"), p.get("modules"), p.get("home_max_gb"))
+    out = []
+    for n in _hs_nodes(db, req.target):
+        hostsessions.check_declare(db, n)
+        dec = hostsessions.declared(db, n["node_id"]) or {}
+        if pool not in dec and len(dec) >= hostsessions.MAX_POOLS:
+            raise core.ApiError(409, "too_many_pools", f"{n['hostname']} already has {len(dec)} declared pools "
+                                                       f"({', '.join(sorted(dec))}); at most {hostsessions.MAX_POOLS}")
+        local = hostsessions.node_pool(n, pool)
+        if local and (local.get("origin") or "local") == "local" and pool not in dec and \
+                local.get("slots") != entry["slots"]:
+            raise core.ApiError(409, "pool_is_local", f"{n['hostname']} has a pool {pool} made on the node with "
+                                                      f"{local.get('slots', 0)} slots: adopt it (oarbank host-session pool "
+                                                      f"adopt {n['hostname']} {pool}) and then resize it")
+        out.append((n, dec.get(pool), entry))
+    return out
+
+
+def _hs_pool_set_impact(db, req):
+    rows = _hs_pool_set_plan(db, req)
+    pool = _hs_pool_name(req)
+    changes = []
+    for n, before, after in rows:
+        if before == after:
+            what = "unchanged"
+        elif before is None:
+            what = f"declare {after['slots']} slots"
+        else:
+            what = f"{before['slots']} -> {after['slots']} slots"
+            leased = _hs_leased(db, n["node_id"], pool)
+            if after["slots"] < before["slots"] and leased:
+                what += f" ({leased} leased now: the slots root drains are killed and cleaned first)"
+        changes.append(f"{n['hostname']}: {what}")
+    e = rows[0][2]
+    return {"pool": pool, "slots": e["slots"], "modules": e["modules"] or "any assigned module",
+            "home_max_gb": e["home_max_gb"] if e["home_max_gb"] is not None else "the node's default",
+            "nodes": changes,
+            "means": "Root on each node makes or resizes the pool's hidden, passwordless, shell-less local accounts "
+                     "(obhs-<pool>-<n>) once it verifies the owner's signature on the node statement. Applying a change "
+                     "restarts the node's host-session helper: every host session running on that node ends and its "
+                     "attempt is requeued (host_session_unavailable), in every pool.",
+            "then": _hs_then([n for n, b, a in rows if b != a] or [r[0] for r in rows])}
+
+
+@handler("hostsessions.pool_set", target_type="node", impact=_hs_pool_set_impact, snapshot=_hs_pool_snap)
+def _hs_pool_set(db, req):
+    """Declare a host-session pool on a node or every node of a group, or resize or update it: the node statement gets
+    it (host_session_pools) with a rising seq; root applies it once the owner signed it."""
+    from . import hostsessions, statements
+    pool = _hs_pool_name(req)
+    rows = _hs_pool_set_plan(db, req)
+    for n, before, after in rows:
+        if before != after:
+            hostsessions.set_declared(db, n["node_id"], pool, after)
+    changed = statements.refresh(db, [n["node_id"] for n, _, _ in rows])
+    e = rows[0][2]
+    db.event("host_session_pool_declared", actor=req.actor, reason=f"pool {pool}: {e['slots']} slots on "
+             f"{', '.join(n['hostname'] for n, _, _ in rows)}; new statements for {', '.join(changed) or 'none'}")
+    return {"pool": pool, **e, "nodes": [n["node_id"] for n, _, _ in rows], "statements": changed,
+            "pending_signature": changed}
+
+
+@_hs_err
+def _hs_pool_remove_plan(db, req) -> list[dict]:
+    from . import hostsessions
+    pool = _hs_pool_name(req)
+    nodes = _hs_nodes(db, req.target)
+    for n in nodes:
+        hostsessions.check_declare(db, n)
+    mine = [n for n in nodes if pool in (hostsessions.declared(db, n["node_id"]) or {})]
+    if not mine:
+        raise core.ApiError(404, "unknown_pool", f"no declared pool {pool} on {req.target} (a pool made on the node is "
+                                                 "removed there: sudo oarbank-node host-session-pool remove)")
+    return mine
+
+
+def _hs_pool_remove_impact(db, req):
+    pool = _hs_pool_name(req)
+    nodes = _hs_pool_remove_plan(db, req)
+    lines = []
+    for n in nodes:
+        leased = _hs_leased(db, n["node_id"], pool)
+        lines.append(f"{n['hostname']}: remove pool {pool}" + (f" ({leased} slots leased now: their jobs are killed "
+                                                               "and requeued)" if leased else ""))
+    return {"pool": pool, "nodes": lines,
+            "means": "Root on each node kills what runs in the pool's accounts, wipes their homes and deletes the "
+                     "accounts; jobs that need the pool there wait (HOST_SESSION_POOL_MISSING). Applying it restarts the "
+                     "node's host-session helper: every host session running on that node ends and its attempt is "
+                     "requeued (host_session_unavailable), in every pool.",
+            "then": _hs_then(nodes)}
+
+
+@handler("hostsessions.pool_remove", target_type="node", impact=_hs_pool_remove_impact, snapshot=_hs_pool_snap)
+def _hs_pool_remove(db, req):
+    """Take a declared pool off a node or every node of a group that declares it."""
+    from . import hostsessions, statements
+    pool = _hs_pool_name(req)
+    nodes = _hs_pool_remove_plan(db, req)
+    for n in nodes:
+        hostsessions.set_declared(db, n["node_id"], pool, None)
+    changed = statements.refresh(db, [n["node_id"] for n in nodes])
+    db.event("host_session_pool_removed", actor=req.actor, reason=f"pool {pool} on "
+             f"{', '.join(n['hostname'] for n in nodes)}; new statements for {', '.join(changed) or 'none'}")
+    return {"pool": pool, "nodes": [n["node_id"] for n in nodes], "statements": changed, "pending_signature": changed}
+
+
+@_hs_err
+def _hs_pool_adopt_plan(db, req) -> tuple[dict, dict]:
+    from . import hostsessions
+    pool = _hs_pool_name(req)
+    n = _node(db, req.target)
+    hostsessions.check_declare(db, n)
+    p = hostsessions.node_pool(n, pool)
+    if p is None:
+        raise core.ApiError(404, "unknown_pool", f"{n['hostname']} reports no pool {pool}")
+    dec = hostsessions.declared(db, n["node_id"]) or {}
+    if (p.get("origin") or "local") != "local" or pool in dec:
+        raise core.ApiError(409, "pool_not_local", f"pool {pool} on {n['hostname']} is declared already "
+                                                   "(oarbank host-session pool set to change it)")
+    if len(dec) >= hostsessions.MAX_POOLS:
+        raise core.ApiError(409, "too_many_pools", f"{n['hostname']} already has {len(dec)} declared pools; at most "
+                                                   f"{hostsessions.MAX_POOLS}")
+    slots = p.get("slots")
+    if isinstance(slots, int) and slots > hostsessions.MAX_SLOTS:
+        raise core.ApiError(409, "bad_slots", f"pool {pool} has {slots} slots, more than the {hostsessions.MAX_SLOTS} a "
+                                              "declared pool may have: shrink it on the node first")
+    entry = hostsessions.check_pool_entry(pool, slots, p.get("modules") or None, p.get("home_max_gb"))
+    return n, entry
+
+
+def _hs_pool_adopt_impact(db, req):
+    n, entry = _hs_pool_adopt_plan(db, req)
+    return {"node": f"{n['hostname']} ({n['node_id']})", "pool": _hs_pool_name(req), "slots": entry["slots"],
+            "modules": entry["modules"] or "any assigned module", "home_max_gb": entry["home_max_gb"],
+            "means": "The pool made on the node becomes declared with its current size: root marks it declared and "
+                     "leaves its accounts as they are; from then on it changes only from the coordinator.",
+            "then": _hs_then([n])}
+
+
+@handler("hostsessions.pool_adopt", target_type="node", impact=_hs_pool_adopt_impact, snapshot=_hs_pool_snap)
+def _hs_pool_adopt(db, req):
+    """Declare a pool the node made locally with its current slots, modules and home limit."""
+    from . import hostsessions, statements
+    n, entry = _hs_pool_adopt_plan(db, req)
+    pool = _hs_pool_name(req)
+    hostsessions.set_declared(db, n["node_id"], pool, entry)
+    changed = statements.refresh(db, [n["node_id"]])
+    db.event("host_session_pool_adopted", actor=req.actor, node_id=n["node_id"], reason=f"pool {pool}, "
+             f"{entry['slots']} slots")
+    return {"node": n["node_id"], "pool": pool, **entry, "statements": changed, "pending_signature": changed}
+
+
+@handler("hostsessions.release_quarantine", target_type="node", snapshot=_hs_pool_snap)
+@_hs_err
+def _hs_release(db, req):
+    """Ask root on the node to clean a pool's quarantined slots once (host_session_release: that pool's number rises)."""
+    from . import hostsessions, statements
+    pool = _hs_pool_name(req)
+    n = _node(db, req.target)
+    hostsessions.check_declare(db, n)
+    if hostsessions.node_pool(n, pool) is None and pool not in (hostsessions.declared(db, n["node_id"]) or {}):
+        raise core.ApiError(404, "unknown_pool", f"{n['hostname']} has no pool {pool}")
+    k = hostsessions.bump_release(db, n["node_id"], pool)
+    changed = statements.refresh(db, [n["node_id"]])
+    db.event("host_session_release_requested", actor=req.actor, node_id=n["node_id"], reason=f"pool {pool}, release {k}")
+    return {"node": n["node_id"], "pool": pool, "release": k, "quarantined": (hostsessions.node_pool(n, pool) or {})
+            .get("quarantined", 0), "statements": changed, "pending_signature": changed}
+
+
 # ------------------------------------------------------------------ inbound listeners (docs/design/inbound-listeners.md)
 
 def _listener_req(db, req) -> tuple[dict, str, dict]:

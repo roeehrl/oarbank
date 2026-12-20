@@ -1,6 +1,6 @@
-# Host-session pools from the coordinator (2.13, proposed)
+# Host-session pools from the coordinator (2.13)
 
-Status: **proposed for 2.13**, not built. Extends [host-sessions.md](host-sessions.md) (D64–D69). Decision **D72**
+Status: **2.13**; the coordinator's side (operations, statement fields, states, explain, CLI) is built. Extends [host-sessions.md](host-sessions.md) (D64–D69). Decision **D72**
 below.
 
 ## The problem
@@ -72,18 +72,48 @@ adds no power that key did not have.
 
 ## The coordinator
 
-- Operations: `hostsessions.pool_set` (T2: create or resize), `hostsessions.pool_remove` (T2, typed confirmation
-  when slots are leased), `hostsessions.release_quarantine` (T1). Each rebuilds the node statement with a rising seq,
-  which the owner signs as today (`oarbank node sign <node>`); the console asks for the signature in the same flow.
-- CLI: `oarbank host-session pool set <node|group> <pool> --slots N [--modules m1,m2] [--home-max-gb G]`,
-  `pool remove <node|group> <pool>`, `pool release <node> <pool>`, and `pool list` showing declared next to actual
-  (`declared 2, actual 1, pending signature` / `applied seq 14` / `failed: <error>`).
-- A group target declares the pool on every member; the statement stays per node (paths and accounts are per node).
-- Console: the node page's Host sessions card gets Add pool, Resize, Remove and Release quarantine; a pool whose
-  declared and actual state differ shows why (unsigned, applying, refused by policy, failed with the root job's
-  error).
-- Reason codes: `HOST_SESSION_POOLS_UNSIGNED`, `HOST_SESSION_POOLS_FORBIDDEN` (managed policy), `HOST_SESSION_POOL_APPLYING`,
-  `HOST_SESSION_POOL_FAILED`.
+- **Storage.** `hostsessions.py` keeps the owner's declarations per node (state `host_session_pools`: `{node_id: {pool:
+  {slots, modules, home_max_gb}}}`) and the release counters (`host_session_release`: `{node_id: {pool: n}}`, kept
+  after a pool goes so a re-made pool never reuses a number). `statements.content` puts `host_session_pools` in the
+  node statement once the node has any declaration (`{}` after the last pool is removed: the node removes the pools it
+  made) and `host_session_release` once a release was asked; both are optional signed fields (`SIGNED_FIELDS`).
+- **Operations** (registry `contracts/operations.py`, handlers `ops.py`; each rebuilds the statement with a rising seq,
+  which the owner signs with `oarbank node sign <node>` / `nodes.sign_statement`; the result's `pending_signature`
+  lists the nodes whose statement waits):
+  - `hostsessions.pool_set` (T2): target a node or a group (every member; statements stay per node), params `pool`
+    (the manifest's pool-name rule, `^[a-z][a-z0-9-]{0,31}$`), `slots` (1–8), `modules` (list or null: any assigned
+    module), `home_max_gb` (number or null: the node's default). At most 4 declared pools a node. A pool made on the
+    node with another slot count is refused (`pool_is_local`: adopt it first); one with the same count is adopted by
+    the node.
+  - `hostsessions.pool_remove` (T2): node or group, param `pool`; refused (`unknown_pool`) where nothing declares it.
+    The preview names leased slots (their jobs are killed and requeued).
+  - `hostsessions.pool_adopt` (T2): node, param `pool`; a pool the node reports with `origin: "local"` becomes declared
+    with its current slots, modules and home limit (`pool_not_local` for a declared one, `unknown_pool` for none).
+  - `hostsessions.release_quarantine` (T1): node, param `pool` (reported or declared); bumps that pool's number.
+  - Every one refuses `HOST_SESSION_POOLS_UNSIGNED` in a fleet without owner signing and
+    `HOST_SESSION_POOLS_FORBIDDEN` on a node that keeps pools local.
+- **Setting** `host_session_pools` (Network section, advanced): `declared` (default) or `local`, wire `policy`, managed
+  and tighten-only towards `local`, so a machine's managed policy (MDM profile, ADMX) can keep its pools local.
+- **States.** The agent reports `host_session.pools[].origin` (`local` | `declared`; missing: local) and, once the root
+  job ran, `host_session.declared = {seq, applied_at, error, pools: {<pool>: {ok, error, slots}}}`; when it withholds
+  the request it sets `error` to `HOST_SESSION_POOLS_FORBIDDEN: …` or `HOST_SESSION_POOLS_UNSIGNED: …` and `seq` to
+  null. `hostsessions.pool_rows` gives each pool `{name, origin, declared, actual, state, error}`, `state` one of
+  `local` (made on the node, not declared), `pending signature` (the statement that declares it is unsigned),
+  `applying` (signed, `declared.seq` below its seq), `applied`, `failed` (the pool's or the statement's error, or
+  `HOST_SESSION_POOLS_UNSIGNED: …`), `forbidden` (the setting is `local` or the agent withheld it for that).
+- **API.** The operations through `POST /api/v1/ops/<op>` (console: `POST /do/<op>`). `GET /api/v1/host-sessions[?node=]`
+  returns `{signing, nodes: [{node_id, hostname, enabled, report, summary, managed: "node"|"coordinator",
+  pools_forbidden, releases, pools: [pool rows], assignments}]}`; the console's node card reads the same
+  `hostsessions.node_doc`.
+- **CLI.** `oarbank host-session pool set <node|group> <pool> --slots N [--modules m1,m2] [--home-max-gb G]`,
+  `pool remove <node|group> <pool>`, `pool adopt <node> <pool>`, `pool release <node> <pool>`, `pool list [<node>]`
+  (`declared 2, actual 1` and the state per pool; `--json` for the document). `--reason`, `--yes`, `--json` as
+  elsewhere; T2 previews and asks.
+- **Explain.** When a job needs `host_session:<pool>` on a node that lacks the pool and the owner declared it, placement
+  says why instead of `HOST_SESSION_POOL_MISSING`: `HOST_SESSION_POOL_APPLYING` (pending signature or applying),
+  `HOST_SESSION_POOL_FAILED` (with the error), `HOST_SESSION_POOLS_FORBIDDEN` or `HOST_SESSION_POOLS_UNSIGNED`.
+- Console: the node page's Host sessions card gets Add pool, Resize, Remove, Adopt and Release quarantine, and shows
+  each pool's state and error.
 
 ## Other platforms
 

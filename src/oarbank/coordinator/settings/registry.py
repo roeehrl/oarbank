@@ -326,6 +326,13 @@ SETTINGS = (
             "Off: no module runs commands as a host-session account on this computer; running sessions end at once and "
             "their accounts are cleaned (a machine's managed policy can forbid host sessions).", {"type": "boolean"},
             default=True, wire="policy", section="network", tighten="lower", managed=True),
+    Setting("host_session_pools", "Host-session pools",
+            "declared: root on this computer applies the host-session pools the owner declares in the signed node "
+            "statement (docs/design/host-session-pools.md); local: pools are made only on the machine (oarbank-node "
+            "host-session-pool create), and declarations are refused with HOST_SESSION_POOLS_FORBIDDEN. A machine's "
+            "managed policy can force local.", {"type": "string", "enum": ["declared", "local"]}, default="declared",
+            wire="policy", section="network", order=("declared", "local"), tighten="higher", managed=True,
+            advanced=True),
     Setting("open_network", "Open container networking",
             "Off: no container (and no host session) on this computer gets open network, whatever its module's approved "
             "`open` grant (a machine's managed policy can force it off); their requests are refused with network_disabled "

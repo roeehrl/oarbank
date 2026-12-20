@@ -1061,7 +1061,7 @@ def runner_ready(node: dict, module: str) -> bool:
 def node_view_for_claim(db: DB, node: dict, offered: set, ready: set, free_cpu: float, free_mem: float,
                         body: dict) -> predicates.NodeView:
     """Every node-level fact claim() decides on (read inside its transaction). explain builds the same."""
-    from . import containers, modsandbox, modsecrets
+    from . import containers, hostsessions, modsandbox, modsecrets
     nid = node["node_id"]
     excluded = modsandbox.node_exclusions(db, node, set(offered))
     # a module excluded only for some of its stages (predicates.SPARED) stays offered: the module check decides per job
@@ -1110,6 +1110,7 @@ def node_view_for_claim(db: DB, node: dict, offered: set, ready: set, free_cpu: 
         failed_here={r["job_id"] for r in db.q("SELECT DISTINCT job_id FROM attempts WHERE node_id=? AND state='failed'", (nid,))},
         pool_jobs_only=bool(body.get("pool_jobs_only")),
         open_network_off=_open_network_off(db, node),
+        host_session_pools=lambda: hostsessions.pool_states(db, node),
         gpu_cap=None if body.get("gpu_jobs") is None else int(body["gpu_jobs"]), gpu_use=_gpu_usage(db, nid, node.get("platform")),
         paused=frozenset(str(s) for s in body.get("paused") or ()), paused_by=body.get("paused_by"),
         # D71: the agent's full speed (an agent that does not say is never at full speed), the live attempts of each
