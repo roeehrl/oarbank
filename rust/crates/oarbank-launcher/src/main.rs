@@ -468,18 +468,30 @@ fn service(home: &Home, rest: &[String]) -> Result<()> {
     svc::service(home, rest)
 }
 
-fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut home: Option<PathBuf> = std::env::var_os("OARBANK_AGENT_HOME").map(PathBuf::from);
-    let mut rest = vec![];
+/// The launcher's own `--home <agent home>` and the command with its arguments. The host-session subcommands take
+/// their own flags, `host-session-wipe --home <account home>` among them: from one of those on, every argument is the
+/// subcommand's, so its `--home` reaches it instead of being taken for the agent home.
+fn split_args(args: Vec<String>, mut home: Option<PathBuf>) -> (Option<PathBuf>, Vec<String>) {
+    let mut rest: Vec<String> = vec![];
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
+        if rest.is_empty() && a.starts_with("host-session-") {
+            rest.push(a);
+            rest.extend(it);
+            break;
+        }
         if a == "--home" {
             home = it.next().map(PathBuf::from);
         } else {
             rest.push(a);
         }
     }
+    (home, rest)
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (home, rest) = split_args(args, std::env::var_os("OARBANK_AGENT_HOME").map(PathBuf::from));
     // `oarbank-node`: the launcher under its second name; its commands also work as `oarbank-launcher join` etc.
     let invoked = std::env::args().next().map(|a| Path::new(&a).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()).unwrap_or_default();
     if invoked == "oarbank-node" && rest.is_empty() {
@@ -546,6 +558,32 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn s(a: &[&str]) -> Vec<String> {
+        a.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn host_session_subcommands_keep_their_own_home() {
+        // the helper's wipe: its --home is the account's home, not the agent's
+        let (home, rest) = split_args(s(&["host-session-wipe", "--home", "/Users/obhs-ci-1", "--shared", "yes", "--as", "600"]), None);
+        assert_eq!(home, None);
+        assert_eq!(rest, s(&["host-session-wipe", "--home", "/Users/obhs-ci-1", "--shared", "yes", "--as", "600"]));
+        // a launcher --home before the subcommand is still the agent home
+        let (home, rest) = split_args(s(&["--home", "/agent", "host-session-wipe", "--home", "/Users/a"]), None);
+        assert_eq!(home, Some(PathBuf::from("/agent")));
+        assert_eq!(rest, s(&["host-session-wipe", "--home", "/Users/a"]));
+    }
+
+    #[test]
+    fn other_commands_take_home_anywhere() {
+        let (home, rest) = split_args(s(&["join", "--home", "/agent", "CODE"]), Some(PathBuf::from("/env")));
+        assert_eq!(home, Some(PathBuf::from("/agent")));
+        assert_eq!(rest, s(&["join", "CODE"]));
+        let (home, rest) = split_args(s(&["status"]), Some(PathBuf::from("/env")));
+        assert_eq!(home, Some(PathBuf::from("/env")));
+        assert_eq!(rest, s(&["status"]));
+    }
 
     fn agent(version: &str) -> Vec<u8> {
         [&b"\x7fELF...."[..], format!("oarbank-agent-version:{version}\0").as_bytes(), b"rest"].concat()

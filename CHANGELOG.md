@@ -4,6 +4,24 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## 2.12.2 (2026-12-20)
+
+A fix release for 2.12. Module SDK: **oarbank-sdk 1.9.0**, unchanged. Coming from 2.11, read the
+[2.12.0](#2120-2026-12-11) section as well.
+
+### Fixed
+
+- **A host session's account is wiped between leases.** The launcher took every `--home` on its command line for the
+  agent's home, including the account home the root helper passes to `host-session-wipe`, so the wipe stopped at
+  "--home is required" and a new pool's slots went to quarantine at their first clean (the helper's retries failed
+  the same way). From a `host-session-*` subcommand on, every argument is now the subcommand's own. A slot already
+  quarantined by this is cleaned by the helper's next retry, within 5 minutes of the new agent starting.
+
+### Changed
+
+- **`scripts/package-macos.sh` signs as Codonic Dev LLC (`J9WSQUD2PU`) by default**, the signer of the published
+  packages since 2.12; `OARBANK_TEAM_ID` still overrides it.
+
 ## 2.12.1 (2026-12-15)
 
 A fix release for 2.12.0. Module SDK: **oarbank-sdk 1.9.0**, unchanged. Coming from 2.11, read the
