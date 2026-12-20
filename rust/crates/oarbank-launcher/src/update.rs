@@ -318,6 +318,15 @@ impl Installer for OsInstaller {
     }
 }
 
+/// The runner's spool: the agent's account owns it and could put a link anywhere in it, so on Unix root changes its
+/// files only through descriptors, never following a link (rootfs.rs).
+fn spool(agent_home: &Path, state: &Path) -> Spool {
+    let s = Spool::new(agent_home, state);
+    #[cfg(unix)]
+    let s = s.with_fs(fleet::SpoolFs { replace: crate::rootfs::spool_replace, remove: crate::rootfs::spool_remove });
+    s
+}
+
 /// The state directory: root's, traversable (its `available` marker is the one file others may read).
 fn ensure_state(state: &Path) -> Result<()> {
     std::fs::create_dir_all(state.join("logs"))?;
@@ -407,7 +416,7 @@ pub fn update_run(opts: &[String]) -> Result<i32> {
     let format = if explicit_prefix.is_some() { "tar".to_string() } else { detect_format() };
     let installer = OsInstaller { home: Home(agent_home.clone()), prefix: explicit_prefix.unwrap_or_else(default_prefix),
                                   logs: state.join("logs"), format };
-    let mut runner = Runner::new(Spool::new(&agent_home, &state), installer, SystemClock);
+    let mut runner = Runner::new(spool(&agent_home, &state), installer, SystemClock);
     runner.probation_s = probation_s;
     loop {
         match runner.run_once() {

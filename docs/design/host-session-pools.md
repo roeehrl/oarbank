@@ -85,7 +85,10 @@ adds no power that key did not have.
   `--dry-run`).
 - **No root writes in the agent's home.** The agent's account owns its home and could replace any path in it with a
   link, so root (the job, the postinstall, `service install`) never creates, chowns or chmods anything there. The agent
-  makes `<agent home>/host-sessions/` itself on its first write. launchd may not watch a file whose directory does not
+  makes `<agent home>/host-sessions/` itself on its first write. (`oarbank-node join` at system scope hands the home
+  and the status directory to the account, and root's update runner writes the agent's versions and spool files there,
+  but never by path: no link is followed, files are created new, and a file of someone else's with other hard links is
+  never handed over; launcher `rootfs.rs`.) launchd may not watch a file whose directory does not
   exist yet, so the job also runs every 5 minutes (`StartInterval`) and at load; a run with nothing new costs a few
   reads.
 - **Request.** `<agent home>/host-sessions/request.json`, `{"format": 1, "statement": "<signed text>", "signature":
