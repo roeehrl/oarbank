@@ -110,13 +110,16 @@ fi
 
 upgraded=
 if [ -f "/Library/LaunchDaemons/$LABEL.plist" ]; then
-    # the package's agent becomes current before the service restarts on it, owned by the node's account like the rest
-    # of its home
+    acct=$(/usr/bin/plutil -extract UserName raw -o - "/Library/LaunchDaemons/$LABEL.plist" 2>/dev/null)
+    [ -n "$acct" ] || acct=_oarbank
+    # the package's agent becomes current before the service restarts on it. The node's account owns its home and could
+    # swap any path in it for a link, so root never writes or chowns there: the install runs as that account, which
+    # makes the files its own
     home="$SUPPORT/agent"
     if [ -e "$home/current" ] || [ -L "$home/current" ]; then
-        if "$BIN/oarbank-launcher" --home "$home" install "$BIN/oarbank-agent" >/dev/null 2>&1; then
-            /usr/sbin/chown -R _oarbank:_oarbank "$home/versions" 2>/dev/null
-            /usr/sbin/chown -h _oarbank:_oarbank "$home/current" 2>/dev/null
+        if [ "$acct" = root ]; then as_acct=; else as_acct="/usr/bin/sudo -u $acct"; fi
+        if $as_acct "$BIN/oarbank-launcher" --home "$home" install "$BIN/oarbank-agent" >/dev/null 2>&1; then
+            :
         else
             echo "Oarbank: the package's agent could not be made current; the service keeps the agent it had"
         fi
@@ -124,8 +127,6 @@ if [ -f "/Library/LaunchDaemons/$LABEL.plist" ]; then
     # the session helpers' socket directory, the service account's and everyone's to enter (svc_launchd.rs): only the
     # first install made it, and a node without it served no helper, so rules missed the people's processes. Made
     # before the service restarts; `service refresh` makes it too
-    acct=$(/usr/bin/plutil -extract UserName raw -o - "/Library/LaunchDaemons/$LABEL.plist" 2>/dev/null)
-    [ -n "$acct" ] || acct=_oarbank
     /bin/mkdir -p "$SUPPORT/run"
     /usr/sbin/chown "$acct:$acct" "$SUPPORT/run" 2>/dev/null || /usr/sbin/chown "$acct" "$SUPPORT/run" 2>/dev/null
     /bin/chmod 755 "$SUPPORT/run"

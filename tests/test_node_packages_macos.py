@@ -224,6 +224,10 @@ def test_an_upgrade_renders_the_service_again_and_restarts_it_in_either_scope(tm
     # the package is the unit (D57): its agent is made current before the service restarts on it
     install = f"oarbank-launcher --home {mac.support}/agent install {mac.root}/Library/Oarbank/bin/oarbank-agent HOME="
     assert install in calls and calls.index(install) < calls.index("service refresh --system")
+    # as the node's account, which owns that home and could swap a path in it for a link: root writes and chowns
+    # nothing there
+    assert calls.index("sudo -u _oarbank") < calls.index(install)
+    assert not [c for c in calls.splitlines() if c.startswith("chown") and f"{mac.support}/agent" in c], calls
     assert "kickstart -k system/dev.codonic.oarbank.agent\n" not in calls
     assert "launchctl kickstart -k gui/501/dev.codonic.oarbank.agent.session" in calls
     assert out.stdout.splitlines() == ["Oarbank: upgraded; the service restarted on the new launcher"]

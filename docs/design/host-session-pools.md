@@ -162,8 +162,11 @@ adds no power that key did not have.
   the agent home D/agent, the trust D/update/trust.json (which must be the test account's and not writable by others),
   the policy D/policy.json; a slot is the test's own account with its home under D/homes, and the test runs its own
   helper.
-- **Not decided here.** Where root's owner keys are first pinned from (D57: trust on first use from the agent's
-  `agent.json` at install or join), and a deleted slot's uid being reused by a later account.
+- **Known limits, accepted for 2.13.** Root learns the owner keys it trusts from the agent's `agent.json` at install or
+  join (D57, trust on first use), so on a Mac whose update trust is not pinned yet, a compromised agent account could
+  have root pin a key of its own and then sign declarations itself. A Mac whose trust is pinned is not affected. This
+  is the update design's rule and applies to agent updates the same way; 2.13 does not tighten it. And a deleted
+  slot's uid is reused by a later account, which then owns any file the old one left outside its home.
 
 ## The coordinator
 
