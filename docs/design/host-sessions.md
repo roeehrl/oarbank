@@ -120,7 +120,16 @@ else is confined.
   0700 the agent's) and any file with more than one hard link (a link could name a file outside the directory); and, per
   run, `share` entries `data:<path>` inside the module's data directory (the container broker's mount rules: a
   PortablePath, no symlink out, created when missing) so caches such as git mirrors, rustup, cargo and npm persist
-  across jobs. The environment is exactly what the runner passes in `env` plus `HOME`, `USER`, `LOGNAME`, `TMPDIR` (the
+  across jobs. **Reaching the shared directories (2.13.4):** the agent's home is 0700 its account's, so the grants above
+  were not enough on a real install: the session's account, started in its work directory, could not name it (`getcwd`
+  failed, `$PWD` was empty) and could not reach a shared data directory at all. For the lease, the account gets the
+  right to pass through (`search` only: no listing, not inherited) the home and each directory between it and a share
+  (`work`; `modules-data` and the module's data directory), removed with the share. Passing through reaches whatever
+  in those directories is open to others, so the agent keeps `cache`, every job's work directory and every module's
+  data directory owner-only (at start and before each lease), and the helper refuses a lease, naming the entry, while
+  anything in the home, `work` or `modules-data` other than `versions` (the installed binaries) has a group or other
+  permission bit. A module's own data directory is not looked into: its session may read what the module left open
+  there. The environment is exactly what the runner passes in `env` plus `HOME`, `USER`, `LOGNAME`, `TMPDIR` (the
   account's own), a default `PATH` and `LANG`; never the runner's environment or a secrets file. The home is bounded:
   the helper measures it every 30 s and ends the run when it exceeds the pool's `home_max_gb` (default 50), and it is
   wiped after every attempt. APFS has no per-user quotas; a per-slot APFS volume with `-quota` as the home is the hard
