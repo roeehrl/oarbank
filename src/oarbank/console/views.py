@@ -310,7 +310,36 @@ def host_sessions_card(r, n: dict, nv: dict, manifest_for) -> dict:
             pool = hostsessions.pool_of(p)
             if pool:
                 in_use[pool] = in_use.get(pool, 0) + int(k)
-    return {**doc, "choices": choices, "in_use": in_use}
+    return {**doc, "choices": choices, "in_use": in_use, "pool_rows": pool_rows(doc, in_use),
+            "pools_managed": isinstance(doc.get("pools"), list)}
+
+
+POOL_STATES = ("pending signature", "applying", "applied", "failed", "forbidden", "local")
+
+
+def pool_rows(doc: dict, in_use: dict) -> list[dict]:
+    """The Host sessions card's pool rows (docs/design/host-session-pools.md): the coordinator's `pools` (declared next to
+    actual, origin and state), read defensively. A document without them (older data) is shown from the node's report as
+    before: each reported pool as made on the Mac."""
+    out = []
+    pools = doc.get("pools")
+    if not isinstance(pools, list):
+        pools = [{"name": p.get("name"), "origin": "local", "declared": None, "actual": p, "state": "local", "error": None}
+                 for p in (doc.get("report") or {}).get("pools") or [] if isinstance(p, dict)]
+    for p in pools:
+        if not isinstance(p, dict) or not p.get("name"):
+            continue
+        declared = p.get("declared") if isinstance(p.get("declared"), dict) else None
+        actual = p.get("actual") if isinstance(p.get("actual"), dict) else None
+        origin = "declared" if p.get("origin") == "declared" else "local"
+        state = p.get("state") if p.get("state") in POOL_STATES else ("local" if origin == "local" else "applying")
+        out.append({"name": p["name"], "origin": origin, "declared": declared, "actual": actual, "state": state,
+                    "error": p.get("error"), "in_use": in_use.get(p["name"], 0),
+                    "quarantined": int((actual or {}).get("quarantined") or 0),
+                    "network": (actual or {}).get("network") or [],
+                    "modules": (actual or declared or {}).get("modules") or [],
+                    "home_max_gb": (declared or actual or {}).get("home_max_gb")})
+    return out
 
 
 def listener_conditions(n: dict) -> list[dict]:
@@ -378,7 +407,10 @@ REMEDY_FORMS = {"settings.apply": ("/nodes/{node}/settings#caps", "/settings#nod
                 "modules.enable_canary": ("/modules", "/modules"), "secrets.set": ("/modules/{module}/secrets", "/modules"),
                 "tools.detect": ("/nodes/{node}#tools", "/"),
                 "listeners.configure": ("/nodes/{node}#network", "/"), "listeners.probe": ("/nodes/{node}#network", "/"),
-                "hostsessions.assign": ("/nodes/{node}#host-sessions", "/"), "network.resume_open": ("/nodes/{node}#network", "/"),
+                "hostsessions.assign": ("/nodes/{node}#host-sessions", "/"),
+                "hostsessions.pool_set": ("/nodes/{node}#host-sessions", "/"), "hostsessions.pool_remove": ("/nodes/{node}#host-sessions", "/"),
+                "hostsessions.pool_adopt": ("/nodes/{node}#host-sessions", "/"),
+                "hostsessions.release_quarantine": ("/nodes/{node}#host-sessions", "/"), "network.resume_open": ("/nodes/{node}#network", "/"),
                 "tools.define": ("/settings#tools", "/settings"),
                 "settings.folders.update": ("/settings", "/settings"),
                 "agent.promote": ("/agent", "/agent"), "modules.install": ("/modules", "/modules"),
