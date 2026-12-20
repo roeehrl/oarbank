@@ -229,7 +229,8 @@ def test_pools_declared_on_the_coordinator_are_made_resized_released_adopted_and
             assert json.loads(req3["statement"])["host_session_release"] == {"e2e": 1}
             code, res, log = node.reconcile()
             assert code == 0 and res["seq"] == s3, log
-            assert node.journal()["nodes"][nid]["release"] == {"e2e": 1}
+            j = node.journal()
+            assert j["node_id"] == nid and j["release"] == {"e2e": 1}, j        # root pinned this node at its first statement
             wait(lambda: actual(c, nid, "e2e").get("quarantined") == 0, timeout=60)
             assert broken.is_dir(), "the release cleaned the slot again: its home is back"
             wait(lambda: state(c, nid, "e2e") == ("applied", None), timeout=60)
@@ -268,8 +269,8 @@ def test_pools_declared_on_the_coordinator_are_made_resized_released_adopted_and
             refused(c, "hostsessions.pool_set", nid, {"pool": "legacy", "slots": 2}, "pool_is_local")
             t3(c, "hostsessions.pool_adopt", target=nid, params={"pool": "legacy"})
             entry = json.loads(stmt(c, nid)["statement"])["host_session_pools"]["legacy"]
-            # (pools-coord-fixes adds "adopt": true to an adopting entry: compared without it)
-            assert {k: v for k, v in entry.items() if k != "adopt"} == {"slots": 1, "modules": None, "home_max_gb": 1.0}, entry
+            # adoption is explicit: the entry carries the flag, which root requires to take over a pool made by hand
+            assert entry == {"slots": 1, "modules": None, "home_max_gb": 1.0, "adopt": True}, entry
             s4 = sign(c, nid, key)
             handed(node, s4)
             before = next(p for p in node.registry()["pools"] if p["name"] == "legacy")["slots"]
