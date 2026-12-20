@@ -25,6 +25,8 @@ struct Machine {
     crash_at: BTreeSet<usize>,
     checkpoints: usize,
     agent_spool: PathBuf,
+    /// the fleet the agent's own pin names (its agent.json)
+    agent_fleet: Option<String>,
 }
 
 type M = Rc<RefCell<Machine>>;
@@ -65,6 +67,9 @@ impl Installer for FakeInstaller {
     fn point_back(&mut self, previous: &str) -> Result<(), String> {
         self.0.borrow_mut().pointed = previous.to_string();
         Ok(())
+    }
+    fn agent_fleet(&self) -> Option<String> {
+        self.0.borrow().agent_fleet.clone()
     }
 }
 
@@ -146,7 +151,8 @@ impl World {
         let m = Rc::new(RefCell::new(Machine {
             now: 1_000_000.0, pointed: "versions/1.0.0".into(), installed: Some("1.0.0".into()), installs: vec![], script: VecDeque::new(),
             point_fails: false, native_fails: false, healthy: BTreeSet::new(), confirm_after: 5.0, seen: HashMap::new(),
-            confirmations: vec![], crash_at: BTreeSet::new(), checkpoints: 0, agent_spool: home.join("updates") }));
+            confirmations: vec![], crash_at: BTreeSet::new(), checkpoints: 0, agent_spool: home.join("updates"),
+            agent_fleet: None }));
         let owner = signed.then(|| key(7));
         let w = World { _tmp: tmp, home, state, m, format, owner };
         let trust = match &w.owner {
@@ -340,6 +346,19 @@ fn every_refusal_installs_nothing() {
     let stmt = req["signature"]["statement"].as_str().unwrap().to_string();
     req["signature"]["signature"] = json!(sign(&key(9).0, &stmt));
     refused_with(&w, req, &r2.package, "verifies with no pinned owner key");
+    assert!(!w.result()["error"].as_str().unwrap().contains("moved"), "the agent's fleet is the trust's (or unknown): no mismatch said");
+    // the machine moved to another fleet without leaving: the trust still names the old one, and the refusal says so
+    for (agent_fleet, said) in [(Some("fleet_a"), false), (Some("fleet_b"), true)] {
+        let w = World::new("deb", true);
+        w.m.borrow_mut().agent_fleet = agent_fleet.map(str::to_string);
+        let mut req = w.request("s2b", &r2, false);
+        let stmt = req["signature"]["statement"].as_str().unwrap().to_string();
+        req["signature"]["signature"] = json!(sign(&key(9).0, &stmt));
+        refused_with(&w, req, &r2.package, "verifies with no pinned owner key");
+        let e = w.result()["error"].as_str().unwrap().to_string();
+        assert_eq!(e.contains("the update trust is pinned to fleet fleet_a, but this node's agent belongs to fleet fleet_b"), said, "{e}");
+        assert_eq!(e.contains("oarbank-node leave") && e.contains("--fleet fleet_b"), said, "{e}");
+    }
     let w = World::new("deb", true);
     let r2b = rel("2.0.0", 20, "deb");
     let mut req = w.request("s3", &r2b, false);
@@ -620,6 +639,21 @@ fn manifests_and_requests_are_parsed_as_untrusted_data() {
         assert!(Request::parse(r.to_string().as_bytes()).is_err(), "{k}");
     }
     assert_eq!(Request::id_of(b"{\"id\": \"u_2\", \"seq\": \"x\"}"), Some("u_2".into()));
+}
+
+#[test]
+fn fleet_ids_are_printed_only_when_plain_and_a_mismatch_names_both_fleets() {
+    assert_eq!(printable_fleet("fleet_ab12cd34").as_deref(), Some("fleet_ab12cd34"));
+    for bad in ["", "fleet a", "f\n", "f\u{1b}[31m", "fl\u{e9}et", &"f".repeat(129)] {
+        assert_eq!(printable_fleet(bad), None, "{bad:?}");
+    }
+    assert_eq!(fleet_mismatch(Some("fleet_a"), Some("fleet_a"), "x"), None);
+    assert_eq!(fleet_mismatch(Some("fleet_a"), None, "x"), None, "nothing to compare with: nothing said");
+    let m = fleet_mismatch(Some("fleet_a"), Some("fleet_b"), "the statement names").unwrap();
+    assert!(m.starts_with("the update trust is pinned to fleet fleet_a, but the statement names fleet fleet_b"), "{m}");
+    assert!(m.contains("oarbank-node leave") && m.contains("update-trust --keys K1,K2 --fleet fleet_b"), "{m}");
+    let m = fleet_mismatch(None, Some("fleet_b"), "this node's agent belongs to").unwrap();
+    assert!(m.starts_with("the update trust is pinned to no fleet id, but"), "{m}");
 }
 
 #[test]

@@ -140,3 +140,29 @@ def test_a_rollout_updates_the_package_and_a_release_that_cannot_start_is_rolled
             f.close()
         for name, f in logs.items():
             print(f"--- {name}\n" + f.read_text(errors="replace")[-4000:])
+
+
+def test_update_trust_show_names_a_trust_pinned_to_another_fleet(agent_bin, tmp_path):
+    """`update-trust --show`: the trust root pinned beside the fleet the agent belongs to, exit 1 when they differ (a
+    machine re-pointed at another coordinator without `oarbank-node leave`); `--from-agent` never re-pins from the
+    agent's file then, and says the same (docs/design/fleet-updates.md, "Trust")."""
+    import agentbin
+    launcher, home, state = agentbin.LAUNCHER_BIN, tmp_path / "agent", tmp_path / "update"
+    home.mkdir()
+    trust = lambda *a: subprocess.run([str(launcher), "update-trust", *a, "--agent-home", str(home), "--state", str(state)],
+                                      capture_output=True, text=True)
+    joined = lambda fleet: (home / "agent.json").write_text(json.dumps({"coordinator_trust": {
+        "owner_keys": ["O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik="], "owner_version": 1, "fleet_id": fleet}}))
+    r = trust("--show")
+    assert r.returncode == 0 and r.stdout.startswith("update trust: none pinned"), r
+    joined("fleet_a")
+    assert trust("--from-agent").returncode == 0
+    r = trust("--show")
+    assert r.returncode == 0 and "of fleet fleet_a" in r.stdout and "agent: fleet fleet_a" in r.stdout, r
+    joined("fleet_b")
+    r = trust("--from-agent")
+    assert r.returncode == 1 and "the update trust is pinned to fleet fleet_a, but this node's agent belongs to fleet fleet_b" in r.stderr, r
+    r = trust("--show")
+    assert r.returncode == 1 and "MISMATCH: " in r.stdout and "--fleet fleet_b" in r.stdout, r
+    doc = json.loads(trust("--show", "--json").stdout)
+    assert (doc["fleet_id"], doc["agent_fleet"]) == ("fleet_a", "fleet_b") and doc["mismatch"], doc

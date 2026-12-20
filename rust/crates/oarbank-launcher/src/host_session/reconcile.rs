@@ -747,6 +747,12 @@ fn owner_keys(w: &Where) -> Result<(Vec<String>, String), String> {
     Ok((t.owner_keys, fleet))
 }
 
+/// The fleet the agent's own pin names (`agent.json`), printable: only ever named in a refusal.
+fn agent_fleet(w: &Where) -> Option<String> {
+    let raw = read_untrusted(&w.agent_home, &["agent.json"], MAX_REQUEST).ok()??;
+    serde_json::from_slice::<Value>(&raw).ok()?["coordinator_trust"]["fleet_id"].as_str().and_then(oarbank_core::fleet::printable_fleet)
+}
+
 /// The node's id as the agent's `agent.json` says (trusted only until root pinned one).
 fn node_id(w: &Where) -> Option<String> {
     let raw = read_untrusted(&w.agent_home, &["agent.json"], MAX_REQUEST).ok()??;
@@ -843,7 +849,8 @@ fn statement(w: &Where, ops: &mut dyn Ops, dry: bool, now: f64, mut journal: Jou
         Ok(v @ Value::Object(_)) => v,
         _ => return refuse(None, BAD_REQUEST, "the statement is not a JSON object".into()),
     };
-    // nothing of the statement (its seq included) reaches the world-readable result before its signature verified
+    // nothing of the statement (its seq included) reaches the world-readable result before its signature verified, but
+    // a plain fleet id that explains a refusal (another fleet than the one root pinned)
     if policy_local(w) {
         return refuse(None, FORBIDDEN, "the managed policy keeps host-session pools on this Mac (host_session_pools = local)".into());
     }
@@ -855,14 +862,26 @@ fn statement(w: &Where, ops: &mut dyn Ops, dry: bool, now: f64, mut journal: Jou
         return refuse(None, UNSIGNED, "the statement is not signed yet (oarbank node sign)".into());
     };
     if !oarbank_core::owner::any_key_verifies(&keys, text.as_bytes(), sig) {
-        return refuse(None, BAD_SIGNATURE, "no owner key pinned in the update trust signed this statement".into());
+        // the usual cause: the machine moved to another coordinator without leaving, so the trust names the old fleet.
+        // Said with both fleets and the repair; of the unverified statement only its fleet id, and only a plain one
+        let named = st["fleet_id"].as_str().and_then(oarbank_core::fleet::printable_fleet);
+        let why = oarbank_core::fleet::fleet_mismatch(Some(&fleet), named.as_deref(), "the statement names")
+            .or_else(|| oarbank_core::fleet::fleet_mismatch(Some(&fleet), agent_fleet(w).as_deref(), "this node's agent belongs to"));
+        return refuse(None, BAD_SIGNATURE, match why {
+            Some(why) => format!("no owner key pinned in the update trust signed this statement; {why}"),
+            None => "no owner key pinned in the update trust signed this statement".into(),
+        });
     }
     let seq = st["seq"].as_i64();
     if st["type"].as_str() != Some(STATEMENT_TYPE) {
         return refuse(seq, BAD_REQUEST, format!("a statement of type {}, not {STATEMENT_TYPE}", st["type"]));
     }
     if st["fleet_id"].as_str() != Some(fleet.as_str()) {
-        return refuse(seq, WRONG_FLEET, format!("a statement of fleet {}, this node's is {fleet}", st["fleet_id"]));
+        let named = st["fleet_id"].as_str().and_then(oarbank_core::fleet::printable_fleet);
+        return refuse(seq, WRONG_FLEET, match oarbank_core::fleet::fleet_mismatch(Some(&fleet), named.as_deref(), "the statement names") {
+            Some(why) => why,
+            None => format!("a statement of no valid fleet id, this node's is {fleet}"),
+        });
     }
     let Some(node) = st["node_id"].as_str().filter(|n| !n.is_empty()).map(str::to_string) else {
         return refuse(seq, WRONG_NODE, "the statement names no node".into());

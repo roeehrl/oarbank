@@ -23,7 +23,7 @@ from oarbank_sdk import platform as pf
 from oarbank_sdk import portable
 
 from . import config as C
-from . import containers, modsandbox, modstore, platforms, predicates, releases
+from . import containers, hostsessions, modsandbox, modstore, platforms, predicates, releases
 from .db import DB, jl
 
 OS_NAMES = {"darwin": "macOS", "linux": "Linux", "windows": "Windows"}
@@ -96,7 +96,7 @@ def _module_reasons(db: DB, man, node: dict, name: str) -> list[str]:
         + (" (stages that need no certification still run)" if code in tools.CODES.values() else "")]
 
 
-def _stage_reasons(name: str, stage, node: dict, tool_ids: set, has_release: bool) -> list[str]:
+def _stage_reasons(name: str, stage, node: dict, tool_ids: set, has_release: bool, man=None) -> list[str]:
     """Why this node cannot run this stage beyond the module's own exclusion (empty: it can), each with what fixes it."""
     out = []
     plat = platforms.node_platform(node)
@@ -115,8 +115,21 @@ def _stage_reasons(name: str, stage, node: dict, tool_ids: set, has_release: boo
             out.append(f"{cap} not reported (the module's {cap} probe or service does not find it){hint}")
     pools = predicates_pools(node)
     need = {**{p: 1 for p in stage.requires.needs_pools}, **dict(stage.requires.pools)}
+    # a stage reserves the core pool `host_session`; a node offers the module's account pool as `host_session:<pool>`
+    # (hostsessions.translate, as claim and explain count it)
+    hs = hostsessions.request_of(man) if man is not None else None
+    if hs and hostsessions.POOL in need:
+        need[hostsessions.pool_key(hs["pool"])] = need.pop(hostsessions.POOL)
     for p, k in sorted(need.items()):
         if int(pools.get(p, 0)) >= int(k):
+            continue
+        if hostsessions.pool_of(p):
+            have = int(pools.get(p, 0))
+            out.append(f"no host-session pool {hostsessions.pool_of(p)} assigned to {name} on this node"
+                       + (f" ({have} of {k} slots)" if have else "")
+                       + f": declare it (`oarbank host-session pool set <node> {hostsessions.pool_of(p)} --slots N`) and "
+                       f"assign it (`oarbank host-session assign <node> {name} --pool {hostsessions.pool_of(p)}`), "
+                       "then sign the node's statement")
             continue
         if p in ("containers", "gpu") and containers.mode(node) == "off":
             out.append("containers are off on this node (containers = off): its container stages run elsewhere and it "
@@ -419,7 +432,7 @@ def module(db: DB, name: str, now: float | None = None, version: str | None = No
     for stg in man.job_stages():                          # the cleanup stage runs on no node as a job
         reasons, capable = [], []
         for n in mine:
-            why = _stage_reasons(name, stg, n, tool_ids, has(comp_of.get(n.get("release_id") or "")))
+            why = _stage_reasons(name, stg, n, tool_ids, has(comp_of.get(n.get("release_id") or "")), man)
             if why:
                 reasons.append((n["hostname"], why))
             elif not excluded[n["node_id"]]:

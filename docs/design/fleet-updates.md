@@ -259,6 +259,21 @@ Steps, each journaled:
   `sudo /Library/Oarbank/bin/oarbank-launcher update-trust --from-agent`; on Windows `oarbank-node update-trust
   --from-agent` in an elevated prompt), or `--keys` with the fingerprints the console shows. The agent's "no update
   trust" hint, and the coordinator's plan, give the command for the node's OS.
+- **Leave:** `oarbank-node leave` at system scope, run as root (an administrator on Windows), clears the trust, a
+  pending pin and `available` once the node's service and identity are removed, in that order, and says so in one
+  line; `join --force` to another coordinator leaves the same way first. The next administrator's join or install
+  then pins the new fleet's keys as a first pin. A leave whose removal failed keeps the trust (the node may still
+  belong to the old fleet); a personal node, or a leave run without root, never touches it. The journal and the kept
+  packages stay: a release's seq is the vendor's, not a fleet's, so the committed seq still refuses older releases, and
+  a kept package is still what a rollback reinstalls. Before 2.13.1 leave did not clear it, so a machine moved to
+  another coordinator kept the old fleet's keys and refused the new fleet's releases and pool statements.
+- **Mismatch:** a trust stays pinned whatever the agent's `agent.json` says later: root never takes new keys from it
+  once pinned. When the trust's `fleet_id` differs from the fleet the agent's own pin names (re-pointed without
+  leaving, state restored from a backup), the runner's refusal of a release, the pools job's refusal, `oarbank-node
+  join` and `update-trust --from-agent` (exit 1) name both fleets and the repair: leave and join again, or `--keys`
+  with `--fleet`. `update-trust --show` prints the trust beside the agent's fleet (exit 1 on a mismatch), and
+  `oarbank-node doctor`, run as root, has an `update` row that fails on one. A fleet id is printed only when it is a
+  plain id (letters, digits and `._:-`, at most 128 characters).
 - **Rotation:** `owner_anchors` statements the agent relays in the request. Like the agent's own rule, the version must
   be +1 and the statement signed by a key of the old set and every new key.
 
@@ -639,7 +654,7 @@ same reason.
 
 ```
 oarbank-launcher update-run   [--agent-home P] [--state P] [--prefix P] [--probation-s N] [--once]
-oarbank-launcher update-trust (--from-agent | --unsigned | --keys K1,K2 [--fleet F] [--owner-version N])
+oarbank-launcher update-trust (--from-agent | --unsigned | --keys K1,K2 [--fleet F] [--owner-version N] | --show [--json])
                               [--agent-home P] [--state P]
 python -m oarbank.coordupdate run   [--home P] [--state P] [--programs P] [--probation-s N] [--once]
 python -m oarbank.coordupdate trust (--from-home | --unsigned) [--home P] [--state P]
@@ -650,7 +665,9 @@ The defaults are the system paths above. `--prefix` is where the `tar` format in
 `/opt/oarbank`); naming it also makes the runner treat the node as a tarball install, so `update-run` with explicit
 paths works unprivileged (the tests). `--once` handles at most one request and exits, which the triggers use. Without
 it, the command watches the spool, which the tests use. `--owner-version` is the explicitly pinned key set's version (1
-when not given), which the next rotation must follow.
+when not given), which the next rotation must follow. `--show` reads the trust (root's: it is 0600) and the agent's
+`agent.json` and changes nothing; `--json` prints `{pinned, pending, agent_fleet, trust, mode, fleet_id, owner_version,
+owner_keys (fingerprints), pinned_at, pinned_by, mismatch}`.
 
 The agent finds the runner's marker at `<agent home>/../update/available`. Two environment variables let a test run the
 runner itself: `OARBANK_INSTALL_FORMAT` names the agent's install format (else detected), and

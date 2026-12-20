@@ -4,6 +4,40 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## 2.13.1 (2026-12-20)
+
+Module SDK: **oarbank-sdk 1.9.0**, unchanged.
+
+### Fixed
+
+- **A machine moved to another coordinator trusts the new fleet's owner keys.** `sudo oarbank-node leave` cleared the
+  node's identity but not root's update trust (`update/trust.json` in the system data folder: the owner keys fleet
+  updates and declared host-session pools are verified against), and `update-trust --from-agent` pins only when
+  nothing is pinned. A machine that left one coordinator and joined another kept the old fleet's keys, so root refused
+  every pool statement of the new fleet (`HOST_SESSION_POOLS_BAD_SIGNATURE`) and would refuse its signed releases,
+  with nothing saying why. Now `oarbank-node leave` at system scope, run as root or an administrator, clears the trust,
+  a pending pin and the agent's `available` marker once the node is removed (macOS, Linux and Windows), and says so in
+  one line; `join --force` to another coordinator does the same, and the join then pins the new fleet's keys. A leave
+  whose removal fails keeps the trust; a personal node never touches it. Root still never takes new keys from the
+  agent's file while a trust is pinned.
+- **A trust pinned to another fleet is named.** When the pinned trust's fleet differs from the fleet the agent belongs
+  to (or the one a pool statement names), the pools job's refusal, the update runner's refusal of a release, `oarbank-node
+  join` and `update-trust --from-agent` name both fleets and the repair. New: `sudo oarbank-launcher update-trust
+  --show [--json]` prints the pinned trust beside the agent's fleet and exits 1 on a mismatch, and `sudo oarbank-node
+  doctor` has an `update` row that fails on one.
+- **`oarbank module ready` counts a module's host-session pool.** A stage reserves the core pool `host_session` and a
+  node offers the module's account pool as `host_session:<pool>`; the readiness report looked for the core name, so
+  every node read "no host_session pool" whatever pools it had, while jobs placed all the same. It now looks for the
+  module's own pool, and where that is missing it names the pool and the commands that declare and assign it.
+
+**If you already moved machines between coordinators** on 2.13.0 or earlier, repair each once. Either pin the new
+fleet's keys, which keeps the node's identity: `sudo /Library/Oarbank/bin/oarbank-launcher update-trust --keys K1,K2
+--fleet <fleet id> --owner-version N` on macOS (`sudo oarbank-launcher update-trust ...` on Linux, `oarbank-node
+update-trust ...` in an elevated prompt on Windows), with the keys and version `oarbank owner show` prints for the new
+coordinator and the fleet id `update-trust --show` names for the agent. Or, once on 2.13.1, `sudo oarbank-node leave`
+and join again with a new code. `update-trust --show` (as root; on macOS by the full path above) says whether a
+machine needs it.
+
 ## 2.13.0 (2026-12-20)
 
 Module SDK: **oarbank-sdk 1.9.0**, unchanged. Agents and the coordinator update together; a 2.12 agent ignores declared

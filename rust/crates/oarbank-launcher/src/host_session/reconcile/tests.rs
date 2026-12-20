@@ -223,6 +223,45 @@ fn a_bad_or_foreign_signature_or_no_trust_is_refused() {
     assert!(!n.w.journal.exists());
 }
 
+/// A machine that moved to another coordinator without leaving: root's trust still names the old fleet and its keys.
+/// The refusal names both fleets and the repair (of the unverified statement, its fleet id only, and only a plain one).
+#[test]
+fn a_trust_pinned_to_another_fleet_is_named_in_the_refusal() {
+    let n = node();
+    let mut m = Fake::default();
+    let err = |o: &Outcome| o.error.clone().unwrap_or_default();
+    // the new fleet's owner signed a statement for fleet f2; root's trust is f1's
+    let mut s = statement(2, json!({"host_session_pools": {"ci": {"slots": 1}}}));
+    s["fleet_id"] = json!("f2");
+    request(&n.w, &s, &OTHER);
+    let out = go(&n.w, &mut m);
+    assert_eq!((code(&out), out.seq), (BAD_SIGNATURE, None));
+    let e = err(&out);
+    assert!(e.contains("no owner key pinned in the update trust signed this statement; the update trust is pinned to fleet f1, \
+                        but the statement names fleet f2"), "{e}");
+    assert!(e.contains("oarbank-node leave") && e.contains("--fleet f2"), "{e}");
+    // a statement naming a fleet that is not a plain id: not echoed; the agent's own fleet is named instead
+    s["fleet_id"] = json!("f2\u{1b}[31m; rm -rf /");
+    request(&n.w, &s, &OTHER);
+    let e = err(&go(&n.w, &mut m));
+    assert!(!e.contains("rm -rf") && !e.contains("but the statement names"), "{e}");
+    assert!(!e.contains("agent belongs to"), "the agent's agent.json names no fleet: nothing to compare: {e}");
+    std::fs::write(n.w.agent_home.join("agent.json"), json!({"node_id": "n1", "coordinator_trust": {"fleet_id": "f2"}}).to_string()).unwrap();
+    let e = err(&go(&n.w, &mut m));
+    assert!(e.contains("the update trust is pinned to fleet f1, but this node's agent belongs to fleet f2"), "{e}");
+    // the agent is f1's and the statement names f1: a plain bad signature
+    std::fs::write(n.w.agent_home.join("agent.json"), json!({"node_id": "n1", "coordinator_trust": {"fleet_id": "f1"}}).to_string()).unwrap();
+    request(&n.w, &statement(2, json!({})), &OTHER);
+    assert_eq!(err(&go(&n.w, &mut m)), format!("{BAD_SIGNATURE}: no owner key pinned in the update trust signed this statement"));
+    // signed by the pinned key but for another fleet (an owner whose keys serve both): WRONG_FLEET, both fleets named
+    s["fleet_id"] = json!("f2");
+    request(&n.w, &s, &OWNER);
+    let out = go(&n.w, &mut m);
+    assert_eq!(code(&out), WRONG_FLEET);
+    assert!(err(&out).contains("the update trust is pinned to fleet f1, but the statement names fleet f2"), "{}", err(&out));
+    assert!(m.log.is_empty() && m.reg.is_none(), "nothing changed: {:?}", m.log);
+}
+
 #[test]
 fn replays_and_lower_seqs_are_refused_and_the_same_seq_is_a_no_op() {
     let n = node();
