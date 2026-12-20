@@ -99,6 +99,11 @@ def state(c, nid, pool):
     return (r["state"], r["error"]) if r else None
 
 
+def actual(c, nid, pool) -> dict:
+    """The pool as the node reports it ({} while the helper restarts and reports no pools)."""
+    return (rows(c, nid).get(pool) or {}).get("actual") or {}
+
+
 def stmt(c, nid) -> dict:
     return c.api("GET", "/api/v1/statements")["statements"][nid]
 
@@ -192,7 +197,7 @@ def test_pools_declared_on_the_coordinator_are_made_resized_released_adopted_and
             assert {p["name"]: p["origin"] for p in node.registry()["pools"]} == {"legacy": "local", "e2e": "declared"}
             node.start_helper()
             wait(lambda: state(c, nid, "e2e") == ("applied", None), timeout=60)
-            r = rows(c, nid)["e2e"]
+            r = wait(lambda: (lambda x: x if x.get("actual") else None)(rows(c, nid)["e2e"]), timeout=60)
             assert r["origin"] == "declared" and r["declared"]["slots"] == r["actual"]["slots"] == 1, r
             assert facts(c)["declared"]["seq"] == s1 and state(c, nid, "legacy") == ("local", None)
             # the same statement again (launchd's RunAtLoad, the agent writing it again): nothing changes
@@ -212,9 +217,9 @@ def test_pools_declared_on_the_coordinator_are_made_resized_released_adopted_and
             shutil.rmtree(broken)
             broken.write_text("not a home")
             node.start_helper()
-            wait(lambda: state(c, nid, "e2e") == ("applied", None) and rows(c, nid)["e2e"]["actual"]["quarantined"] == 1,
+            wait(lambda: state(c, nid, "e2e") == ("applied", None) and actual(c, nid, "e2e").get("quarantined") == 1,
                  timeout=60)
-            assert rows(c, nid)["e2e"]["actual"]["slots"] == rows(c, nid)["e2e"]["declared"]["slots"] == 2
+            assert actual(c, nid, "e2e")["slots"] == rows(c, nid)["e2e"]["declared"]["slots"] == 2
 
             # ---- release the quarantined slot from the coordinator
             broken.unlink()
@@ -225,7 +230,7 @@ def test_pools_declared_on_the_coordinator_are_made_resized_released_adopted_and
             code, res, log = node.reconcile()
             assert code == 0 and res["seq"] == s3, log
             assert node.journal()["nodes"][nid]["release"] == {"e2e": 1}
-            wait(lambda: rows(c, nid)["e2e"]["actual"]["quarantined"] == 0, timeout=60)
+            wait(lambda: actual(c, nid, "e2e").get("quarantined") == 0, timeout=60)
             assert broken.is_dir(), "the release cleaned the slot again: its home is back"
             wait(lambda: state(c, nid, "e2e") == ("applied", None), timeout=60)
             # the same release again does nothing (a replayed statement cannot repeat it)
@@ -239,8 +244,8 @@ def test_pools_declared_on_the_coordinator_are_made_resized_released_adopted_and
             node.request.write_text(json.dumps(tampered))
             code, res, _ = node.reconcile()
             assert code == 1 and res["error"].startswith("HOST_SESSION_POOLS_BAD_SIGNATURE: "), res
-            wait(lambda: (state(c, nid, "e2e") or ("",))[0] == "failed", timeout=60)
-            assert state(c, nid, "e2e")[1].startswith("HOST_SESSION_POOLS_BAD_SIGNATURE")
+            wait(lambda: str((state(c, nid, "e2e") or ("", ""))[1]).startswith("HOST_SESSION_POOLS_BAD_SIGNATURE"), timeout=60)
+            assert state(c, nid, "e2e")[0] == "failed"
             node.request.write_text(json.dumps(req1))
             code, res, _ = node.reconcile()
             assert code == 1 and res["error"].startswith("HOST_SESSION_POOLS_REPLAY: ") and res["seq"] == s1, res
@@ -273,7 +278,7 @@ def test_pools_declared_on_the_coordinator_are_made_resized_released_adopted_and
             legacy = next(p for p in node.registry()["pools"] if p["name"] == "legacy")
             assert legacy["origin"] == "declared" and legacy["slots"] == before
             node.start_helper()
-            wait(lambda: rows(c, nid)["legacy"]["origin"] == "declared" and state(c, nid, "legacy") == ("applied", None),
+            wait(lambda: (rows(c, nid).get("legacy") or {}).get("origin") == "declared" and state(c, nid, "legacy") == ("applied", None),
                  timeout=60)
 
             # ---- remove the declared pool: its accounts and homes go, the adopted one stays
