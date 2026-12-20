@@ -249,7 +249,7 @@ def refused(db, op, target, params, code):
 
 
 def test_declared_pools_are_absent_until_declared_and_stay_as_empty_after_the_last_goes(db, signing):
-    n = node(db, report(assigned=(), slots=2))           # a local pool of the declared size: the node adopts it
+    n = node(db, {**report(assigned=()), "pools": []})
     run_op(db, "hostsessions.assign", n["node_id"], params={"module": "toy"})
     assert "host_session_pools" not in stmt_of(db, n) and "host_session_release" not in stmt_of(db, n)
     seq = stmt_of(db, n)["seq"]
@@ -298,11 +298,12 @@ def test_pool_set_bounds_and_refusals(db, signing, monkeypatch):
         run_op(db, "hostsessions.pool_set", nid, params={"pool": p, "slots": 1})
     refused(db, "hostsessions.pool_set", nid, {"pool": "e", "slots": 1}, "too_many_pools")
     run_op(db, "hostsessions.pool_set", nid, params={"pool": "d", "slots": 8})      # resizing one of the four is fine
-    # a pool made on the node with another size is adopted first
+    # a pool made on the node is adopted first, whatever size the declaration names
     n = beat(db, n, report(slots=3), tokens=0)
     run_op(db, "hostsessions.pool_remove", nid, params={"pool": "a"})
     refused(db, "hostsessions.pool_set", nid, {"pool": "macos-ci", "slots": 2}, "pool_is_local")
-    run_op(db, "hostsessions.pool_set", nid, params={"pool": "macos-ci", "slots": 3})   # same size: the node adopts it
+    refused(db, "hostsessions.pool_set", nid, {"pool": "macos-ci", "slots": 3}, "pool_is_local")
+    run_op(db, "hostsessions.pool_adopt", nid, params={"pool": "macos-ci"})
     # the managed policy keeps pools local
     set_node(db, n, "host_session_pools", "local")
     refused(db, "hostsessions.pool_set", nid, {"pool": "b", "slots": 2}, "HOST_SESSION_POOLS_FORBIDDEN")
@@ -324,12 +325,116 @@ def test_adopt_takes_the_local_pool_as_it_is_and_only_a_local_one(db, signing):
     refused(db, "hostsessions.pool_adopt", n["node_id"], {"pool": "other"}, "unknown_pool")
     r = run_op(db, "hostsessions.pool_adopt", n["node_id"], params={"pool": "macos-ci"})["result"]
     assert (r["slots"], r["modules"], r["home_max_gb"]) == (2, ["toy"], 30.0)
-    assert stmt_of(db, n)["host_session_pools"] == {"macos-ci": {"slots": 2, "modules": ["toy"], "home_max_gb": 30.0}}
-    refused(db, "hostsessions.pool_adopt", n["node_id"], {"pool": "macos-ci"}, "pool_not_local")
+    assert r["adopt"] is True
+    assert stmt_of(db, n)["host_session_pools"] == {"macos-ci": {"slots": 2, "modules": ["toy"], "home_max_gb": 30.0,
+                                                                 "adopt": True}}
+    refused(db, "hostsessions.pool_adopt", n["node_id"], {"pool": "macos-ci"}, "adopted already")
     n = beat(db, n, report(assigned=(), origin="declared"), tokens=0)
     from oarbank.coordinator import hostsessions as H
     H.set_declared(db, n["node_id"], "macos-ci", None)
     refused(db, "hostsessions.pool_adopt", n["node_id"], {"pool": "macos-ci"}, "pool_not_local")
+
+
+def test_pool_set_never_takes_over_a_local_pool_and_an_adopted_pool_keeps_its_flag(db, signing):
+    n = node(db, report(assigned=(), slots=3, origin="local"))
+    nid = n["node_id"]
+    for slots in (3, 2):
+        with pytest.raises(Exception) as e:
+            run_op(db, "hostsessions.pool_set", nid, params={"pool": "macos-ci", "slots": slots})
+        assert e.value.code == "pool_is_local" and "oarbank host-session pool adopt mini macos-ci" in e.value.detail
+    assert hostsessions.declared(db, nid) is None
+    plan = ops_plan(db, "hostsessions.pool_adopt", nid, {"pool": "macos-ci"})
+    assert "marked adopt" in plan["impact"]["means"] and "A later remove deletes those accounts" in plan["impact"]["means"]
+    run_op(db, "hostsessions.pool_adopt", nid, params={"pool": "macos-ci"})
+    entry = {"slots": 3, "modules": None, "home_max_gb": None, "adopt": True}
+    assert stmt_of(db, n)["host_session_pools"] == {"macos-ci": entry}
+    # the node has not applied it yet (still reports it local): resizing the adopted pool keeps the flag
+    r = run_op(db, "hostsessions.pool_set", nid, params={"pool": "macos-ci", "slots": 4})["result"]
+    assert r["adopted"] == [nid] and "adopt" not in r
+    assert stmt_of(db, n)["host_session_pools"]["macos-ci"] == {**entry, "slots": 4}
+    n = beat(db, n, report(assigned=(), slots=4, origin="declared"), tokens=0)
+    plan = ops_plan(db, "hostsessions.pool_set", nid, {"pool": "macos-ci", "slots": 2, "modules": ["toy"]})
+    assert "stays adopted" in plan["impact"]["nodes"][0]
+    run_op(db, "hostsessions.pool_set", nid, params={"pool": "macos-ci", "slots": 2, "modules": ["toy"]})
+    assert stmt_of(db, n)["host_session_pools"]["macos-ci"] == {**entry, "slots": 2, "modules": ["toy"]}
+    plan = ops_plan(db, "hostsessions.pool_remove", nid, {"pool": "macos-ci"})
+    assert "the accounts an administrator made are deleted too" in plan["impact"]["nodes"][0]
+    run_op(db, "hostsessions.pool_remove", nid, params={"pool": "macos-ci"})
+    assert stmt_of(db, n)["host_session_pools"] == {}
+    # a declared pool the node later reports as made there (an administrator made one by hand) is not resized either
+    m = node(db, {**report(assigned=()), "pools": []}, name="mini2")
+    run_op(db, "hostsessions.pool_set", m["node_id"], params={"pool": "macos-ci", "slots": 1})
+    m = beat(db, m, report(assigned=(), slots=2, origin="local"), tokens=0)
+    refused(db, "hostsessions.pool_set", m["node_id"], {"pool": "macos-ci", "slots": 2}, "pool_is_local")
+    run_op(db, "hostsessions.pool_adopt", m["node_id"], params={"pool": "macos-ci"})     # adopting it says so
+    assert stmt_of(db, m)["host_session_pools"]["macos-ci"] == {"slots": 2, "modules": None, "home_max_gb": None,
+                                                                "adopt": True}
+
+
+def test_the_bounds_are_the_nodes_and_adopt_names_the_value_a_node_pool_breaks(db, signing):
+    H = hostsessions
+    assert H.check_pool_entry("ci", 1, ["m" * 64], 4096)["home_max_gb"] == 4096.0
+    assert H.check_pool_entry("ci", 1, ["a.b_c+d-1", "Z9"])["modules"] == ["Z9", "a.b_c+d-1"]
+    for mods, bad in ((["m" * 65], "m" * 65), (["ok", "-x"], "-x"), (["a b"], "a b"), ([""], "")):
+        with pytest.raises(H.HostSessionError) as e:
+            H.check_pool_entry("ci", 1, mods)
+        assert e.value.code == "bad_modules" and repr(bad) in e.value.detail
+    for home in (0, -1, 4096.5, True, "5"):
+        with pytest.raises(H.HostSessionError) as e:
+            H.check_pool_entry("ci", 1, None, home)
+        assert e.value.code == "bad_home_max_gb" and repr(home) in e.value.detail
+    n = node(db, report(assigned=()))
+    for pool, code, shown in (({"modules": ["toy", "bad name!"]}, "bad_modules", "'bad name!'"),
+                              ({"home_max_gb": 5000}, "bad_home_max_gb", "5000"),
+                              ({"modules": ["x" * 65]}, "bad_modules", "x" * 65)):
+        n = beat(db, n, report(assigned=(), origin="local", **pool), tokens=0)
+        with pytest.raises(Exception) as e:
+            run_op(db, "hostsessions.pool_adopt", n["node_id"], params={"pool": "macos-ci"})
+        assert e.value.code == code and shown in e.value.detail and "cannot be adopted as the node reports it" in \
+            e.value.detail and "change it on the node first" in e.value.detail, e.value.detail
+    assert hostsessions.declared(db, n["node_id"]) is None
+
+
+def test_a_group_target_changes_every_member_or_none_and_names_each_member_that_refused(db, signing):
+    a = node(db, {**report(assigned=()), "pools": []}, "a")
+    b = node(db, report(assigned=(), origin="local"), "b")
+    c = node(db, report(assigned=(), origin="local"), "c")
+    run_op(db, "groups.create", "lab", {"name": "lab", "members": [a["node_id"], b["node_id"], c["node_id"]]})
+    with pytest.raises(Exception) as e:
+        run_op(db, "hostsessions.pool_set", "lab", params={"pool": "macos-ci", "slots": 1})
+    d = e.value.detail
+    assert e.value.code == "pool_is_local" and "nothing declared on any member: 2 of 3 refused" in d
+    assert "b: b has a pool macos-ci" in d and "c: c has a pool macos-ci" in d and "a:" not in d
+    assert all(hostsessions.declared(db, x["node_id"]) is None for x in (a, b, c)), "no member half-declared"
+    # removing from a group: the members that declare it, the others named
+    run_op(db, "hostsessions.pool_set", "lab", params={"pool": "ios", "slots": 1})
+    run_op(db, "hostsessions.pool_remove", a["node_id"], params={"pool": "ios"})
+    plan = ops_plan(db, "hostsessions.pool_remove", "lab", {"pool": "ios"})
+    assert len(plan["impact"]["nodes"]) == 2 and plan["impact"]["not declared on"] == "a"
+    r = run_op(db, "hostsessions.pool_remove", "lab", params={"pool": "ios"})["result"]
+    assert sorted(r["nodes"]) == sorted([b["node_id"], c["node_id"]]) and r["not_declared"] == [a["node_id"]]
+
+
+def test_a_pool_is_applied_only_on_a_statement_whose_signature_statements_sign_verified(db, signing):
+    import base64
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    n = node(db, {**report(assigned=()), "pools": []})
+    run_op(db, "hostsessions.pool_set", n["node_id"], params={"pool": "ios", "slots": 1})
+    signing(db, n)                                       # pins the owner's key
+    run_op(db, "hostsessions.pool_set", n["node_id"], params={"pool": "ios", "slots": 2})
+    seq = stmt_of(db, n)["seq"]
+    text = statements.statement(db, n["node_id"])["statement"]
+    forged = base64.b64encode(Ed25519PrivateKey.generate().sign(text.encode())).decode()
+    refused(db, "nodes.sign_statement", n["node_id"], {"statement": text, "signature": forged}, "bad_statement_signature")
+    refused(db, "nodes.sign_statement", n["node_id"], {"statement": text.replace('"slots":2', '"slots":8'),
+                                                       "signature": forged}, "bad_statement_signature")
+    n = beat(db, n, declared_report(seq=seq, pools={"ios": {"ok": True, "error": None, "slots": 2}}, origin="declared"),
+             tokens=0)
+    row = next(r for r in hostsessions.pool_rows(db, fresh(db, n)) if r["name"] == "ios")
+    assert row["state"] == "pending signature", "a node reporting the seq does not make an unsigned statement applied"
+    signing(db, n)
+    row = next(r for r in hostsessions.pool_rows(db, fresh(db, n)) if r["name"] == "ios")
+    assert row["state"] == "applied"
 
 
 def test_release_bumps_its_pools_number_which_outlives_the_pool(db, signing):

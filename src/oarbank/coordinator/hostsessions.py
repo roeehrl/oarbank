@@ -148,11 +148,12 @@ def set_assignment(db: DB, node_id: str, module: str, entry: dict | None):
 # `host_session.pools[].origin` ("local" | "declared"; missing: local) and `host_session.declared` = {seq, applied_at,
 # error, pools: {<pool>: {ok, error, slots}}} once the root job ran.
 
-POOLS = "host_session_pools"                # {node_id: {pool: {"slots", "modules", "home_max_gb"}}}: present = declared
+POOLS = "host_session_pools"                # {node_id: {pool: {"slots", "modules", "home_max_gb"[, "adopt"]}}}: present = declared
 RELEASES = "host_session_release"           # {node_id: {pool: n}}: rising per pool, kept after a pool goes
 POOL_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")   # the manifest's pool name (sandbox.host_session.pool)
 MODULE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")   # the node's rule for a pool's module names
 MAX_SLOTS, MAX_POOLS = 8, 4                 # what root enforces whatever the statement says
+MAX_MODULE, MAX_HOME_GB = 64, 4096          # a module name's length and a slot's home limit, as root checks them
 POOL_CODES = ("HOST_SESSION_POOLS_UNSIGNED", "HOST_SESSION_POOLS_FORBIDDEN", "HOST_SESSION_POOL_APPLYING",
               "HOST_SESSION_POOL_FAILED")
 
@@ -187,30 +188,36 @@ def bump_release(db: DB, node_id: str, pool: str) -> int:
     return mine[pool]
 
 
-def check_pool_entry(pool, slots, modules=None, home_max_gb=None) -> dict:
-    """A declared pool's entry, {slots, modules, home_max_gb}, within root's bounds; HostSessionError names what is
-    wrong."""
+def check_pool_entry(pool, slots, modules=None, home_max_gb=None, adopt: bool = False) -> dict:
+    """A declared pool's entry, {slots, modules, home_max_gb} (+ `adopt: true` for a pool adopted from the node), within
+    root's bounds; HostSessionError names the offending value."""
     if not isinstance(pool, str) or not POOL_RE.match(pool):
-        raise HostSessionError("params.pool: a pool name, lowercase letters, digits and '-', starting with a letter, at "
-                               "most 32 characters (the name a module's [sandbox].host_session.pool requests)",
-                               400, "bad_pool_name")
+        raise HostSessionError(f"params.pool: {pool!r} is not a pool name: lowercase letters, digits and '-', starting "
+                               "with a letter, at most 32 characters (the name a module's [sandbox].host_session.pool "
+                               "requests)", 400, "bad_pool_name")
     if isinstance(slots, bool) or not isinstance(slots, int) or not 1 <= slots <= MAX_SLOTS:
-        raise HostSessionError(f"params.slots: a whole number from 1 to {MAX_SLOTS} (one local account per slot)",
-                               400, "bad_slots")
+        raise HostSessionError(f"params.slots: {slots!r} is not a whole number from 1 to {MAX_SLOTS} (one local account "
+                               "per slot)", 400, "bad_slots")
     if isinstance(modules, str):
         modules = [m.strip() for m in modules.split(",") if m.strip()]
     if modules is not None:
-        if not isinstance(modules, list) or not all(isinstance(m, str) and MODULE_RE.match(m) and len(m) <= 64
-                                                    for m in modules):
-            raise HostSessionError("params.modules: module names the pool serves (none: any assigned module)", 400,
+        if not isinstance(modules, list):
+            raise HostSessionError(f"params.modules: {modules!r} is not a list of module names (none: any assigned "
+                                   "module)", 400, "bad_modules")
+        bad = [m for m in modules if not (isinstance(m, str) and MODULE_RE.match(m) and len(m) <= MAX_MODULE)]
+        if bad:
+            raise HostSessionError(f"params.modules: {bad[0]!r} is not a module name (letters, digits, '.', '_', '+' "
+                                   f"and '-', starting with a letter or digit, at most {MAX_MODULE} characters)", 400,
                                    "bad_modules")
         modules = sorted(set(modules)) or None
     if home_max_gb is not None:
-        if isinstance(home_max_gb, bool) or not isinstance(home_max_gb, (int, float)) or not 0 < home_max_gb <= 4096:
-            raise HostSessionError("params.home_max_gb: the most a slot's home may hold, in GB (above 0; root also "
-                                   "caps it at the volume's free space)", 400, "bad_home_max_gb")
+        if isinstance(home_max_gb, bool) or not isinstance(home_max_gb, (int, float)) or \
+                not 0 < home_max_gb <= MAX_HOME_GB:
+            raise HostSessionError(f"params.home_max_gb: {home_max_gb!r} is not a size in GB above 0 and at most "
+                                   f"{MAX_HOME_GB} (the most a slot's home may hold; root also caps it at the volume's "
+                                   "free space)", 400, "bad_home_max_gb")
         home_max_gb = float(home_max_gb)
-    return {"slots": slots, "modules": modules, "home_max_gb": home_max_gb}
+    return {"slots": slots, "modules": modules, "home_max_gb": home_max_gb, **({"adopt": True} if adopt else {})}
 
 
 def _withheld(node: dict) -> str:

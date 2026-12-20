@@ -12,6 +12,7 @@ not sign: the keys live with the owner, not on the coordinator.
 | An agent build | the binary's sha256, version, platforms, a rising seq | the release key | `oarbank agent sign <build>` |
 | A fleet release (`oarbank-fleet-<v>.json`: every package, agent and coordinator build of a version) | the manifest's sha256, version, its seq | an owner key | `oarbank update sign <version>` |
 | A coordinator build (what a move installs) | the archive's sha256, version, platform, a rising seq | an owner key | `oarbank coordinator-build sign <build>` |
+| A node statement (`oarbank.node/v1`: what one node may apply) | the node, the fleet, a rising seq, its folders, added tool paths, listeners, host-session assignments, declared host-session pools and quarantine releases | the release key | `oarbank node sign <node>` ([checked first](#signing-node-statements)) |
 | A coordinator move | both coordinators, the next epoch, the time lock | both coordinators and an owner key | `oarbank coordinator sign --owner-key <key>` |
 | The owner key set (primary, offline backup, rescue locations) | the keys and a rising version | every new key and one current key | `oarbank owner set --key <primary> --backup-key <backup>` |
 | Leaving signing mode | the fleet and the owner set's version | an owner key | `oarbank owner disable` |
@@ -87,6 +88,37 @@ signature, and asking for one would only make the owner sign the same nothing ag
   definitions in them). After the upgrade, oarbankd's background loop builds and promotes each platform's empty
   release, retires the waiting empty candidates and resolves their alerts; there is nothing to sign. An agent older
   than this change still refuses an unsigned empty release; it takes it once updated.
+
+## Signing node statements
+
+A node statement grants access on one node: folders its modules may use, tool paths, inbound listeners, host-session
+assignments and, since 2.13, the host-session pools root on the node creates and deletes local accounts for
+([host-session-pools.md](design/host-session-pools.md), D72). The coordinator builds it but does not hold the key, so
+`oarbank node sign <node>` trusts nothing from it beyond the bytes to sign (`cli/nodesign.py`):
+
+- **Checked.** The statement must be `oarbank.node/v1`, name the node asked for (a hostname is resolved by the
+  coordinator; the summary shows the id, and a statement for another id is refused), name the fleet this key signs
+  for, carry a seq above the last statement signed from this machine for that node, and hold no field this version
+  does not know.
+- **Recorded.** `node-statements.json` beside the signing key (in the config directory, 0600; never fetched from the
+  coordinator) keeps, per node, the last statement signed and its seq, and the fleet id: pinned by `oarbank owner
+  set`, or by the first node statement signed with a key in that directory. It is written only after the
+  coordinator accepted the signature. Removing it makes the next signature show everything as new (and forgets the
+  seq floor).
+- **Shown.** Every run prints what the signature grants and what changed since the statement last signed for the node
+  (`+` new, `~` changed, `-` removed; the first signature for a node shows everything as new), and its sha256. Pools
+  are spelled out: created, resized, removed (root deletes their accounts and homes) or adopted, with their slots,
+  modules and home limit, quarantine releases, and that applying restarts the node's host-session helper, ending every
+  host session running there.
+- **Confirmed.** At a terminal it asks `[y/N]`. `--yes` signs without asking only when the statement does not change
+  `host_session_pools` or `host_session_release`; a change to them needs the terminal, or `--expect-sha256 <hex>` of
+  the exact statement for a script. `oarbank node sign <node> --show` (or `--dry-run`) prints the summary and the hash
+  and signs nothing.
+
+```bash
+oarbank node sign mini --show                          # what it grants, what changed, sha256 ...
+oarbank node sign mini --expect-sha256 3f1c...e9       # sign exactly that statement, no terminal needed
+```
 
 ## What nodes do
 

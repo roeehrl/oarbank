@@ -2345,27 +2345,67 @@ def _hs_then(nodes) -> str:
             f"<node>: {names}), then root on the node applies it and reports the outcome")
 
 
+def _hs_refuse(nodes: list, refusals: list[tuple[dict, core.ApiError]]):
+    """Every member's refusal at once, before anything is declared: a group target changes all its members or none, and
+    the error names each member that refused and why."""
+    if not refusals:
+        return
+    if len(nodes) == 1:
+        raise refusals[0][1]
+    first = refusals[0][1]
+    raise core.ApiError(first.status, first.code, f"nothing declared on any member: {len(refusals)} of {len(nodes)} "
+                                                  "refused: " + "; ".join(f"{n['hostname']}: {e.detail}"
+                                                                          for n, e in refusals))
+
+
+def _hs_member(fn, n, refusals) -> bool:
+    """Run one member's check; its refusal is kept for _hs_refuse. True when it passed."""
+    from . import hostsessions
+    try:
+        fn()
+        return True
+    except hostsessions.HostSessionError as e:
+        refusals.append((n, core.ApiError(e.status, e.code, e.detail)))
+    except core.ApiError as e:
+        refusals.append((n, e))
+    return False
+
+
+def _hs_is_local(n: dict, pool: str) -> bool:
+    from . import hostsessions
+    p = hostsessions.node_pool(n, pool)
+    return bool(p) and (p.get("origin") or "local") == "local"
+
+
 @_hs_err
 def _hs_pool_set_plan(db, req) -> list[tuple[dict, dict | None, dict]]:
-    """[(node, the pool's current declaration or None, the new one)], every refusal checked first."""
+    """[(node, the pool's current declaration or None, the new one)], every member's refusal checked first."""
     from . import hostsessions
     p = req.params or {}
     pool = _hs_pool_name(req)
     entry = hostsessions.check_pool_entry(pool, p.get("slots"), p.get("modules"), p.get("home_max_gb"))
-    out = []
-    for n in _hs_nodes(db, req.target):
-        hostsessions.check_declare(db, n)
+    nodes = _hs_nodes(db, req.target)
+    out, refusals = [], []
+    for n in nodes:
         dec = hostsessions.declared(db, n["node_id"]) or {}
-        if pool not in dec and len(dec) >= hostsessions.MAX_POOLS:
-            raise core.ApiError(409, "too_many_pools", f"{n['hostname']} already has {len(dec)} declared pools "
-                                                       f"({', '.join(sorted(dec))}); at most {hostsessions.MAX_POOLS}")
-        local = hostsessions.node_pool(n, pool)
-        if local and (local.get("origin") or "local") == "local" and pool not in dec and \
-                local.get("slots") != entry["slots"]:
-            raise core.ApiError(409, "pool_is_local", f"{n['hostname']} has a pool {pool} made on the node with "
-                                                      f"{local.get('slots', 0)} slots: adopt it (oarbank host-session pool "
-                                                      f"adopt {n['hostname']} {pool}) and then resize it")
-        out.append((n, dec.get(pool), entry))
+        before = dec.get(pool)
+
+        def one():
+            hostsessions.check_declare(db, n)
+            if before is None and len(dec) >= hostsessions.MAX_POOLS:
+                raise core.ApiError(409, "too_many_pools", f"{n['hostname']} already has {len(dec)} declared pools "
+                                                           f"({', '.join(sorted(dec))}); at most {hostsessions.MAX_POOLS}")
+            # a pool an administrator made is never taken over by a declaration: only an explicit adopt does that
+            if _hs_is_local(n, pool) and not (before or {}).get("adopt"):
+                local = hostsessions.node_pool(n, pool)
+                raise core.ApiError(409, "pool_is_local", f"{n['hostname']} has a pool {pool} made on the node "
+                                                          f"({local.get('slots', 0)} slots): declaring it would take over "
+                                                          "its accounts; adopt it first (oarbank host-session pool adopt "
+                                                          f"{n['hostname']} {pool}), then resize it")
+        if _hs_member(one, n, refusals):
+            # an adopted pool keeps its flag for the life of its declaration
+            out.append((n, before, {**entry, "adopt": True} if (before or {}).get("adopt") else entry))
+    _hs_refuse(nodes, refusals)
     return out
 
 
@@ -2379,7 +2419,8 @@ def _hs_pool_set_impact(db, req):
         elif before is None:
             what = f"declare {after['slots']} slots"
         else:
-            what = f"{before['slots']} -> {after['slots']} slots"
+            what = f"{before['slots']} -> {after['slots']} slots" + (" (adopted from the node: stays adopted)"
+                                                                     if after.get("adopt") else "")
             leased = _hs_leased(db, n["node_id"], pool)
             if after["slots"] < before["slots"] and leased:
                 what += f" ({leased} leased now: the slots root drains are killed and cleaned first)"
@@ -2406,36 +2447,48 @@ def _hs_pool_set(db, req):
         if before != after:
             hostsessions.set_declared(db, n["node_id"], pool, after)
     changed = statements.refresh(db, [n["node_id"] for n, _, _ in rows])
-    e = rows[0][2]
+    e = {k: v for k, v in rows[0][2].items() if k != "adopt"}
     db.event("host_session_pool_declared", actor=req.actor, reason=f"pool {pool}: {e['slots']} slots on "
              f"{', '.join(n['hostname'] for n, _, _ in rows)}; new statements for {', '.join(changed) or 'none'}")
-    return {"pool": pool, **e, "nodes": [n["node_id"] for n, _, _ in rows], "statements": changed,
+    return {"pool": pool, **e, "nodes": [n["node_id"] for n, _, _ in rows],
+            "adopted": [n["node_id"] for n, _, a in rows if a.get("adopt")], "statements": changed,
             "pending_signature": changed}
 
 
 @_hs_err
 def _hs_pool_remove_plan(db, req) -> list[dict]:
+    """The members that declare the pool, every one's refusal checked first (members that do not declare it are left
+    alone and named in the result)."""
     from . import hostsessions
     pool = _hs_pool_name(req)
     nodes = _hs_nodes(db, req.target)
-    for n in nodes:
-        hostsessions.check_declare(db, n)
     mine = [n for n in nodes if pool in (hostsessions.declared(db, n["node_id"]) or {})]
     if not mine:
+        for n in nodes:
+            hostsessions.check_declare(db, n)
         raise core.ApiError(404, "unknown_pool", f"no declared pool {pool} on {req.target} (a pool made on the node is "
                                                  "removed there: sudo oarbank-node host-session-pool remove)")
+    refusals = []
+    for n in mine:
+        _hs_member(lambda: hostsessions.check_declare(db, n), n, refusals)
+    _hs_refuse(mine, refusals)
     return mine
 
 
 def _hs_pool_remove_impact(db, req):
     pool = _hs_pool_name(req)
     nodes = _hs_pool_remove_plan(db, req)
+    from . import hostsessions
     lines = []
     for n in nodes:
         leased = _hs_leased(db, n["node_id"], pool)
+        adopted = ((hostsessions.declared(db, n["node_id"]) or {}).get(pool) or {}).get("adopt")
         lines.append(f"{n['hostname']}: remove pool {pool}" + (f" ({leased} slots leased now: their jobs are killed "
-                                                               "and requeued)" if leased else ""))
-    return {"pool": pool, "nodes": lines,
+                                                               "and requeued)" if leased else "")
+                     + (" (adopted from the node: the accounts an administrator made are deleted too)" if adopted else ""))
+    mine = {n["node_id"] for n in nodes}
+    skipped = [n["hostname"] for n in _hs_nodes(db, req.target) if n["node_id"] not in mine]
+    return {"pool": pool, "nodes": lines, **({"not declared on": ", ".join(skipped)} if skipped else {}),
             "means": "Root on each node kills what runs in the pool's accounts, wipes their homes and deletes the "
                      "accounts; jobs that need the pool there wait (HOST_SESSION_POOL_MISSING). Applying it restarts the "
                      "node's host-session helper: every host session running on that node ends and its attempt is "
@@ -2454,11 +2507,15 @@ def _hs_pool_remove(db, req):
     changed = statements.refresh(db, [n["node_id"] for n in nodes])
     db.event("host_session_pool_removed", actor=req.actor, reason=f"pool {pool} on "
              f"{', '.join(n['hostname'] for n in nodes)}; new statements for {', '.join(changed) or 'none'}")
-    return {"pool": pool, "nodes": [n["node_id"] for n in nodes], "statements": changed, "pending_signature": changed}
+    skipped = [n["node_id"] for n in _hs_nodes(db, req.target) if n["node_id"] not in {m["node_id"] for m in nodes}]
+    return {"pool": pool, "nodes": [n["node_id"] for n in nodes], "not_declared": skipped, "statements": changed,
+            "pending_signature": changed}
 
 
 @_hs_err
 def _hs_pool_adopt_plan(db, req) -> tuple[dict, dict]:
+    """(node, the entry: the pool's current slots, modules and home limit, with `adopt: true`). The node's root job
+    adopts a local pool only with that flag and an equal slot count."""
     from . import hostsessions
     pool = _hs_pool_name(req)
     n = _node(db, req.target)
@@ -2467,17 +2524,25 @@ def _hs_pool_adopt_plan(db, req) -> tuple[dict, dict]:
     if p is None:
         raise core.ApiError(404, "unknown_pool", f"{n['hostname']} reports no pool {pool}")
     dec = hostsessions.declared(db, n["node_id"]) or {}
-    if (p.get("origin") or "local") != "local" or pool in dec:
+    if (p.get("origin") or "local") != "local":
         raise core.ApiError(409, "pool_not_local", f"pool {pool} on {n['hostname']} is declared already "
                                                    "(oarbank host-session pool set to change it)")
-    if len(dec) >= hostsessions.MAX_POOLS:
+    if (dec.get(pool) or {}).get("adopt"):
+        raise core.ApiError(409, "pool_not_local", f"pool {pool} on {n['hostname']} is adopted already; the node applies "
+                                                   "that once the owner signs its statement (oarbank node sign "
+                                                   f"{n['hostname']})")
+    if pool not in dec and len(dec) >= hostsessions.MAX_POOLS:
         raise core.ApiError(409, "too_many_pools", f"{n['hostname']} already has {len(dec)} declared pools; at most "
                                                    f"{hostsessions.MAX_POOLS}")
-    slots = p.get("slots")
-    if isinstance(slots, int) and slots > hostsessions.MAX_SLOTS:
-        raise core.ApiError(409, "bad_slots", f"pool {pool} has {slots} slots, more than the {hostsessions.MAX_SLOTS} a "
-                                              "declared pool may have: shrink it on the node first")
-    entry = hostsessions.check_pool_entry(pool, slots, p.get("modules") or None, p.get("home_max_gb"))
+    slots, modules, home = p.get("slots"), p.get("modules") or None, p.get("home_max_gb")
+    try:
+        entry = hostsessions.check_pool_entry(pool, slots, modules, home, adopt=True)
+    except hostsessions.HostSessionError as e:
+        what = {"bad_pool_name": f"its name {pool!r}", "bad_slots": f"its {slots!r} slots",
+                "bad_modules": f"its modules {modules!r}", "bad_home_max_gb": f"its home limit {home!r} GB"}.get(e.code)
+        raise core.ApiError(409, e.code, f"pool {pool} on {n['hostname']} cannot be adopted as the node reports it: "
+                                         f"{what or 'its entry'} is outside what a declared pool may have ({e.detail}); "
+                                         "change it on the node first (sudo oarbank-node host-session-pool create)")
     return n, entry
 
 
@@ -2485,8 +2550,11 @@ def _hs_pool_adopt_impact(db, req):
     n, entry = _hs_pool_adopt_plan(db, req)
     return {"node": f"{n['hostname']} ({n['node_id']})", "pool": _hs_pool_name(req), "slots": entry["slots"],
             "modules": entry["modules"] or "any assigned module", "home_max_gb": entry["home_max_gb"],
-            "means": "The pool made on the node becomes declared with its current size: root marks it declared and "
-                     "leaves its accounts as they are; from then on it changes only from the coordinator.",
+            "means": "The pool an administrator made on the node becomes declared with its current size, marked "
+                     "adopt in the node statement: root takes over its accounts as they are (only at that exact size) "
+                     "and from then on it changes only from the coordinator. A later remove deletes those accounts and "
+                     "their homes. Applying restarts the node's host-session helper: every host session running on "
+                     "that node ends and its attempt is requeued.",
             "then": _hs_then([n])}
 
 
