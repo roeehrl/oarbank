@@ -38,6 +38,14 @@ pools.
   changed since the last statement signed, with host-session pools and quarantine releases spelled out, and the
   statement's sha256, and keeps a record in `node-statements.json` beside the key. A change to host-session pools is
   never signed by `--yes` alone: confirm at a terminal or pass `--expect-sha256 <hex>`. `--show` signs nothing.
+- **`oarbank coordinator sign` checks and shows the move it signs**, and so does every other owner signature. Before
+  signing a move it checks the type, the pinned fleet, an epoch and issue time above the last move signed there, the
+  times and unknown fields; it shows the new coordinator's address, key fingerprint and tailnet identity, what changed
+  since the last move signed, and the sha256, and records the move in `coordinator-moves.json` beside the key. It asks
+  at a terminal; `--yes` alone never signs a move, so a script passes `--expect-sha256`. `owner rescue-move` works the
+  same way, with the hash of the request file. **`agent sign`, `coordinator-build sign`, `release sign` and
+  `update sign` now show the hash they vouch for and confirm: without a terminal they need `--yes` or
+  `--expect-sha256`** (`--show` signs nothing). `owner set` and `owner disable` refuse a coordinator of another fleet.
 - **`containers` defaults to `on_demand`.** The container VM (Colima on macOS, the WSL session on Windows) starts with
   the first job that needs it and stops when idle, instead of holding its memory all the time. Set
   `containers = always` to keep it running. Linux has no VM and is unchanged.
