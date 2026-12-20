@@ -186,7 +186,8 @@ this attempt holds a slot it can run in, `accounts` the pool's size on this node
 
 ## The node side
 
-**Provisioning** (an administrator, once per pool, on the node):
+**Provisioning** (an administrator, once per pool, on the node; 2.13 proposes declaring pools from the coordinator
+in the owner-signed statement instead: [host-session-pools.md](host-session-pools.md), D72):
 
 ```sh
 sudo oarbank-node host-session-pool create macos-ci --slots 2 [--home-max-gb 50] [--modules ci] [--dry-run]
