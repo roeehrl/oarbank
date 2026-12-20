@@ -20,7 +20,8 @@ pub const USAGE: &str = "usage: oarbank-node join [--code-stdin | --code-file PA
        oarbank-node leave
        oarbank-node doctor [--json]
        oarbank-node host-session-pool create <pool> --slots N [--home-max-gb G] [--modules m1,m2] [--dry-run]
-       oarbank-node host-session-pool list [--json] | remove <pool> [--dry-run]";
+       oarbank-node host-session-pool list [--json] | remove <pool> [--force] [--dry-run]
+       (pools the coordinator declares, origin declared, are applied by root's job: oarbank-launcher host-session-reconcile --once [--dry-run])";
 
 /// A directory removed when this is dropped: on every way out of its scope, an error or a panic included.
 struct RemovedOnDrop(PathBuf);

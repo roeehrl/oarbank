@@ -1,6 +1,8 @@
-# Host-session pools from the coordinator (2.13, proposed)
+# Host-session pools from the coordinator (2.13)
 
-Status: **proposed for 2.13**, not built. Extends [host-sessions.md](host-sessions.md) (D64–D69). Decision **D72**
+Status: **2.13**. The node's root side (the reconciler job, its trust, journal, bounds and result, the helper's release
+request, the registry's `origin`) is built as described in "The node side, as built" below; the coordinator, the
+agent's request and the console are their own parts of 2.13. Extends [host-sessions.md](host-sessions.md) (D64–D69). Decision **D72**
 below.
 
 ## The problem
@@ -70,6 +72,62 @@ What a compromised party can do afterwards:
 The owner key already lets its holder install signed agent builds that run as root, so declaring bounded accounts
 adds no power that key did not have.
 
+## The node side, as built
+
+- **Job.** `oarbank-launcher host-session-reconcile --once [--agent-home P] [--state P] [--update-state P] [--dry-run]`
+  (`host_session/reconcile.rs`), LaunchDaemon `dev.codonic.oarbank.agent.pools` (root, `RunAtLoad`, `WatchPaths` on
+  the request, log `host-sessions/reconcile.log`), installed, loaded and removed with every system agent package like
+  the update runner's job. `--state` is the host-sessions directory (registry, journal, result), `--update-state` the
+  update runner's (its `trust.json`). macOS only: elsewhere the command says it is not built for the platform (exit 2).
+  Exit 0 applied or nothing to apply, 1 refused or a pool failed, 77 without root (except `--dry-run`).
+- **Request.** `<agent home>/host-sessions/request.json`, `{"format": 1, "statement": "<signed text>", "signature":
+  "<base64>"}`. The postinstall and `service install` make the directory (the agent's account's, 0700) so launchd
+  watches the file in it.
+- **Checks, in order**, each a whole-statement refusal in `result.json`'s `error` as `"CODE: message"`, nothing changed:
+  the request's shape (`HOST_SESSION_POOLS_BAD_REQUEST`); the managed policy (`HOST_SESSION_POOLS_FORBIDDEN`: the
+  key `host_session_pools = "local"` at the top of the `dev.codonic.oarbank.agent` domain or in its `Settings`); root's
+  trust (`HOST_SESSION_POOLS_UNSIGNED`: none, `unsigned`, no keys, not root's alone, or no signature yet); the
+  signature by any pinned owner key (`HOST_SESSION_POOLS_BAD_SIGNATURE`); `type` (`BAD_REQUEST`); the node id against
+  `node_id` in the agent's `agent.json` (`HOST_SESSION_POOLS_WRONG_NODE`, also when the node has not joined); the fleet
+  against the trust's `fleet_id` when it has one (`HOST_SESSION_POOLS_WRONG_FLEET`); the seq
+  (`HOST_SESSION_POOLS_REPLAY` below the last applied); more than 4 pools or a `host_session_pools` that is not an
+  object (`HOST_SESSION_POOLS_BOUNDS`).
+- **Journal.** `host-sessions/declared.json` (0600 root): per node id, the last seq applied, the last release number
+  per pool and that run's result. Per node id so a re-join starts its own seqs, and switching the agent's node id back
+  and forth never lets an old seq in. The same seq again is a no-op that writes the same result, unless a pool failed
+  in that run: then the reconcile runs again (it plans nothing for what converged; releases are not repeated).
+- **Reconcile.** Removals and shrinks first, then adoptions and updates, then creates and grows. Grow names the next
+  numbers after the pool's highest; shrink deletes the highest-numbered slots. The helper is stopped before the first
+  change (every lease on the node ends: the agent's attempts get `host_session_unavailable` and are requeued) and started
+  again on the new registry after the last (its job removed with the last pool); a run that changes nothing leaves it
+  alone. The registry is saved after every account change, so a failure leaves it naming exactly the accounts that
+  exist; the next run (the same seq included) tries again.
+- **Adoption** is exact: a declared pool whose name is a `local` pool's and whose `slots` equals that pool's current
+  number of slots adopts it (origin becomes `declared`, `modules` and `home_max_gb` take the declared values, no
+  account changes). Any other size is `HOST_SESSION_POOL_LOCAL` for that pool, which is left alone. There is no separate
+  adopt field: the coordinator's `pool adopt` declares the pool at its current size.
+- **Per-pool errors** (`pools.<name>.error`, the pool left as it is, not removed): `HOST_SESSION_POOL_INVALID` (bad
+  name, `slots` not a whole number 1-8, `modules` not a list of module names or null, `home_max_gb` not above 0, or a
+  new or changed `home_max_gb` above the GB free on the homes' volume), `HOST_SESSION_POOL_LOCAL`,
+  `HOST_SESSION_POOL_FAILED` (an account command failed). `pools` lists every declared pool and every declared pool
+  this run removed, with its actual `slots`.
+- **Release.** `host_session_release: {"<pool>": n}`: for each n above the journal's for that pool, root asks the
+  helper (`{"op": "retry_quarantine", pool}`, root only) to clean the pool's quarantined slots now. Any pool, `local`
+  included: it only cleans again sooner than the 5-minute retry. A helper that does not answer has none to release (its
+  start cleans every slot).
+- **Result.** `host-sessions/result.json` (0644, the directory 0711), written atomically on every run; with no request
+  it repeats the last result of this node's journal, else `{"seq": null, "error": null, "pools": {}}`.
+- **On the node.** `oarbank-node host-session-pool list` shows each pool's `origin` and the last result; its `--json`
+  adds `declared` (the result). The helper's `status` carries `origin` per pool. A manual `remove` of a declared pool is
+  refused, naming `oarbank host-session pool remove <node> <pool>`, unless `--force` (the next statement makes it again
+  while it is declared). Manual `create` and `remove` of `local` pools are unchanged.
+- **Test mode.** With `OARBANK_HOST_SESSION_TEST_DIR=D` (refused to root) the registry, journal and result are in D,
+  the agent home D/agent, the trust D/update/trust.json, the policy D/policy.json; a slot is the test's own account with
+  its home under D/homes, and the test runs its own helper.
+- **Trust of the node id.** The node id comes from the agent's own `agent.json`: a compromised agent could hand root
+  another node's statement of the same fleet. It is still owner-signed and bounded, and the per-node journal stops it
+  replaying an old one of this node.
+
 ## The coordinator
 
 - Operations: `hostsessions.pool_set` (T2: create or resize), `hostsessions.pool_remove` (T2, typed confirmation
@@ -92,8 +150,11 @@ Linux or Windows reconciler comes with host sessions on those platforms.
 
 ## Verification
 
-- Unit (Rust, no root): signature and seq checks against a test trust; the reconcile plan (create, grow, shrink,
-  remove, leave `local` pools alone) printed as `--dry-run`; bounds refusals; replayed and lower seq refused.
+- Unit (Rust, no root, built): signature, foreign key and tampering, no trust and unsigned, node, fleet and type,
+  replayed and lower seqs, the same seq, the per-node journal, the managed policy; the plan (create, grow, shrink,
+  update, remove, adopt at the exact size, leave `local` pools alone, a colliding size refused); bounds; a failed pool
+  kept as made and tried again; `--dry-run` changes nothing; releases once per rising number; the helper's
+  `retry_quarantine`; the command in test mode (result 0644, journal 0600).
 - End to end without root: the helper's test mode with a fake registry; the coordinator's operations, statements and
   CLI in the Python suite.
 - Owner check on a real Mac: declare a pool of 1 slot, sign, see it appear in `oarbank-node host-session-pool list`

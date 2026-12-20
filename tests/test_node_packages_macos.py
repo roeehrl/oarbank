@@ -25,6 +25,7 @@ UNINSTALL = MACOS / "oarbank-uninstall"
 POLICY = MACOS / "dev.codonic.oarbank.agent.policy.plist"
 HELPER_JOB = MACOS / "dev.codonic.oarbank.agent.helper.plist"
 UPDATE_JOB = MACOS / "dev.codonic.oarbank.agent.update.plist"
+POOLS_JOB = MACOS / "dev.codonic.oarbank.agent.pools.plist"
 NODE_APP = MACOS / "node" / "NodeApp.swift"
 ELEVATION = MACOS / "node" / "Elevation.swift"
 HELPER = MACOS / "node" / "NodeHelper.swift"
@@ -399,13 +400,43 @@ def test_the_update_runner_job_runs_update_run_once_on_the_agents_request():
     assert job["StandardOutPath"] == job["StandardErrorPath"] == "/Library/Application Support/Oarbank/update/logs/runner.log"
     assert job["Umask"] == 0o077
     text = PACKAGE.read_text(encoding="utf-8")
-    assert "for job in dev.codonic.oarbank.agent.policy dev.codonic.oarbank.agent.helper dev.codonic.oarbank.agent.update; do" in text
+    assert ("for job in dev.codonic.oarbank.agent.policy dev.codonic.oarbank.agent.helper dev.codonic.oarbank.agent.update "
+            "dev.codonic.oarbank.agent.pools; do") in text
+
+
+def test_the_pools_job_reconciles_once_on_the_agents_request():
+    with open(POOLS_JOB, "rb") as f:
+        job = plistlib.load(f)
+    assert job["Label"] == "dev.codonic.oarbank.agent.pools" and POOLS_JOB.name == job["Label"] + ".plist"
+    assert job["ProgramArguments"] == ["/Library/Oarbank/bin/oarbank-launcher", "host-session-reconcile", "--once"]
+    assert job["WatchPaths"] == ["/Library/Application Support/Oarbank/agent/host-sessions/request.json"]
+    assert job["RunAtLoad"] is True and "KeepAlive" not in job
+    assert "UserName" not in job and "GroupName" not in job                 # root's
+    assert job["StandardOutPath"] == job["StandardErrorPath"] == "/Library/Application Support/Oarbank/host-sessions/reconcile.log"
+    assert job["Umask"] == 0o077
+    reconcile = (REPO / "rust/crates/oarbank-launcher/src/host_session/reconcile.rs").read_text(encoding="utf-8")
+    assert 'pub const JOB: &str = "dev.codonic.oarbank.agent.pools";' in reconcile
+
+
+@unix
+def test_the_pools_job_is_loaded_with_its_directories(tmp_path):
+    mac = Mac(tmp_path)
+    (mac.support / "agent").mkdir(parents=True)
+    out, calls = mac.run(COMMAND_LINE_INSTALL="1")
+    assert out.returncode == 0
+    job = f"{mac.root}/Library/LaunchDaemons/dev.codonic.oarbank.agent.pools.plist"
+    assert calls.index("bootout system/dev.codonic.oarbank.agent.pools") < calls.index(f"bootstrap system {job}")
+    # the result's directory traversable, the request's the agent account's alone, made before the job loads
+    assert (mac.support / "host-sessions").stat().st_mode & 0o777 == 0o711
+    assert (mac.support / "agent/host-sessions").stat().st_mode & 0o777 == 0o700
+    assert f"chown _oarbank:_oarbank {mac.support}/agent/host-sessions" in calls
+    assert calls.index("agent/host-sessions") < calls.index(f"bootstrap system {job}")
 
 
 def test_every_node_job_belongs_to_oarbank_node_in_login_items():
     # System Settings, Login Items, Allow in the Background groups launchd jobs by AssociatedBundleIdentifiers: without
     # it they show under the signing team's name, and switching that off silently stops the node
-    for path in (POLICY, HELPER_JOB, UPDATE_JOB):
+    for path in (POLICY, HELPER_JOB, UPDATE_JOB, POOLS_JOB):
         with open(path, "rb") as f:
             assert plistlib.load(f)["AssociatedBundleIdentifiers"] == ["dev.codonic.oarbank.node"], path.name
     assert _info_plist()["CFBundleIdentifier"] == "dev.codonic.oarbank.node"
@@ -419,7 +450,7 @@ def test_every_node_job_belongs_to_oarbank_node_in_login_items():
 
 @pytest.mark.skipif(not shutil.which("plutil"), reason="macOS plutil")
 def test_the_policy_job_lints():
-    for job in (POLICY, HELPER_JOB, UPDATE_JOB):
+    for job in (POLICY, HELPER_JOB, UPDATE_JOB, POOLS_JOB):
         assert subprocess.run(["plutil", "-lint", str(job)], capture_output=True).returncode == 0, job
 
 
@@ -438,6 +469,9 @@ def test_the_uninstaller_removes_the_app_the_policy_job_and_oarbank_node():
     assert '/bin/launchctl bootout "system/$UPDATE"' in text and '/bin/rm -f "/Library/LaunchDaemons/$UPDATE.plist"' in text
     assert text.index('bootout "system/$UPDATE"') < text.index("oarbank-launcher\" remove")
     assert '/bin/rm -rf "/Library/Application Support/Oarbank/update"' in text
+    assert "POOLS=dev.codonic.oarbank.agent.pools" in text
+    assert '/bin/launchctl bootout "system/$POOLS"' in text and '/bin/rm -f "/Library/LaunchDaemons/$POOLS.plist"' in text
+    assert text.index('bootout "system/$POOLS"') < text.index("oarbank-launcher\" remove")
     assert text.index("remove-rights") < text.index("/bin/rm -rf /Library/Oarbank")
     # the policy job goes before the node's removal, so no profile joins it again on the way out
     assert text.index("bootout") < text.index("oarbank-launcher\" remove")
@@ -847,7 +881,8 @@ def test_the_package_builds_signs_and_ships_the_app_the_join_window_and_the_poli
     assert 'JOIN="$WORK/root/Library/Oarbank/share/join"' in text
     assert "for f in join-window.py join-window.html; do" in text and '"$REPO/deploy/node/$f"' in text
     assert "the package has no join window" in text and "exit 1" in text
-    assert "for job in dev.codonic.oarbank.agent.policy dev.codonic.oarbank.agent.helper dev.codonic.oarbank.agent.update; do" in text
+    assert ("for job in dev.codonic.oarbank.agent.policy dev.codonic.oarbank.agent.helper dev.codonic.oarbank.agent.update "
+            "dev.codonic.oarbank.agent.pools; do") in text
     assert 'plutil -lint -s "$REPO/deploy/macos/$job.plist"' in text
     assert 'install -m 644 "$REPO/deploy/macos/$job.plist" "$WORK/root/Library/LaunchDaemons/"' in text
     # root:wheel for the daemon's plist (launchd refuses another owner) and a bundle pinned to /Applications

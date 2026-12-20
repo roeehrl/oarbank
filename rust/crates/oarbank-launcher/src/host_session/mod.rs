@@ -4,6 +4,9 @@
 //! - `oarbank-node host-session-pool create|list|remove` (pool.rs): an administrator makes a pool of dedicated,
 //!   hidden, non-admin accounts, one per slot, records it in the root-owned registry and installs the helper's
 //!   LaunchDaemon.
+//! - `oarbank-launcher host-session-reconcile --once` (reconcile.rs, D72): root's job that applies the pools the owner
+//!   declared in the signed node statement the agent hands it, with the same account code, never touching the
+//!   administrator's own (`local`) pools.
 //! - `oarbank-launcher host-session-helper` (helper.rs): the root helper. It owns the slot state machine (machine.rs),
 //!   serves the agent's account on a Unix socket, starts commands as a slot's account (`launchctl asuser` and the
 //!   privilege-dropping shim `host-session-exec`, exec.rs), signals, lowers and measures the account's processes,
@@ -19,6 +22,7 @@ pub mod machine;
 pub mod os;
 pub mod pf;
 pub mod pool;
+pub mod reconcile;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -41,6 +45,9 @@ pub const TEST_NETWORK_ENV: &str = "OARBANK_HOST_SESSION_TEST_NETWORK";
 /// runs a helper of its own beside the node's (tests/rust/test_agent_host_session.py). Only root reads it: the
 /// LaunchDaemon's environment is root's.
 pub const DIR_ENV: &str = "OARBANK_HOST_SESSION_DIR";
+/// Tests that set the test mode's variables hold this: the process's environment is shared by its threads.
+#[cfg(test)]
+pub(crate) static TEST_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// The default bound on a slot's home (D68).
 pub const HOME_MAX_GB: f64 = 50.0;
 
@@ -53,6 +60,26 @@ pub struct Slot {
     pub home: PathBuf,
 }
 
+/// Who made a pool (docs/design/host-session-pools.md, D72): an administrator on the node (`local`, the default for a
+/// registry written before 2.13), or root's reconciler from the owner-signed node statement (`declared`). The
+/// reconciler never touches a `local` pool, except to adopt one the statement declares with its exact size.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    #[default]
+    Local,
+    Declared,
+}
+
+impl Origin {
+    pub fn name(self) -> &'static str {
+        match self {
+            Origin::Local => "local",
+            Origin::Declared => "declared",
+        }
+    }
+}
+
 /// A pool: its accounts and the owner's bounds.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Pool {
@@ -63,6 +90,8 @@ pub struct Pool {
     /// Modules this pool serves (empty: any module the owner assigned to the node).
     #[serde(default)]
     pub modules: Vec<String>,
+    #[serde(default)]
+    pub origin: Origin,
 }
 
 fn default_home_max() -> f64 {
@@ -156,10 +185,11 @@ impl Paths {
 }
 
 /// `host-session-helper`, `host-session-exec`, `host-session-sweep`, `host-session-wipe`, `host-session-probe`,
-/// `host-session-pool`: the launcher's subcommands for host sessions. Returns the process's exit code.
+/// `host-session-pool`, `host-session-reconcile`: the launcher's subcommands for host sessions. Returns the process's exit code.
 pub fn main(cmd: &str, rest: &[String]) -> Result<i32> {
     match cmd {
         "host-session-pool" => pool::main(rest),
+        "host-session-reconcile" => reconcile::main(rest),
         #[cfg(unix)]
         "host-session-helper" => helper::main(rest),
         #[cfg(not(unix))]
@@ -192,7 +222,7 @@ mod tests {
         let p = t.path().join("hs").join("pools.json");
         let r = Registry { version: 1, agent_account: "_oarbank".into(), agent_uid: 499, agent_gid: 499,
                            agent_home: "/Library/Application Support/Oarbank/agent".into(),
-                           pools: vec![Pool { name: "ci".into(), home_max_gb: 20.0, modules: vec!["ci".into()],
+                           pools: vec![Pool { name: "ci".into(), home_max_gb: 20.0, modules: vec!["ci".into()], origin: Origin::Declared,
                                               slots: vec![Slot { name: "obhs-ci-1".into(), uid: 601, gid: 601, home: "/Users/obhs-ci-1".into() }] }] };
         r.save(&p).unwrap();
         assert_eq!(Registry::load(&p).unwrap(), r);
@@ -203,5 +233,9 @@ mod tests {
         }
         std::fs::write(&p, br#"{"version": 2, "agent_account": "x", "agent_uid": 1, "agent_gid": 1, "agent_home": "/"}"#).unwrap();
         assert!(Registry::load(&p).unwrap_err().to_string().contains("version 2"));
+        // a registry from before 2.13 has no origin: its pools are the administrator's
+        std::fs::write(&p, br#"{"version": 1, "agent_account": "x", "agent_uid": 1, "agent_gid": 1, "agent_home": "/",
+                               "pools": [{"name": "ci", "slots": []}]}"#).unwrap();
+        assert_eq!(Registry::load(&p).unwrap().pools[0].origin, Origin::Local);
     }
 }

@@ -16,6 +16,10 @@
 #     `available` marker in it), its logs root's alone. Then `oarbank-launcher update-trust --from-agent` pins the
 #     owner anchors the agent pinned as root's update trust, while an administrator installs (when trust is pinned
 #     already it leaves it, and makes the marker readable again; it does nothing when the node has no anchors yet).
+#   - The host-session pools job (dev.codonic.oarbank.agent.pools, PLAN D72; docs/design/host-session-pools.md):
+#     (re)loaded. Its state directory beside the pool registry is root's alone (its log, journal and registry), but
+#     traversable for the world-readable result.json the agent reports; a system install's request directory
+#     (agent/host-sessions, the agent's account's) is made so launchd can watch the request in it.
 #   - An upgrade (a node set up in either scope) makes the package's agent the current one (`oarbank-launcher install`:
 #     the package is the unit, D57: the launcher, helpers, app, runtime and agent move together), renders the service's
 #     job again with the new launcher's keys (`oarbank-launcher service refresh`: a 2.8 job has no ExitTimeOut, so
@@ -33,6 +37,7 @@ LABEL=dev.codonic.oarbank.agent
 POLICY=dev.codonic.oarbank.agent.policy
 HELPER=dev.codonic.oarbank.agent.helper
 UPDATE=dev.codonic.oarbank.agent.update
+POOLS=dev.codonic.oarbank.agent.pools
 SUPPORT="/Library/Application Support/Oarbank"
 APP="/Applications/Oarbank Node.app"
 MANAGED="/Library/Managed Preferences/$LABEL.plist"
@@ -81,6 +86,25 @@ else
         || { /bin/sleep 1; /bin/launchctl bootstrap system "/Library/LaunchDaemons/$UPDATE.plist" 2>/dev/null; } \
         || echo "Oarbank: the update runner starts at the next restart"
 fi
+
+# root's host-session pools job (D72): its directory root's, traversable (the agent reads result.json in it), its
+# files owner-only (the job's Umask, the registry's own mode); the request's directory, the agent account's, when a
+# system install has a home, so launchd watches the request in it. Reloaded like the others: it runs in seconds
+/bin/mkdir -p "$SUPPORT/host-sessions"
+/usr/sbin/chown root:wheel "$SUPPORT/host-sessions" 2>/dev/null
+/bin/chmod 711 "$SUPPORT/host-sessions" 2>/dev/null
+if [ -d "$SUPPORT/agent" ]; then
+    acct=$(/usr/bin/plutil -extract UserName raw -o - "/Library/LaunchDaemons/$LABEL.plist" 2>/dev/null)
+    [ -n "$acct" ] || acct=_oarbank
+    /bin/mkdir -p "$SUPPORT/agent/host-sessions"
+    /usr/sbin/chown "$acct:$acct" "$SUPPORT/agent/host-sessions" 2>/dev/null \
+        || /usr/sbin/chown "$acct" "$SUPPORT/agent/host-sessions" 2>/dev/null
+    /bin/chmod 700 "$SUPPORT/agent/host-sessions" 2>/dev/null
+fi
+/bin/launchctl bootout "system/$POOLS" 2>/dev/null
+/bin/launchctl bootstrap system "/Library/LaunchDaemons/$POOLS.plist" 2>/dev/null \
+    || { /bin/sleep 1; /bin/launchctl bootstrap system "/Library/LaunchDaemons/$POOLS.plist" 2>/dev/null; } \
+    || echo "Oarbank: the host-session pools job starts at the next restart"
 
 # inbound listeners (docs/design/inbound-listeners.md): with the Application Firewall on, an agent it does not list gets a
 # prompt at its first incoming connection, which holds every connection while nobody answers it (measured on macOS 26):
