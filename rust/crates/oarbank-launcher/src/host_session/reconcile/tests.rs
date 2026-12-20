@@ -29,7 +29,7 @@ struct Fake {
 impl Ops for Fake {
     fn new_registry(&self) -> Result<Registry> {
         Ok(Registry { version: 1, agent_account: "_oarbank".into(), agent_uid: 499, agent_gid: 499, agent_home: "/agent".into(), pools: vec![],
-                      pending: vec![] })
+                      pending: vec![], retired: vec![] })
     }
     fn used_ids(&self) -> Result<Vec<u32>> {
         Ok(vec![600, 601])
@@ -165,7 +165,7 @@ fn pool(name: &str, n: usize, origin: Origin) -> Pool {
 }
 
 fn registry(pools: Vec<Pool>) -> Registry {
-    Registry { version: 1, agent_account: "_oarbank".into(), agent_uid: 499, agent_gid: 499, agent_home: "/agent".into(), pools, pending: vec![] }
+    Registry { version: 1, agent_account: "_oarbank".into(), agent_uid: 499, agent_gid: 499, agent_home: "/agent".into(), pools, pending: vec![], retired: vec![] }
 }
 
 /// Plan a declaration against `r` and execute it.
@@ -424,10 +424,21 @@ fn grow_adds_the_next_numbers_and_shrink_drains_the_highest() {
     assert!(apply(&mut r, json!({"ci": {"slots": 1}}), &mut m).is_empty());
     assert_eq!(m.log, ["stop helper", "delete obhs-ci-4", "delete obhs-ci-3", "delete obhs-ci-2", "start helper 1"]);
     assert_eq!(r.as_ref().unwrap().pools[0].slots.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["obhs-ci-1"]);
-    // the last declared pool removed: the helper's job goes
+    // the deleted slots' ids are retired, and growing again never hands them out
+    assert_eq!(r.as_ref().unwrap().retired, vec![602, 603, 612]);
+    m.log.clear();
+    assert!(apply(&mut r, json!({"ci": {"slots": 2}}), &mut m).is_empty());
+    assert_eq!(m.log, ["make obhs-ci-2 604", "start helper 1"]);
+    assert!(apply(&mut r, json!({"ci": {"slots": 1}}), &mut m).is_empty());
+    // the last declared pool removed: the helper's job goes, and every id it had is retired
     m.log.clear();
     assert!(apply(&mut r, json!({}), &mut m).is_empty());
     assert_eq!(m.log, ["stop helper", "delete obhs-ci-1", "start helper 0"]);
+    assert_eq!(r.as_ref().unwrap().retired, vec![602, 603, 604, 611, 612]);
+    m.log.clear();
+    assert!(apply(&mut r, json!({"vm": {"slots": 1}}), &mut m).is_empty());
+    assert_eq!(m.log, ["make obhs-vm-1 605", "start helper 1"], "another pool never gets a retired id");
+    assert!(apply(&mut r, json!({}), &mut m).is_empty());
     // nothing to do: the helper is left alone
     m.log.clear();
     assert!(apply(&mut r, json!({}), &mut m).is_empty());
@@ -466,7 +477,9 @@ fn a_failed_pool_is_reported_rolled_back_and_tried_again_on_the_same_seq_with_a_
     let out = go_at(&n.w, &mut m, 1200.0);
     assert!(out.pools.values().all(|p| p.ok), "{out:?}");
     assert_eq!(out.pools["ci"].slots, 2);
-    assert!(m.log.contains(&"make obhs-ci-2 603".to_string()), "the free id between: {:?}", m.log);
+    // the ids the two failed creations had (603, then 605) are retired: never given again, the next free one is
+    assert_eq!(m.reg.as_ref().unwrap().retired, vec![603, 605]);
+    assert!(m.log.contains(&"make obhs-ci-2 606".to_string()), "a new id, not a failed one's: {:?}", m.log);
     assert_eq!(journal(&n.w).retry, Retry::default());
 }
 
@@ -737,6 +750,8 @@ fn unfinished_slots_are_finished_by_the_next_run() {
     assert_eq!(out.error, None);
     assert!(m.reg.as_ref().unwrap().pending.is_empty() && m.accounts == ["obhs-ci-1".to_string()].into());
     assert_eq!(m.reg.as_ref().unwrap().pools[0].slots.len(), 1, "the pool's own slot is left alone");
+    // both finished slots' ids are retired (the rolled-back creation's too: something may have run as it)
+    assert_eq!(m.reg.as_ref().unwrap().retired, vec![650, 651]);
 }
 
 #[test]
@@ -748,6 +763,7 @@ fn a_deletion_that_fails_leaves_a_record_and_a_create_whose_rollback_fails_too()
     assert!(errs["ci"].starts_with(POOL_FAILED), "{errs:?}");
     let reg = r.as_ref().unwrap();
     assert_eq!((reg.pools[0].slots.len(), reg.pending.len(), reg.pending[0].op), (1, 1, PendingOp::Delete));
+    assert_eq!(reg.retired, vec![612], "retired with the pending record, before its account is touched");
     assert_eq!(m.log.last().unwrap(), "start helper 1", "the helper restarts after it was stopped: {:?}", m.log);
     // a creation that fails, and whose rollback fails: recorded for the next run
     let mut m = Fake { fail_make: Some("obhs-vm-1".into()), fail_delete: Some("obhs-vm-1".into()), ..Default::default() };
@@ -757,6 +773,7 @@ fn a_deletion_that_fails_leaves_a_record_and_a_create_whose_rollback_fails_too()
     let reg = r.unwrap();
     assert!(reg.pools.is_empty());
     assert_eq!((reg.pending.len(), reg.pending[0].op, reg.pending[0].slot.uid), (1, PendingOp::Create, 602));
+    assert_eq!(reg.retired, vec![602]);
 }
 
 #[test]

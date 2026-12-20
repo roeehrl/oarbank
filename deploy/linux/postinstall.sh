@@ -5,7 +5,8 @@
 #
 # Upgrade of a joined node (it holds agent.json): make the package's agent the current one (`oarbank-launcher install`:
 # the package is the unit, PLAN D57, so the launcher, runtime and agent move together, whether an administrator or the
-# update runner installs it), render the service's unit again with the new launcher's settings (`oarbank-launcher
+# update runner installs it), as the node's account: it owns its home and could swap any path in it for a link (or a
+# hard link to a root file), so root never writes or chowns there. Then render the service's unit again with the new launcher's settings (`oarbank-launcher
 # service refresh`: a 2.8 unit has no TimeoutStopSec) and restart it on the new launcher, and every person's session
 # helper on the new agent binary. Setup does not run: the node keeps its identity and its coordinator.
 #
@@ -32,6 +33,17 @@ UNIT=dev.codonic.oarbank.agent.service
 UPDATE=dev.codonic.oarbank.agent.update
 AGENT_HOME=/var/lib/oarbank/agent
 
+# a command as the node's account (runuser, from util-linux; setpriv where it is missing)
+as_account() {
+    if command -v runuser >/dev/null 2>&1; then
+        runuser -u oarbank -- "$@"
+    elif command -v setpriv >/dev/null 2>&1; then
+        setpriv --reuid=oarbank --regid=oarbank --init-groups -- "$@"
+    else
+        return 1
+    fi
+}
+
 update_runner() {
     "$L" update-trust --from-agent >/dev/null 2>&1
     [ -d /run/systemd/system ] || return 0
@@ -47,11 +59,9 @@ if command -v update-desktop-database >/dev/null 2>&1; then
 fi
 
 if [ -f "$AGENT_HOME/agent.json" ]; then
-    # the package's agent, owned by the node's account like the rest of its home, before the service restarts on it
-    if "$L" --home "$AGENT_HOME" install /usr/lib/oarbank/oarbank-agent >/dev/null 2>&1; then
-        chown -R oarbank:oarbank "$AGENT_HOME/versions" 2>/dev/null
-        chown -h oarbank:oarbank "$AGENT_HOME/current" 2>/dev/null
-    else
+    # the package's agent, made current by the node's account (its files the account's like the rest of its home),
+    # before the service restarts on it
+    if ! as_account "$L" --home "$AGENT_HOME" install /usr/lib/oarbank/oarbank-agent >/dev/null 2>&1; then
         echo "Oarbank: the package's agent could not be made current; the service keeps the agent it had"
     fi
     "$L" service refresh --system >/dev/null 2>&1 || systemctl try-restart "$UNIT" 2>/dev/null || true

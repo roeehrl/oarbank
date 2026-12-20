@@ -394,6 +394,8 @@ fn create_slot(r: &mut Registry, pool: &str, i: usize, id: u32, ops: &mut dyn Op
             Ok(s)
         }
         Err(e) => {
+            // an id handed to a creation that failed is never given again: whatever ran or was left as it stays its own
+            r.retire(&pending.slot);
             let undo = ops.delete_slot(pool, &pending.slot);
             if undo.is_ok() {
                 r.pending.retain(|p| p != &pending);
@@ -408,12 +410,13 @@ fn create_slot(r: &mut Registry, pool: &str, i: usize, id: u32, ops: &mut dyn Op
 }
 
 /// Delete a pool's slot: out of the pool and recorded as pending first, then its account; the record goes once the
-/// account, group and home are gone.
+/// account, group and home are gone. Its ids are retired with the pending record: never given to another account.
 fn remove_slot(r: &mut Registry, pool: &str, slot: Slot, ops: &mut dyn Ops) -> Result<()> {
     if let Some(p) = r.pools.iter_mut().find(|p| p.name == pool) {
         p.slots.retain(|s| s != &slot);
     }
     let pending = Pending { pool: pool.into(), op: PendingOp::Delete, slot };
+    r.retire(&pending.slot);
     r.pending.push(pending.clone());
     ops.save(r)?;
     ops.delete_slot(pool, &pending.slot)?;
@@ -422,12 +425,14 @@ fn remove_slot(r: &mut Registry, pool: &str, slot: Slot, ops: &mut dyn Ops) -> R
 }
 
 /// Finish the account changes a run left pending (a crash, or a failure halfway): each slot's account, group and home
-/// deleted (a creation is rolled back, never completed: the plan makes the slot again). The errors, one per slot.
+/// deleted (a creation is rolled back, never completed: the plan makes the slot again, under a new id) and its ids
+/// retired. The errors, one per slot.
 pub fn recover_pending(r: &mut Registry, ops: &mut dyn Ops) -> Vec<String> {
     let mut errors = vec![];
     for p in r.pending.clone() {
         match ops.delete_slot(&p.pool, &p.slot) {
             Ok(()) => {
+                r.retire(&p.slot);
                 r.pending.retain(|x| x != &p);
                 if let Err(e) = ops.save(r) {
                     errors.push(format!("{e:#}"));
@@ -1038,7 +1043,7 @@ impl Ops for MacOps {
         let (uid, gid) = pool::account(pool::AGENT_ACCOUNT).with_context(|| format!("no account {}: is this a system install of the node?",
                                                                                    pool::AGENT_ACCOUNT))?;
         Ok(Registry { version: 1, agent_account: pool::AGENT_ACCOUNT.into(), agent_uid: uid, agent_gid: gid,
-                      agent_home: self.w.agent_home.clone(), pools: vec![], pending: vec![] })
+                      agent_home: self.w.agent_home.clone(), pools: vec![], pending: vec![], retired: vec![] })
     }
     fn used_ids(&self) -> Result<Vec<u32>> {
         pool::used_ids()
@@ -1101,7 +1106,7 @@ impl Ops for TestOps {
     fn new_registry(&self) -> Result<Registry> {
         let (uid, gid) = me();
         Ok(Registry { version: 1, agent_account: "test".into(), agent_uid: uid, agent_gid: gid, agent_home: self.w.agent_home.clone(),
-                      pools: vec![], pending: vec![] })
+                      pools: vec![], pending: vec![], retired: vec![] })
     }
     fn used_ids(&self) -> Result<Vec<u32>> {
         Ok(vec![])

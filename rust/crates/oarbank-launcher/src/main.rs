@@ -12,6 +12,8 @@
 mod container_support;
 mod host_session;
 mod node;
+#[cfg(unix)]
+mod rootfs;
 mod setup;
 mod update;
 #[cfg_attr(target_os = "macos", path = "svc_launchd.rs")]
@@ -135,27 +137,54 @@ fn install(home: &Home, binary: &Path) -> Result<String> {
     let data = std::fs::read(binary).with_context(|| format!("reading {}", binary.display()))?;
     let target = install_path(&data).context("the binary embeds no oarbank-agent version")?;
     let (rel, name) = target.rsplit_once('/').expect("versions/<v>/<name>");
-    let dir = home.0.join(rel);
-    std::fs::create_dir_all(&dir)?;
-    let dst = dir.join(name);
-    if std::fs::read(&dst).ok().as_deref() != Some(&data[..]) {
-        let tmp = dir.join(".oarbank-agent.tmp");
-        std::fs::write(&tmp, &data)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-        }
-        rename(&tmp, &dst)?;
-    }
+    write_version(home, rel, name, &data)?;
     home.point(&target)?;
     let rel = rel.to_string();
     // an agent-only self-update staged or on trial would put its own build back over this one at the next start
     // (before_start): the installed agent wins, and the coordinator offers that update again if it still applies
     if home.read_upgrade().is_some_and(|u| matches!(u["state"].as_str(), Some("staged" | "trial"))) {
-        let _ = std::fs::remove_file(home.upgrade());
+        remove_upgrade(home);
     }
     Ok(rel)
+}
+
+/// Put the agent `data` at `<home>/<rel>/<name>` (mode 0755) unless it is there already. Root runs this in a home the
+/// node's account owns (`oarbank-node join`, the update runner), which could have put a link anywhere in it: below the
+/// home nothing is followed, and the file is written new under a temporary name and renamed into place (rootfs.rs).
+#[cfg(unix)]
+fn write_version(home: &Home, rel: &str, name: &str, data: &[u8]) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    std::fs::create_dir_all(&home.0)?;
+    let dir = rootfs::open_below(&home.0, rel, Some(0o755)).with_context(|| home.0.join(rel).display().to_string())?;
+    let n = std::ffi::OsStr::new(name);
+    if rootfs::read_at(dir.as_raw_fd(), n, data.len() as u64)?.as_deref() != Some(data) {
+        rootfs::replace_at(dir.as_raw_fd(), n, data, 0o755, None).with_context(|| home.0.join(rel).join(name).display().to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_version(home: &Home, rel: &str, name: &str, data: &[u8]) -> Result<()> {
+    let dir = home.0.join(rel);
+    std::fs::create_dir_all(&dir)?;
+    let dst = dir.join(name);
+    if std::fs::read(&dst).ok().as_deref() != Some(data) {
+        let tmp = dir.join(".oarbank-agent.tmp");
+        std::fs::write(&tmp, data)?;
+        rename(&tmp, &dst)?;
+    }
+    Ok(())
+}
+
+/// `state/upgrade.json` removed (never through a link in the home: root may be the one removing it).
+fn remove_upgrade(home: &Home) {
+    #[cfg(unix)]
+    if let Ok(d) = rootfs::open_below(&home.0, "state", None) {
+        use std::os::fd::AsRawFd;
+        let _ = rootfs::unlink_at(d.as_raw_fd(), std::ffi::OsStr::new("upgrade.json"));
+    }
+    #[cfg(not(unix))]
+    let _ = std::fs::remove_file(home.upgrade());
 }
 
 /// The update runner's step: make the package's agent `bin` (its content `data`) current with `install`. Installing

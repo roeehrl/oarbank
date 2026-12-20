@@ -115,6 +115,11 @@ pub struct Registry {
     /// helper never serves them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending: Vec<Pending>,
+    /// Ids of slots deleted or rolled back (a manual `remove`, the reconciler's shrink, remove and rollback), never
+    /// given to another account: one that reused an id would own every file the old account left outside its home
+    /// (/private/tmp, /Users/Shared, ...). Ascending, no duplicates; the range up to 60000 is ample.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired: Vec<u32>,
 }
 
 /// An account change root's reconciler has begun: the slot it is making (`create`) or deleting (`delete`).
@@ -165,9 +170,20 @@ impl Registry {
         self.pools.iter().find(|p| p.name == name)
     }
 
-    /// Every uid and gid the registry names: its pools' slots and the pending ones.
+    /// Every uid and gid no new slot may take: its pools' slots, the pending ones and the retired ones.
     pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.slots().map(|(_, s)| s).chain(self.pending.iter().map(|p| &p.slot)).flat_map(|s| [s.uid, s.gid])
+            .chain(self.retired.iter().copied())
+    }
+
+    /// Retire a slot's uid and gid: no later account is given them (recorded before or as the slot is deleted or its
+    /// creation rolled back; the caller saves the registry).
+    pub fn retire(&mut self, s: &Slot) {
+        for id in [s.uid, s.gid] {
+            if let Err(i) = self.retired.binary_search(&id) {
+                self.retired.insert(i, id);
+            }
+        }
     }
 
     /// Every slot of every pool, with its pool's name.
@@ -250,7 +266,7 @@ mod tests {
                            agent_home: "/Library/Application Support/Oarbank/agent".into(),
                            pools: vec![Pool { name: "ci".into(), home_max_gb: 20.0, modules: vec!["ci".into()], origin: Origin::Declared,
                                               slots: vec![Slot { name: "obhs-ci-1".into(), uid: 601, gid: 601, home: "/Users/obhs-ci-1".into() }] }],
-                           pending: vec![] };
+                           pending: vec![], retired: vec![600, 602] };
         r.save(&p).unwrap();
         assert_eq!(Registry::load(&p).unwrap(), r);
         #[cfg(unix)]
@@ -264,5 +280,29 @@ mod tests {
         std::fs::write(&p, br#"{"version": 1, "agent_account": "x", "agent_uid": 1, "agent_gid": 1, "agent_home": "/",
                                "pools": [{"name": "ci", "slots": []}]}"#).unwrap();
         assert_eq!(Registry::load(&p).unwrap().pools[0].origin, Origin::Local);
+        // ... and no retired ids
+        assert!(Registry::load(&p).unwrap().retired.is_empty());
+    }
+
+    #[test]
+    fn retired_ids_are_kept_sorted_once_and_count_as_taken() {
+        let mut r = Registry { version: 1, agent_account: "x".into(), agent_uid: 1, agent_gid: 1, agent_home: "/".into(),
+                               pools: vec![], pending: vec![], retired: vec![] };
+        let slot = |id| Slot { name: "obhs-ci-1".into(), uid: id, gid: id, home: "/Users/obhs-ci-1".into() };
+        r.retire(&slot(605));
+        r.retire(&slot(601));
+        r.retire(&slot(605));
+        assert_eq!(r.retired, vec![601, 605]);
+        assert_eq!(r.ids().collect::<Vec<_>>(), vec![601, 605]);
+        assert_eq!(pool::free_ids(&r.ids().collect::<Vec<_>>(), 3), vec![600, 602, 603]);
+        // an empty list is not written, so a registry without retired ids reads as before
+        let t = tempfile::Builder::new().prefix("obhs-ret-").tempdir().unwrap();
+        let p = t.path().join("pools.json");
+        r.retired.clear();
+        r.save(&p).unwrap();
+        assert!(!std::fs::read_to_string(&p).unwrap().contains("retired"));
+        r.retire(&slot(700));
+        r.save(&p).unwrap();
+        assert_eq!(Registry::load(&p).unwrap().retired, vec![700]);
     }
 }

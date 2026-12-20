@@ -203,13 +203,16 @@ a manual `remove` of a `declared` pool is refused without `--force` (the coordin
 pool remove`). Root's reconciler pins the node id it applies statements for; `sudo oarbank-node host-session-pool
 repin` clears it after a legitimate re-join (`oarbank-node leave` as root does too).
 
-`create` makes `--slots` accounts `obhs-<pool>-<n>` with `dscl` (uids from 600 up, a group of their own, shell
+`create` makes `--slots` accounts `obhs-<pool>-<n>` with `dscl` (uids from 600 up, never one the registry has retired,
+a group of their own with the same id, shell
 `/usr/bin/false`, `IsHidden 1`, no password, `AuthenticationAuthority ;DisabledTags;SecureToken;` so no account takes a
 Secure Token or a FileVault unlock), their homes under `/Users`, records the pool in the root-owned registry
 `/Library/Application Support/Oarbank/host-sessions/pools.json` (0600 root), installs and loads the helper's
 LaunchDaemon and prints each command with `--dry-run`. `remove` drains the pool (leased slots are killed and cleaned),
-deletes the accounts, their groups and homes, and unloads the helper with the last pool. Nothing else on the Mac
-changes. Xcode's own first-run steps (`xcodebuild -runFirstLaunch`, the licence) stay the owner's, once per Mac.
+deletes the accounts, their groups and homes, and unloads the helper with the last pool. A deleted slot's id is
+recorded as retired in the registry (`retired`) and never given to another account, of this pool or any other: an
+account with a reused id would own every file the old one left outside its home (`/private/tmp`, `/Users/Shared`, ...).
+Nothing else on the Mac changes. Xcode's own first-run steps (`xcodebuild -runFirstLaunch`, the licence) stay the owner's, once per Mac.
 
 **Launch.** For each run the helper starts `/bin/launchctl asuser <uid> <launcher> host-session-exec …`, which moves
 into the account's bootstrap namespace and audit session (`man launchctl`: `asuser` "adopts" the Mach bootstrap

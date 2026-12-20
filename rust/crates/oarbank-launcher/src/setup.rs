@@ -83,12 +83,6 @@ fn chmod(_p: &Path, _mode: u32) -> Result<()> {
     Ok(())                                  // profile and ProgramData ACLs; the system scope adds its account below
 }
 
-#[cfg(unix)]
-fn chmod(p: &Path, mode: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    Ok(std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))?)
-}
-
 fn sh(argv: &[&str]) -> Result<String> {
     let o = Command::new(argv[0]).args(&argv[1..]).output()?;
     if !o.status.success() {
@@ -146,6 +140,21 @@ fn plan_path(home: &Path, rel: &str) -> PathBuf {
 /// beside the (private) home, readable by everyone.
 pub fn status_file(home: &Path) -> PathBuf {
     home.parent().unwrap_or(home).join("status").join("node.json")
+}
+
+/// Write a file of the status directory as root (`oarbank-node leave`, the managed-policy job): the directory is the
+/// account's at system scope, which could have put a link where the file was, so it is replaced by a new file (never
+/// written through a link), owned as the directory is and readable by everyone.
+pub fn write_status(p: &Path, data: &[u8]) -> Result<()> {
+    let (dir, name) = (p.parent().context("a status file's directory")?, p.file_name().context("a status file's name")?);
+    #[cfg(unix)]
+    crate::rootfs::replace_in(dir, &name.to_string_lossy(), data, 0o644)?;
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, name);
+        std::fs::write(p, data)?;
+    }
+    Ok(())
 }
 
 /// What `setup` needs, from flags or from `oarbank-node join`.
@@ -232,18 +241,14 @@ pub fn setup_with(explicit_home: Option<&Path>, o: &SetupOpts) -> Result<PathBuf
         ensure_account(a, home.parent().unwrap_or(&home), &st)?;
     }
     for d in p["dirs"].as_array().cloned().unwrap_or_default() {
-        let dir = plan_path(&home, d["path"].as_str().unwrap_or(""));
+        let rel = d["path"].as_str().unwrap_or("");
         let mode = u32::from_str_radix(d["mode"].as_str().unwrap_or("0700").trim_start_matches('0'), 8).unwrap_or(0o700);
-        st.run(&format!("mkdir -m {mode:o} {}", dir.display()), || {
-            std::fs::create_dir_all(&dir)?;
-            chmod(&dir, mode)
-        })?;
+        st.run(&format!("mkdir -m {mode:o} {}", plan_path(&home, rel).display()), || make_dir(&home, rel, mode))?;
     }
     let status = status_file(&home);
     let status_dir = status.parent().unwrap().to_path_buf();
     st.run(&format!("mkdir -m 755 {}", status_dir.display()), || {
-        std::fs::create_dir_all(&status_dir)?;
-        chmod(&status_dir, 0o755)
+        make_dir(status_dir.parent().unwrap_or(&status_dir), "status", 0o755)
     })?;
     let me = std::fs::canonicalize(std::env::current_exe()?)?;
     let agent = o.agent.clone().unwrap_or_else(|| me.with_file_name(format!("oarbank-agent{}", std::env::consts::EXE_SUFFIX)));
@@ -251,10 +256,11 @@ pub fn setup_with(explicit_home: Option<&Path>, o: &SetupOpts) -> Result<PathBuf
         crate::install(&crate::Home(home.clone()), &agent).map(|rel| println!("current -> {rel}"))
     })?;
     let jc = &p["join_code"];
-    let join_to = plan_path(&home, jc["to"].as_str().unwrap_or("state/join-code"));
+    let join_rel = jc["to"].as_str().unwrap_or("state/join-code");
+    let join_to = plan_path(&home, join_rel);
     if let Some(code) = &o.code {
         st.run(&format!("stage the join code in {} (0600)", join_to.display()), || {
-            write_owner_only(&join_to, code.as_bytes())
+            write_owner_only(&home, join_rel, code.as_bytes())
         })?;
     }
     // the agent always knows where a code is staged, where to report, and to read managed policy while not joined
@@ -268,8 +274,12 @@ pub fn setup_with(explicit_home: Option<&Path>, o: &SetupOpts) -> Result<PathBuf
     }
     // Windows names no account: the service's virtual account gets the home when the service is created (svc_windows.rs)
     if let (true, Some(a)) = (system, account) {
-        st.run(&format!("chown -R {a} {}", home.display()), || sh(&["chown", "-R", &format!("{a}:{a}"), &home.display().to_string()]).map(|_| ()))?;
-        st.run(&format!("chown {a} {}", status_dir.display()), || sh(&["chown", "-R", &format!("{a}:{a}"), &status_dir.display().to_string()]).map(|_| ()))?;
+        // on a re-join the tree is the account's already, and it could have planted links in it: links are never
+        // followed, nor another filesystem entered, and a file of someone else's with other hard links is skipped
+        for top in [&home, &status_dir] {
+            st.run(&format!("chown -R {a}:{a} {} (no link followed; another filesystem, and others' files with other hard \
+                             links, skipped)", top.display()), || hand_over(top, a))?;
+        }
         if cfg!(target_os = "linux") {
             // rootless containers need the account's runtime directory, which only lingering keeps without a login
             st.run(&format!("loginctl enable-linger {a}"), || { let _ = sh(&["loginctl", "enable-linger", a]); Ok(()) })?;
@@ -313,18 +323,73 @@ pub fn setup_with(explicit_home: Option<&Path>, o: &SetupOpts) -> Result<PathBuf
     Ok(home)
 }
 
-/// Write `data` owner-only from the first byte (the staged join code).
-fn write_owner_only(p: &Path, data: &[u8]) -> Result<()> {
+/// The plan directory `rel` (`/`-separated, "" the home itself) of `home`, with `mode`. Below `home` no link is
+/// followed (rootfs.rs): at system scope the account owns the home and could have put a link where a directory was,
+/// so the directory is opened `O_NOFOLLOW` and its mode set through it.
+#[cfg(unix)]
+fn make_dir(home: &Path, rel: &str, mode: u32) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    std::fs::create_dir_all(home)?;                     // the home and its parents: root's, or the person's own
+    let fd = crate::rootfs::open_below(home, rel, Some(mode)).with_context(|| plan_path(home, rel).display().to_string())?;
+    Ok(crate::rootfs::fchmod(fd.as_raw_fd(), mode)?)
+}
+
+#[cfg(not(unix))]
+fn make_dir(home: &Path, rel: &str, mode: u32) -> Result<()> {
+    let dir = plan_path(home, rel);
+    std::fs::create_dir_all(&dir)?;
+    chmod(&dir, mode)
+}
+
+/// A system account's uid and gid.
+#[cfg(unix)]
+fn account_ids(name: &str) -> Result<(u32, u32)> {
+    let c = std::ffi::CString::new(name)?;
+    // SAFETY: a NUL-terminated name; the entry is read before any other getpw* call.
+    let pw = unsafe { libc::getpwnam(c.as_ptr()) };
+    if pw.is_null() {
+        bail!("no account {name:?}");
+    }
+    Ok(unsafe { ((*pw).pw_uid, (*pw).pw_gid) })
+}
+
+/// Hand the tree at `top` to the account (rootfs::chown_tree): its top a real directory in a directory only root
+/// writes; what cannot be handed over safely is named and left as it is, so a planted link neither blocks a re-join
+/// nor is ever chowned.
+#[cfg(unix)]
+fn hand_over(top: &Path, account: &str) -> Result<()> {
+    let ids = account_ids(account)?;
+    let w = crate::rootfs::chown_tree(top, ids, 0, &mut crate::rootfs::fchown_to(ids))
+        .with_context(|| format!("{} is not handed to {account}", top.display()))?;
+    for (p, why) in &w.skipped {
+        eprintln!("warning: {} left as it is, not handed to {account}: {why}", p.display());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn hand_over(top: &Path, account: &str) -> Result<()> {
+    sh(&["chown", "-R", &format!("{account}:{account}"), &top.display().to_string()]).map(|_| ())
+}
+
+/// Write `data` owner-only from the first byte to `rel` (`/`-separated) in `home` (the staged join code): never
+/// through a link (rootfs.rs), whatever had the name replaced.
+#[cfg(unix)]
+fn write_owner_only(home: &Path, rel: &str, data: &[u8]) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    let fd = crate::rootfs::open_below(home, dir, Some(0o700)).with_context(|| plan_path(home, dir).display().to_string())?;
+    Ok(crate::rootfs::write_new_at(fd.as_raw_fd(), std::ffi::OsStr::new(name), data, 0o600, None)?)
+}
+
+#[cfg(not(unix))]
+fn write_owner_only(home: &Path, rel: &str, data: &[u8]) -> Result<()> {
     use std::io::Write;
-    let _ = std::fs::remove_file(p);
+    let p = plan_path(home, rel);
+    let _ = std::fs::remove_file(&p);
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
-    }
-    o.open(p)?.write_all(data)?;
+    o.open(&p)?.write_all(data)?;
     Ok(())
 }
 
