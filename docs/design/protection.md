@@ -259,7 +259,8 @@ A rule has a matcher, a tree scope, an activity condition, actions and timing.
   whatever `gpu_jobs` says), `protect` (keep a metric of the
   protected group within a target: `cpu_stall`, `ipc_ratio`, `gpu_share`, `pageins_rate`, or `progress_rate` read from
   an owner-supplied source), and `evict`. `during` adds actions while an owner-supplied source says a phase is on:
-  events or a field of one event type in a JSONL file (the newest file of a glob), or a process trigger (`on_exec`);
+  events or a field of one event type in a JSONL file (the newest file of a glob; `field` is a dotted path or a list
+  of them, the first present on a line deciding), or a process trigger (`on_exec`);
   `tags` label a phase for coordinator-side aggregation: `uplink` holds network-heavy fleet work on every node of the
   node's site while the phase is on ([sites.md](sites.md)). A rule marked `immediate` has its phases act between ticks
   ([gpu-cotenancy.md](gpu-cotenancy.md)). `ignore` only removes processes from the heuristic triggers.

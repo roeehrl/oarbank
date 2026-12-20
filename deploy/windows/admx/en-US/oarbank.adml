@@ -11,6 +11,7 @@
       <string id="SUPPORTED_Oarbank_2_10">Oarbank agent 2.10 or later</string>
       <string id="SUPPORTED_Oarbank_2_11">Oarbank agent 2.11 or later</string>
       <string id="SUPPORTED_Oarbank_2_12">Oarbank agent 2.12 or later</string>
+      <string id="SUPPORTED_Oarbank_2_13">Oarbank agent 2.13 or later</string>
       <string id="Codonic">Codonic</string>
       <string id="Oarbank">Oarbank</string>
       <string id="Node">Node</string>
@@ -117,6 +118,12 @@ This value can only make the coordinator's setting stricter on this computer, ne
       <string id="enforce_Help">Soft: stop admitting jobs over a cap and let running jobs finish. Hard: also hand back the youngest jobs to fit. Soft has no effect when the coordinator asks for hard.
 
 This value can only make the coordinator's setting stricter on this computer, never looser; the console shows the setting as Managed on this machine.</string>
+      <string id="host_session_pools">Host-session pools</string>
+      <string id="host_session_pools_Help">Who decides this computer's host-session pools (the local accounts host sessions run as). Declared: the agent applies the pools the owner declares in the signed node statement. Local: pools are made only on this computer, and declarations are refused. Local is the strictest; a value looser than the coordinator's has no effect.
+
+This value can only make the coordinator's setting stricter on this computer, never looser; the console shows the setting as Managed on this machine.</string>
+      <string id="host_session_pools_declared">Declared by the owner</string>
+      <string id="host_session_pools_local">Local only</string>
       <string id="containers">Container runtime</string>
       <string id="containers_Help">When the agent runs its WSL containers session for modules whose stages run containers. Always: as soon as a release needs containers. On demand: only while container work waits for this computer, stopped again after the coordinator's idle time, so the session's VM holds no memory meanwhile. Off: never; this computer takes no container work. Off is the strictest; a value looser than the coordinator's has no effect.
 
@@ -209,6 +216,9 @@ This value can only make the coordinator's setting stricter on this computer, ne
       </presentation>
       <presentation id="enforce">
         <dropdownList refId="enforce" noSort="true" defaultItem="1">Enforcement:</dropdownList>
+      </presentation>
+      <presentation id="host_session_pools">
+        <dropdownList refId="host_session_pools" noSort="true" defaultItem="0">Host-session pools:</dropdownList>
       </presentation>
       <presentation id="containers">
         <dropdownList refId="containers" noSort="true" defaultItem="1">Container runtime:</dropdownList>

@@ -4,6 +4,9 @@
 //! - `oarbank-node host-session-pool create|list|remove` (pool.rs): an administrator makes a pool of dedicated,
 //!   hidden, non-admin accounts, one per slot, records it in the root-owned registry and installs the helper's
 //!   LaunchDaemon.
+//! - `oarbank-launcher host-session-reconcile --once` (reconcile.rs, D72): root's job that applies the pools the owner
+//!   declared in the signed node statement the agent hands it, with the same account code, never touching the
+//!   administrator's own (`local`) pools.
 //! - `oarbank-launcher host-session-helper` (helper.rs): the root helper. It owns the slot state machine (machine.rs),
 //!   serves the agent's account on a Unix socket, starts commands as a slot's account (`launchctl asuser` and the
 //!   privilege-dropping shim `host-session-exec`, exec.rs), signals, lowers and measures the account's processes,
@@ -19,6 +22,7 @@ pub mod machine;
 pub mod os;
 pub mod pf;
 pub mod pool;
+pub mod reconcile;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -41,6 +45,9 @@ pub const TEST_NETWORK_ENV: &str = "OARBANK_HOST_SESSION_TEST_NETWORK";
 /// runs a helper of its own beside the node's (tests/rust/test_agent_host_session.py). Only root reads it: the
 /// LaunchDaemon's environment is root's.
 pub const DIR_ENV: &str = "OARBANK_HOST_SESSION_DIR";
+/// Tests that set the test mode's variables hold this: the process's environment is shared by its threads.
+#[cfg(test)]
+pub(crate) static TEST_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// The default bound on a slot's home (D68).
 pub const HOME_MAX_GB: f64 = 50.0;
 
@@ -53,6 +60,27 @@ pub struct Slot {
     pub home: PathBuf,
 }
 
+/// Who made a pool (docs/design/host-session-pools.md, D72): an administrator on the node (`local`, the default for a
+/// registry written before 2.13), or root's reconciler from the owner-signed node statement (`declared`). The
+/// reconciler never touches a `local` pool, except to adopt one the owner adopts explicitly (`"adopt": true`) at its
+/// exact size.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    #[default]
+    Local,
+    Declared,
+}
+
+impl Origin {
+    pub fn name(self) -> &'static str {
+        match self {
+            Origin::Local => "local",
+            Origin::Declared => "declared",
+        }
+    }
+}
+
 /// A pool: its accounts and the owner's bounds.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Pool {
@@ -63,6 +91,8 @@ pub struct Pool {
     /// Modules this pool serves (empty: any module the owner assigned to the node).
     #[serde(default)]
     pub modules: Vec<String>,
+    #[serde(default)]
+    pub origin: Origin,
 }
 
 fn default_home_max() -> f64 {
@@ -80,6 +110,31 @@ pub struct Registry {
     pub agent_home: PathBuf,
     #[serde(default)]
     pub pools: Vec<Pool>,
+    /// Slots root's reconciler is making or deleting (D72), recorded before any account changes, so a crash or a
+    /// failure halfway leaves a record that the next run finishes (rolls back or deletes). Never a pool's slot: the
+    /// helper never serves them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<Pending>,
+    /// Ids of slots deleted or rolled back (a manual `remove`, the reconciler's shrink, remove and rollback), never
+    /// given to another account: one that reused an id would own every file the old account left outside its home
+    /// (/private/tmp, /Users/Shared, ...). Ascending, no duplicates; the range up to 60000 is ample.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired: Vec<u32>,
+}
+
+/// An account change root's reconciler has begun: the slot it is making (`create`) or deleting (`delete`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Pending {
+    pub pool: String,
+    pub op: PendingOp,
+    pub slot: Slot,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PendingOp {
+    Create,
+    Delete,
 }
 
 impl Registry {
@@ -113,6 +168,22 @@ impl Registry {
 
     pub fn pool(&self, name: &str) -> Option<&Pool> {
         self.pools.iter().find(|p| p.name == name)
+    }
+
+    /// Every uid and gid no new slot may take: its pools' slots, the pending ones and the retired ones.
+    pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.slots().map(|(_, s)| s).chain(self.pending.iter().map(|p| &p.slot)).flat_map(|s| [s.uid, s.gid])
+            .chain(self.retired.iter().copied())
+    }
+
+    /// Retire a slot's uid and gid: no later account is given them (recorded before or as the slot is deleted or its
+    /// creation rolled back; the caller saves the registry).
+    pub fn retire(&mut self, s: &Slot) {
+        for id in [s.uid, s.gid] {
+            if let Err(i) = self.retired.binary_search(&id) {
+                self.retired.insert(i, id);
+            }
+        }
     }
 
     /// Every slot of every pool, with its pool's name.
@@ -156,10 +227,11 @@ impl Paths {
 }
 
 /// `host-session-helper`, `host-session-exec`, `host-session-sweep`, `host-session-wipe`, `host-session-probe`,
-/// `host-session-pool`: the launcher's subcommands for host sessions. Returns the process's exit code.
+/// `host-session-pool`, `host-session-reconcile`: the launcher's subcommands for host sessions. Returns the process's exit code.
 pub fn main(cmd: &str, rest: &[String]) -> Result<i32> {
     match cmd {
         "host-session-pool" => pool::main(rest),
+        "host-session-reconcile" => reconcile::main(rest),
         #[cfg(unix)]
         "host-session-helper" => helper::main(rest),
         #[cfg(not(unix))]
@@ -192,8 +264,9 @@ mod tests {
         let p = t.path().join("hs").join("pools.json");
         let r = Registry { version: 1, agent_account: "_oarbank".into(), agent_uid: 499, agent_gid: 499,
                            agent_home: "/Library/Application Support/Oarbank/agent".into(),
-                           pools: vec![Pool { name: "ci".into(), home_max_gb: 20.0, modules: vec!["ci".into()],
-                                              slots: vec![Slot { name: "obhs-ci-1".into(), uid: 601, gid: 601, home: "/Users/obhs-ci-1".into() }] }] };
+                           pools: vec![Pool { name: "ci".into(), home_max_gb: 20.0, modules: vec!["ci".into()], origin: Origin::Declared,
+                                              slots: vec![Slot { name: "obhs-ci-1".into(), uid: 601, gid: 601, home: "/Users/obhs-ci-1".into() }] }],
+                           pending: vec![], retired: vec![600, 602] };
         r.save(&p).unwrap();
         assert_eq!(Registry::load(&p).unwrap(), r);
         #[cfg(unix)]
@@ -203,5 +276,33 @@ mod tests {
         }
         std::fs::write(&p, br#"{"version": 2, "agent_account": "x", "agent_uid": 1, "agent_gid": 1, "agent_home": "/"}"#).unwrap();
         assert!(Registry::load(&p).unwrap_err().to_string().contains("version 2"));
+        // a registry from before 2.13 has no origin: its pools are the administrator's
+        std::fs::write(&p, br#"{"version": 1, "agent_account": "x", "agent_uid": 1, "agent_gid": 1, "agent_home": "/",
+                               "pools": [{"name": "ci", "slots": []}]}"#).unwrap();
+        assert_eq!(Registry::load(&p).unwrap().pools[0].origin, Origin::Local);
+        // ... and no retired ids
+        assert!(Registry::load(&p).unwrap().retired.is_empty());
+    }
+
+    #[test]
+    fn retired_ids_are_kept_sorted_once_and_count_as_taken() {
+        let mut r = Registry { version: 1, agent_account: "x".into(), agent_uid: 1, agent_gid: 1, agent_home: "/".into(),
+                               pools: vec![], pending: vec![], retired: vec![] };
+        let slot = |id| Slot { name: "obhs-ci-1".into(), uid: id, gid: id, home: "/Users/obhs-ci-1".into() };
+        r.retire(&slot(605));
+        r.retire(&slot(601));
+        r.retire(&slot(605));
+        assert_eq!(r.retired, vec![601, 605]);
+        assert_eq!(r.ids().collect::<Vec<_>>(), vec![601, 605]);
+        assert_eq!(pool::free_ids(&r.ids().collect::<Vec<_>>(), 3), vec![600, 602, 603]);
+        // an empty list is not written, so a registry without retired ids reads as before
+        let t = tempfile::Builder::new().prefix("obhs-ret-").tempdir().unwrap();
+        let p = t.path().join("pools.json");
+        r.retired.clear();
+        r.save(&p).unwrap();
+        assert!(!std::fs::read_to_string(&p).unwrap().contains("retired"));
+        r.retire(&slot(700));
+        r.save(&p).unwrap();
+        assert_eq!(Registry::load(&p).unwrap().retired, vec![700]);
     }
 }

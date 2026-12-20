@@ -1,12 +1,13 @@
 {# The node page's Host sessions card (docs/design/host-sessions.md): the node's root helper, its account pools with
    their slots and the network modes its packet filter proved, the owner's assignments (hostsessions.assign /
-   hostsessions.unassign) and whether the node applied each. The pools themselves are made on the node by an
-   administrator (oarbank-node host-session-pool create). `host_sessions` is console/views.py host_sessions_card. #}
+   hostsessions.unassign) and whether the node applied each. Pools are declared here (hostsessions.pool_set, pool_remove, pool_adopt,
+   release_quarantine; docs/design/host-session-pools.md) or made on the node by an administrator. `host_sessions` is console/views.py host_sessions_card. #}
 {% import "_macros.html" as m with context %}
 {% set H = host_sessions %}
 {% set R = H.report or {} %}
 {% set back = "/nodes/" ~ n.node_id ~ "#host-sessions" %}
-{% if R.pools or H.assignments or H.choices %}
+{% set can_pools = 'hostsessions.pool_set' in OPS %}
+{% if R.pools or H.assignments or H.choices or H.pool_rows or (can_pools and R.supported) %}
 <h2 id="host-sessions">Host sessions <span class="small mut">(commands outside the sandbox, as a pooled local account: the highest trust)</span></h2>
 <div class="card wide">
   <div class="row small">
@@ -15,13 +16,49 @@
     {% elif not R.supported %}<span class="chip warn">unsupported</span> <span>{{ R.reason or '' }}</span>
     {% else %}<span class="chip {{ 'ok' if R.helper == 'running' else 'warn' }}">root helper {{ R.helper or 'absent' }}</span>{% endif %}
   </div>
-  <table class="small"><caption class="sr-only">Host-session pools on this node</caption>
-  <tr><th>pool</th><th class="num">slots</th><th class="num">in use</th><th class="num">quarantined</th><th>network enforced</th><th>modules</th></tr>
-  {% for p in R.pools or [] %}<tr><td class="mono">{{ p.name }}</td><td class="num">{{ p.slots }}</td><td class="num">{{ (H.in_use or {}).get(p.name, 0) }}</td>
+  {% if can_pools %}<p class="small mut" id="pools-help">A pool is a set of hidden local accounts on this Mac (slots) that host sessions run as, one account per
+    running session. Adding, resizing or removing a pool changes the node's statement, which the owner signs
+    (<span class="mono">oarbank node sign {{ n.hostname }}</span>); a root job on the Mac then makes or deletes the accounts.</p>{% endif %}
+  <table class="small" aria-describedby="{{ 'pools-help' if can_pools }}"><caption class="sr-only">Host-session pools on this node</caption>
+  <tr><th>pool</th><th>origin</th><th class="num">slots</th><th class="num">in use</th><th class="num">quarantined</th><th>network enforced</th><th>modules</th><th>state</th><th class="actions"><span class="sr-only">actions</span></th></tr>
+  {% for p in H.pool_rows or [] %}<tr id="pool-{{ p.name }}"><td class="mono">{{ p.name }}</td>
+    <td>{% if p.origin == 'declared' %}<span class="chip acc" title="declared by the coordinator, applied by a root job on the Mac">Managed</span>{% else %}<span class="chip" title="made on the Mac with oarbank-node host-session-pool create">Local</span>{% endif %}</td>
+    <td class="num">{% if p.declared %}<span title="declared">{{ p.declared.slots }}</span> / <span title="actual">{{ p.actual.slots if p.actual else '–' }}</span>{% else %}{{ p.actual.slots if p.actual else '–' }}{% endif %}</td>
+    <td class="num">{{ p.in_use }}</td>
     <td class="num">{% if p.quarantined %}<span class="chip bad">{{ p.quarantined }}</span>{% else %}0{% endif %}</td>
-    <td>{{ (p.network or []) | join(' ') or 'none proved' }}</td><td class="mono">{{ (p.modules or []) | join(', ') or 'any assigned' }}</td></tr>
-  {% else %}<tr><td colspan="6" class="mut">no pool on this node (an administrator runs <span class="mono">sudo oarbank-node host-session-pool create &lt;pool&gt; --slots N</span> there)</td></tr>{% endfor %}
+    <td>{{ p.network | join(' ') or 'none proved' }}</td><td class="mono">{{ p.modules | join(', ') or 'any assigned' }}</td>
+    <td>{% if p.state == 'applied' %}<span class="chip ok">applied</span>
+      {% elif p.state == 'pending signature' %}<span class="chip warn">pending signature</span> <span class="mut">sign it: <span class="mono">oarbank node sign {{ n.hostname }}</span></span>
+      {% elif p.state == 'applying' %}<span class="chip warn" role="status">applying</span> <span class="mut">the Mac's root job is making the change</span>
+      {% elif p.state == 'failed' %}<span class="chip bad">failed</span> <span>{{ p.error or 'the root job reported no reason' }}</span>
+      {% elif p.state == 'forbidden' %}<span class="chip bad">forbidden</span> <span>this Mac's policy allows only pools made on the Mac{% if p.error %}: {{ p.error }}{% endif %}</span>
+      {% else %}<span class="mut">made on the Mac, managed there</span>{% endif %}</td>
+    <td class="actions">
+      {% if can_pools and p.origin == 'local' and not p.declared and 'hostsessions.pool_adopt' in OPS %}{{ m.op_form("hostsessions.pool_adopt", n.node_id, "Manage from here", params={"pool": p.name}, return_to=back) }}{% endif %}
+      {% if can_pools and p.origin == 'declared' %}
+      <details class="small"><summary>Resize…</summary>
+      {% call m.op_form("hostsessions.pool_set", n.node_id, "Review…", cls="pri", inline=False, return_to=back) %}
+        <input type="hidden" name="p.pool" value="{{ p.name }}">
+        <label>slots (1 to 8) <input name="p.slots" type="number" min="1" max="8" required class="mono" value="{{ (p.declared or p.actual or {}).slots or 1 }}"></label>
+        <label>modules <input name="p.modules" class="mono" value="{{ p.modules | join(', ') }}" placeholder="empty: any assigned module" autocomplete="off" spellcheck="false"></label>
+        <label>home size limit, GB <input name="p.home_max_gb" type="number" min="1" step="any" class="mono" value="{{ p.home_max_gb if p.home_max_gb is not none else '' }}" placeholder="the Mac's default"></label>
+      {% endcall %}</details>
+      <details class="small"><summary>Remove…</summary>
+      <p class="small">Removing pool <span class="mono">{{ p.name }}</span> deletes its accounts and their home folders on {{ n.hostname }}, and ends any session running in them.</p>
+      {{ m.op_form("hostsessions.pool_remove", n.node_id, "Review removal…", cls="danger", params={"pool": p.name}, confirm="Delete pool " ~ p.name ~ ", its accounts and their homes on " ~ n.hostname ~ ", and end running sessions?", return_to=back) }}</details>
+      {% endif %}
+      {% if can_pools and p.quarantined and 'hostsessions.release_quarantine' in OPS %}{{ m.op_form("hostsessions.release_quarantine", n.node_id, "Release quarantine", params={"pool": p.name}, confirm="Clean the " ~ p.quarantined ~ " quarantined slot(s) of pool " ~ p.name ~ " on " ~ n.hostname ~ " now?", return_to=back) }}{% endif %}
+    </td></tr>
+  {% else %}<tr><td colspan="9" class="mut">no pool on this node{% if can_pools %}: add one below{% else %} (an administrator runs <span class="mono">sudo oarbank-node host-session-pool create &lt;pool&gt; --slots N</span> there){% endif %}</td></tr>{% endfor %}
   </table>
+  {% if can_pools and R.supported %}<details class="small"><summary>Add pool…</summary>
+  {% call m.op_form("hostsessions.pool_set", n.node_id, "Review…", cls="pri", inline=False, return_to=back) %}
+    <label>name <input name="p.pool" class="mono" required pattern="[a-z][a-z0-9-]*" maxlength="32" placeholder="macos-ci" autocomplete="off" spellcheck="false"></label>
+    <label>slots (1 to 8) <input name="p.slots" type="number" min="1" max="8" required class="mono" value="1"></label>
+    <label>modules <input name="p.modules" class="mono" placeholder="empty: any assigned module" autocomplete="off" spellcheck="false"></label>
+    <label>home size limit, GB <input name="p.home_max_gb" type="number" min="1" step="any" class="mono" placeholder="the Mac's default"></label>
+    <span class="mut">Up to 4 pools of 8 slots on a Mac. Applying needs the owner's signature on the node's statement.</span>
+  {% endcall %}</details>{% endif %}
   <table class="small"><caption class="sr-only">Modules assigned host sessions on this node</caption>
   <tr><th>module</th><th>pool</th><th>state</th><th class="actions"><span class="sr-only">actions</span></th></tr>
   {% for x in H.assignments %}<tr><td class="mono">{{ x.module }}</td><td class="mono">{{ x.pool }}</td>

@@ -340,3 +340,39 @@ def test_the_command_line_reads_the_approval_options():
     assert admission_params(parser().parse_args(["node", "approve-code", "WDJB-MJHT"])) == {}
     with pytest.raises(SystemExit):
         admission_params(parser().parse_args(["node", "approve", "e", "--set", "no-equals"]))
+
+
+def test_the_approval_options_are_never_dropped_by_another_node_command(monkeypatch, capsys):
+    from oarbank.cli import main as cli
+    calls = []
+    monkeypatch.setattr(cli, "run_op", lambda op, target=None, params=None, *a, **k: calls.append((op, target, params)) or {"result": {"ok": True}})
+
+    def run(*argv):
+        cli.cmd_node(cli.parser().parse_args(["node", *argv]))
+
+    # state takes the module switches too: the state first, then `enabled` on the node, as settings set writes it
+    run("state", "mini", "active", "--module-on", "ci", "--module-off", "toy")
+    assert calls == [("nodes.resume", "mini", None),
+                     ("settings.apply", "mini", {"changes": [
+                         {"key": "enabled", "module": "ci", "value": True, "scope": "node", "scope_id": "mini"},
+                         {"key": "enabled", "module": "toy", "value": False, "scope": "node", "scope_id": "mini"}]})]
+    # --state names the state when the value is left out; the two must agree
+    calls.clear()
+    run("state", "mini", "--state", "paused", "--module-on", "ci")
+    assert [c[0] for c in calls] == ["nodes.pause", "settings.apply"]
+    with pytest.raises(SystemExit, match="given twice"):
+        run("state", "mini", "active", "--state", "paused")
+    # every other action refuses, naming the command to use
+    calls.clear()
+    for argv, hint in ((("mode", "mini", "moderate", "--module-on", "ci"), "oarbank settings set enabled true --module ci --node mini"),
+                       (("pause", "mini", "--module-off", "ci"), None),
+                       (("reject", "enr_1", "--state", "active"), "oarbank node state enr_1 active"),
+                       (("label", "mini", "a", "--set", "max_slots=4"), "oarbank settings set <key> <value> --node mini"),
+                       (("sign", "mini", "--labels", "a"), "oarbank node label mini")):
+        if hint is None:
+            continue
+        with pytest.raises(SystemExit, match=__import__("re").escape(hint)):
+            run(*argv)
+    assert calls == [], "a refused command changes nothing"
+    with pytest.raises(SystemExit, match="both name ci"):
+        run("state", "mini", "active", "--module-on", "ci", "--module-off", "ci")

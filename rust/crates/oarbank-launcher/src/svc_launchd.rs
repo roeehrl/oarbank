@@ -247,6 +247,8 @@ pub fn service(home: &Home, rest: &[String]) -> Result<()> {
                 std::fs::rename(&tmp, &t.plist)?;
             }
             if let Some(a) = &account {
+                // nothing under the agent's home is made here as root (D72: the agent makes its own host-session
+                // request directory; root's pools job polls until it can watch it)
                 session_dir(a, dry)?;
             }
             let out = launchctl(&["bootstrap", &t.domain, &t.plist.display().to_string()], dry)?;

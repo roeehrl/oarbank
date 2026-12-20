@@ -601,7 +601,10 @@ the agent-only channel").
 - **`<agent home>/updates/request.json`:** `{"id", "release", "seq", "format", "sha256", "size", "manifest",
   "signature", "owner_anchors", "rollback", "requested_at"}`. The agent writes it last, atomically through a rename;
   its appearance starts the runner.
-- **`<agent home>/updates/result.json`:** the runner writes it and chowns it to the agent's account.
+- **`<agent home>/updates/result.json`:** the runner writes it as a new file owned by the agent's account. The account
+  owns the spool and could put a link anywhere in it, so on Unix root opens the spool without following a link,
+  creates the file `O_EXCL | O_NOFOLLOW` under a temporary name, sets its owner through its descriptor and renames it
+  into place; it removes `request.json` and `confirmed` the same way (a link itself, never its target).
   `{"id", "release", "state": "refused|installing|installed|done|rolled_back|failed", "error", "partial", "reboot_pending",
   "at"}`.
 - **`<agent home>/updates/confirmed`:** `{"id", "release", "agent_version", "at"}`. The new agent writes it after its

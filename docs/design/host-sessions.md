@@ -186,21 +186,33 @@ this attempt holds a slot it can run in, `accounts` the pool's size on this node
 
 ## The node side
 
-**Provisioning** (an administrator, once per pool, on the node):
+**Provisioning** (an administrator, once per pool, on the node; from 2.13 the owner can declare pools in the signed
+node statement instead, applied by root's `dev.codonic.oarbank.agent.pools` job: [host-session-pools.md](host-session-pools.md),
+D72):
 
 ```sh
 sudo oarbank-node host-session-pool create macos-ci --slots 2 [--home-max-gb 50] [--modules ci] [--dry-run]
 oarbank-node host-session-pool list
-sudo oarbank-node host-session-pool remove macos-ci
+sudo oarbank-node host-session-pool remove macos-ci [--force]
 ```
 
-`create` makes `--slots` accounts `obhs-<pool>-<n>` with `dscl` (uids from 600 up, a group of their own, shell
+The registry records each pool's `origin`: `local` (made here, the default for a registry from before 2.13) or
+`declared` (made by the reconciler from the statement). The reconciler never touches a `local` pool unless the owner
+adopts it explicitly (`"adopt": true` in its declared entry, from `oarbank host-session pool adopt`) at its exact size;
+a manual `remove` of a `declared` pool is refused without `--force` (the coordinator removes it: `oarbank host-session
+pool remove`). Root's reconciler pins the node id it applies statements for; `sudo oarbank-node host-session-pool
+repin` clears it after a legitimate re-join (`oarbank-node leave` as root does too).
+
+`create` makes `--slots` accounts `obhs-<pool>-<n>` with `dscl` (uids from 600 up, never one the registry has retired,
+a group of their own with the same id, shell
 `/usr/bin/false`, `IsHidden 1`, no password, `AuthenticationAuthority ;DisabledTags;SecureToken;` so no account takes a
 Secure Token or a FileVault unlock), their homes under `/Users`, records the pool in the root-owned registry
 `/Library/Application Support/Oarbank/host-sessions/pools.json` (0600 root), installs and loads the helper's
 LaunchDaemon and prints each command with `--dry-run`. `remove` drains the pool (leased slots are killed and cleaned),
-deletes the accounts, their groups and homes, and unloads the helper with the last pool. Nothing else on the Mac
-changes. Xcode's own first-run steps (`xcodebuild -runFirstLaunch`, the licence) stay the owner's, once per Mac.
+deletes the accounts, their groups and homes, and unloads the helper with the last pool. A deleted slot's id is
+recorded as retired in the registry (`retired`) and never given to another account, of this pool or any other: an
+account with a reused id would own every file the old one left outside its home (`/private/tmp`, `/Users/Shared`, ...).
+Nothing else on the Mac changes. Xcode's own first-run steps (`xcodebuild -runFirstLaunch`, the licence) stay the owner's, once per Mac.
 
 **Launch.** For each run the helper starts `/bin/launchctl asuser <uid> <launcher> host-session-exec …`, which moves
 into the account's bootstrap namespace and audit session (`man launchctl`: `asuser` "adopts" the Mach bootstrap
@@ -244,13 +256,20 @@ free now is never a fact: the coordinator counts the attempts that hold one. `oa
 - Placement (`predicates.pool_checks`), for a pool `host_session:<pool>`, first fail wins: `HOST_SESSION_DISABLED` (the
   setting is off), `HOST_SESSION_NOT_ASSIGNED` (no statement entry for the module and pool, or not yet applied),
   `HOST_SESSION_UNSUPPORTED` (the node reports none: another OS, a personal install, an agent before 2.12),
-  `HOST_SESSION_POOL_MISSING` (no such pool on the node, or the helper is not running),
+  `HOST_SESSION_POOL_MISSING` (no such pool on the node, or the helper is not running; a pool the owner declared and
+  the node has not made yet says why instead, host-session-pools.md),
   `HOST_SESSION_NETWORK_UNENFORCED`, `HOST_SESSION_OPEN_NETWORK_OFF` (an open session while D70's kill switch or the
   `open_network` setting is off), then `HOST_SESSION_BUSY` (every slot is held: the job waits). Explain shows each.
 - An attempt the agent cannot give a slot (a race with cleaning, a helper that stopped) is released with
   `host_session_unavailable` (`HOST_SESSION_UNAVAILABLE`, requeued, charged to nobody).
 - Operations `hostsessions.assign` and `hostsessions.unassign`; CLI `oarbank host-session assign|unassign|list`; the
   node page shows the pools, their slots and network modes, and the modules assigned.
+- Since 2.13 the owner can also declare the pools themselves (`hostsessions.pool_set`, `pool_remove`, `pool_adopt`,
+  `release_quarantine`; `oarbank host-session pool set|remove|adopt|release|list`): the node statement's
+  `host_session_pools` and `host_session_release`, applied by root on the node, with each pool's state (pending
+  signature, applying, applied, failed, forbidden, local) and the explain codes `HOST_SESSION_POOL_APPLYING`,
+  `HOST_SESSION_POOL_FAILED`, `HOST_SESSION_POOLS_FORBIDDEN`, `HOST_SESSION_POOLS_UNSIGNED`
+  ([host-session-pools.md](host-session-pools.md), D72).
 
 ## Threat model
 

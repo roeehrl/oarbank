@@ -17,9 +17,18 @@ outside the module sandbox. The coordinator's part:
   off: D70's kill switch and setting), then HOST_SESSION_BUSY when every slot is held (the job waits).
 
 The node's facts carry `host_session: {supported, helper, reason?, assigned: [modules], pools: [{name, slots, quarantined,
-network: [modes], modules, home_max_gb}]}` (the agent's report of its root helper and of the statement it applied; how
+network: [modes], modules, home_max_gb, origin}], declared?}` (the agent's report of its root helper and of the statement it applied; how
 many slots are free now is the pool's capacity less the attempts that hold one).
+
+Since 2.13 the owner may also declare the pools themselves in the signed statement (`host_session_pools`,
+`host_session_release`; docs/design/host-session-pools.md, D72): `hostsessions.pool_set`, `pool_remove`, `pool_adopt`
+(T2) and `release_quarantine` (T1), each pool's state from the statement and the root job's report (pool_rows), and
+HOST_SESSION_POOL_APPLYING / HOST_SESSION_POOL_FAILED / HOST_SESSION_POOLS_FORBIDDEN / HOST_SESSION_POOLS_UNSIGNED in
+place of HOST_SESSION_POOL_MISSING for a declared pool the node has not made yet.
 """
+import json
+import re
+
 from .db import DB, jl
 
 STATE = "host_session_assignments"          # {node_id: {module: {"pool": pool}}}: the owner's assignments
@@ -130,6 +139,194 @@ def set_assignment(db: DB, node_id: str, module: str, entry: dict | None):
     db.set_state(STATE, a)
 
 
+
+# ------------------------------------------------------------------ pools declared by the owner (host-session-pools.md, D72)
+#
+# The owner declares a node's pools in its signed statement (`host_session_pools`, `host_session_release`); root on the
+# node verifies the signature against its pinned owner keys and reconciles its registry. The coordinator keeps the
+# declarations and the release counters, and computes each pool's state from the statement and what the node reports:
+# `host_session.pools[].origin` ("local" | "declared"; missing: local) and `host_session.declared` = {seq, applied_at,
+# error, pools: {<pool>: {ok, error, slots}}} once the root job ran.
+
+POOLS = "host_session_pools"                # {node_id: {pool: {"slots", "modules", "home_max_gb"[, "adopt"]}}}: present = declared
+RELEASES = "host_session_release"           # {node_id: {pool: n}}: rising per pool, kept after a pool goes
+POOL_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")   # the manifest's pool name (sandbox.host_session.pool)
+MODULE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")   # the node's rule for a pool's module names
+MAX_SLOTS, MAX_POOLS = 8, 4                 # what root enforces whatever the statement says
+MAX_MODULE, MAX_HOME_GB = 64, 4096          # a module name's length and a slot's home limit, as root checks them
+POOL_CODES = ("HOST_SESSION_POOLS_UNSIGNED", "HOST_SESSION_POOLS_FORBIDDEN", "HOST_SESSION_POOL_APPLYING",
+              "HOST_SESSION_POOL_FAILED")
+
+
+def declared(db: DB, node_id: str) -> dict | None:
+    """The node's declared pools ({} once the last one was removed), or None: its pools are managed on the node."""
+    v = (db.get_state(POOLS, {}) or {}).get(node_id)
+    return dict(v) if isinstance(v, dict) else None
+
+
+def set_declared(db: DB, node_id: str, pool: str, entry: dict | None):
+    a = db.get_state(POOLS, {}) or {}
+    mine = dict(a.get(node_id) or {})
+    if entry is None:
+        mine.pop(pool, None)
+    else:
+        mine[pool] = entry
+    a[node_id] = mine                       # stays, as {} after the last pool: the node then removes declared pools
+    db.set_state(POOLS, a)
+
+
+def releases(db: DB, node_id: str) -> dict:
+    return dict((db.get_state(RELEASES, {}) or {}).get(node_id) or {})
+
+
+def bump_release(db: DB, node_id: str, pool: str) -> int:
+    a = db.get_state(RELEASES, {}) or {}
+    mine = dict(a.get(node_id) or {})
+    mine[pool] = int(mine.get(pool, 0)) + 1
+    a[node_id] = mine
+    db.set_state(RELEASES, a)
+    return mine[pool]
+
+
+def check_pool_entry(pool, slots, modules=None, home_max_gb=None, adopt: bool = False) -> dict:
+    """A declared pool's entry, {slots, modules, home_max_gb} (+ `adopt: true` for a pool adopted from the node), within
+    root's bounds; HostSessionError names the offending value."""
+    if not isinstance(pool, str) or not POOL_RE.match(pool):
+        raise HostSessionError(f"params.pool: {pool!r} is not a pool name: lowercase letters, digits and '-', starting "
+                               "with a letter, at most 32 characters (the name a module's [sandbox].host_session.pool "
+                               "requests)", 400, "bad_pool_name")
+    if isinstance(slots, bool) or not isinstance(slots, int) or not 1 <= slots <= MAX_SLOTS:
+        raise HostSessionError(f"params.slots: {slots!r} is not a whole number from 1 to {MAX_SLOTS} (one local account "
+                               "per slot)", 400, "bad_slots")
+    if isinstance(modules, str):
+        modules = [m.strip() for m in modules.split(",") if m.strip()]
+    if modules is not None:
+        if not isinstance(modules, list):
+            raise HostSessionError(f"params.modules: {modules!r} is not a list of module names (none: any assigned "
+                                   "module)", 400, "bad_modules")
+        bad = [m for m in modules if not (isinstance(m, str) and MODULE_RE.match(m) and len(m) <= MAX_MODULE)]
+        if bad:
+            raise HostSessionError(f"params.modules: {bad[0]!r} is not a module name (letters, digits, '.', '_', '+' "
+                                   f"and '-', starting with a letter or digit, at most {MAX_MODULE} characters)", 400,
+                                   "bad_modules")
+        modules = sorted(set(modules)) or None
+    if home_max_gb is not None:
+        if isinstance(home_max_gb, bool) or not isinstance(home_max_gb, (int, float)) or \
+                not 0 < home_max_gb <= MAX_HOME_GB:
+            raise HostSessionError(f"params.home_max_gb: {home_max_gb!r} is not a size in GB above 0 and at most "
+                                   f"{MAX_HOME_GB} (the most a slot's home may hold; root also caps it at the volume's "
+                                   "free space)", 400, "bad_home_max_gb")
+        home_max_gb = float(home_max_gb)
+    return {"slots": slots, "modules": modules, "home_max_gb": home_max_gb, **({"adopt": True} if adopt else {})}
+
+
+def _withheld(node: dict) -> str:
+    """The agent's error when it withheld the request from root (`HOST_SESSION_POOLS_FORBIDDEN: ...` or
+    `HOST_SESSION_POOLS_UNSIGNED: ...`, seq null), else ""."""
+    d = facts(node).get("declared")
+    e = str((d or {}).get("error") or "") if isinstance(d, dict) else ""
+    return e if e.startswith(("HOST_SESSION_POOLS_FORBIDDEN", "HOST_SESSION_POOLS_UNSIGNED")) else ""
+
+
+def pools_forbidden(node: dict) -> bool:
+    """The node keeps its pools local: the effective `host_session_pools` setting is `local` (a machine's managed policy
+    can force it), or the agent withheld a declaration for that reason."""
+    from .settings.apply import flat_values
+    return flat_values(node).get("host_session_pools") == "local" or \
+        _withheld(node).startswith("HOST_SESSION_POOLS_FORBIDDEN")
+
+
+def check_declare(db: DB, node: dict):
+    """Declared pools need owner signing (root has no other key to check) and a node whose policy allows them."""
+    from . import config as C
+    if not C.RELEASE_SIGNING:
+        raise HostSessionError("declared pools need owner signing: root on the node accepts only a statement signed by "
+                               "the owner keys it pins, and this fleet does not sign (docs/release-signing.md); make the "
+                               "pool on the node instead (sudo oarbank-node host-session-pool create)",
+                               409, "HOST_SESSION_POOLS_UNSIGNED")
+    if pools_forbidden(node):
+        raise HostSessionError(f"{node['hostname']} keeps its host-session pools local (host_session_pools = local, "
+                               "a machine's managed policy can force it): they are made on the machine",
+                               409, "HOST_SESSION_POOLS_FORBIDDEN")
+
+
+def _actual(p: dict) -> dict:
+    return {"slots": p.get("slots", 0), "quarantined": p.get("quarantined", 0), "network": list(p.get("network") or []),
+            "modules": p.get("modules") or None, "home_max_gb": p.get("home_max_gb")}
+
+
+def pool_rows(db: DB, node: dict) -> list[dict]:
+    """Every pool of the node, declared next to actual: [{name, origin, declared, actual, state, error}]. `state`:
+    `local` (made on the node, not declared), `pending signature` (the statement that declares it is not signed yet),
+    `applying` (signed, the node has not applied that seq yet), `applied`, `failed` (the root job's or the agent's error
+    in `error`; a fleet that stopped signing fails with HOST_SESSION_POOLS_UNSIGNED), `forbidden` (the node keeps pools
+    local)."""
+    from . import config as C, statements
+    nid = node["node_id"]
+    f = facts(node)
+    dec = declared(db, nid)
+    actual = {p.get("name"): p for p in f.get("pools") or [] if isinstance(p, dict) and p.get("name")}
+    cur = statements.statement(db, nid)
+    stmt = json.loads(cur["statement"]) if cur else {}
+    in_stmt = stmt.get("host_session_pools")
+    applied = f.get("declared") if isinstance(f.get("declared"), dict) else {}
+    a_seq = applied.get("seq")
+    out = []
+    for name in sorted(set(actual) | set(dec or {})):
+        p, d = actual.get(name), (dec or {}).get(name)
+        origin = (p.get("origin") or "local") if p else "declared"
+        row = {"name": name, "origin": origin, "declared": dict(d) if d else None,
+               "actual": _actual(p) if p else None, "state": "local", "error": None}
+        out.append(row)
+        if d is None and (dec is None or origin != "declared"):
+            continue                        # made on the node and not declared: the node's own
+        if pools_forbidden(node):
+            row["state"] = "forbidden"
+            continue
+        if not C.RELEASE_SIGNING or _withheld(node).startswith("HOST_SESSION_POOLS_UNSIGNED"):
+            row["state"] = "failed"
+            row["error"] = _withheld(node) or "HOST_SESSION_POOLS_UNSIGNED: this fleet does not sign node statements"
+            continue
+        if not cur or in_stmt is None or (in_stmt.get(name) != d) or not cur.get("signature"):
+            row["state"] = "pending signature"
+            continue
+        res = (applied.get("pools") or {}).get(name) if isinstance(applied.get("pools"), dict) else None
+        if a_seq is None or a_seq < cur["seq"]:
+            # the root job ran after this statement was built and refused it as a whole: that is its failure
+            if applied.get("error") and (applied.get("applied_at") or 0) >= (stmt.get("signed_at") or 0):
+                row["state"], row["error"] = "failed", str(applied["error"])
+            else:
+                row["state"] = "applying"
+            continue
+        if isinstance(res, dict) and res.get("ok") is False:
+            row["state"], row["error"] = "failed", str(res.get("error") or "the root job did not say why")
+        elif applied.get("error") and not res:
+            row["state"], row["error"] = "failed", str(applied["error"])
+        else:
+            row["state"] = "applied"
+    return out
+
+
+def pool_states(db: DB, node: dict) -> dict:
+    """{pool: its row} for placement and explain (pool_rows)."""
+    return {r["name"]: r for r in pool_rows(db, node)}
+
+
+def declared_reason(row: dict | None, pool: str):
+    """Why a declared pool is not on the node yet, as (code, observed, expected), or None (not declared, or applied)."""
+    if not row or row["declared"] is None:
+        return None
+    s = row["state"]
+    if s == "failed" and str(row["error"]).startswith("HOST_SESSION_POOLS_UNSIGNED"):
+        return "HOST_SESSION_POOLS_UNSIGNED", row["error"], f"owner signing, or pool {pool} made on the node"
+    if s == "failed":
+        return "HOST_SESSION_POOL_FAILED", f"failed: {row['error']}", f"pool {pool} applied by the node's root job"
+    if s == "forbidden":
+        return "HOST_SESSION_POOLS_FORBIDDEN", "host_session_pools = local", f"pool {pool} made on the node"
+    if s in ("pending signature", "applying"):
+        return "HOST_SESSION_POOL_APPLYING", s, f"pool {pool} applied by the node's root job"
+    return None
+
 # ------------------------------------------------------------------ what the node reports
 
 def facts(node: dict) -> dict:
@@ -148,10 +345,12 @@ def node_pool(node: dict, pool: str) -> dict | None:
     return next((p for p in facts(node).get("pools") or [] if isinstance(p, dict) and p.get("name") == pool), None)
 
 
-def check(node: dict, module: str, pool: str, network: str, open_off: bool = False) -> tuple[str, object, object] | None:
+def check(node: dict, module: str, pool: str, network: str, open_off: bool = False,
+          pools=None) -> tuple[str, object, object] | None:
     """Why this node cannot give `module` a slot of `pool` with `network` now, apart from every slot being held:
     (reason code, observed, expected), or None. The order is the design's: the kill switch, the owner's assignment (as
-    the node applied it), the platform and install, the pool and its helper, the network."""
+    the node applied it), the platform and install, the pool and its helper, the network. `pools`: () -> pool_states, read
+    only when the pool is missing, so a pool the owner declared and the node has not made yet says why (D72)."""
     f = facts(node)
     if not enabled(node):
         return "HOST_SESSION_DISABLED", "off", "on (the host_sessions setting)"
@@ -162,9 +361,13 @@ def check(node: dict, module: str, pool: str, network: str, open_off: bool = Fal
     if module not in (f.get("assigned") or []):
         return "HOST_SESSION_NOT_ASSIGNED", sorted(f.get("assigned") or []), f"{module} assigned (hostsessions.assign, " \
                                                                              "statement signed and applied)"
+    p = node_pool(node, pool)
+    if p is None and pools is not None:
+        why = declared_reason(pools().get(pool), pool)
+        if why:
+            return why
     if f.get("helper") != "running":
         return "HOST_SESSION_POOL_MISSING", f"helper {f.get('helper') or 'absent'}", "the root helper running"
-    p = node_pool(node, pool)
     if p is None:
         return "HOST_SESSION_POOL_MISSING", sorted(x.get("name") for x in f.get("pools") or [] if isinstance(x, dict)), \
             f"a pool named {pool}"
@@ -193,11 +396,14 @@ def describe_node(node: dict) -> str:
 
 def node_doc(db: DB, node: dict) -> dict:
     """A node's host sessions as the console and `oarbank host-session list` show them: its report, the owner's
-    assignments and which of them its statement carries."""
+    assignments and which of them its statement carries, and every pool declared next to actual (pool_rows; `managed`:
+    "coordinator" once the owner declared pools for the node, else "node")."""
     stmt = statement_host_sessions(db, node["node_id"])
     f = facts(node)
     return {"node_id": node["node_id"], "hostname": node["hostname"], "enabled": enabled(node), "report": f,
-            "summary": describe_node(node),
+            "summary": describe_node(node), "pools": pool_rows(db, node),
+            "managed": "node" if declared(db, node["node_id"]) is None else "coordinator",
+            "pools_forbidden": pools_forbidden(node), "releases": releases(db, node["node_id"]),
             "assignments": [{"module": m, "pool": e.get("pool"), "in_statement": m in stmt,
                              "applied": m in (f.get("assigned") or [])}
                             for m, e in sorted(node_assignments(db, node["node_id"]).items())]}
@@ -207,5 +413,7 @@ def fleet_doc(db: DB, node: str | None = None) -> dict:
     """Every node that reports host sessions or has an assignment (or one node)."""
     rows = db.q("SELECT * FROM nodes WHERE lifecycle!='retired'" + (" AND (node_id=? OR hostname=?)" if node else "")
                 + " ORDER BY hostname", (node, node) if node else ())
-    a = assignments(db)
-    return {"nodes": [node_doc(db, n) for n in rows if node or facts(n).get("pools") or a.get(n["node_id"])]}
+    a, dec = assignments(db), db.get_state(POOLS, {}) or {}
+    from . import config as C
+    return {"signing": bool(C.RELEASE_SIGNING), "nodes": [node_doc(db, n) for n in rows
+                      if node or facts(n).get("pools") or a.get(n["node_id"]) or dec.get(n["node_id"])]}

@@ -104,6 +104,11 @@ pub struct Agent {
     rerun_doctors: bool,
     /// The host-session helper's last status (hostsession.rs) and when it was asked: asked every 10 s.
     host_session: Option<(std::time::Instant, Result<Value, String>)>,
+    /// The root job's last result for declared pools (hostsession.rs `read_result`), read on the same tick.
+    host_session_result: Option<Value>,
+    /// What the request to the root job was last synced under (signing mode, pools kept local): a change syncs it again
+    /// on the tick, as does every accepted statement; None (start, a failed write) syncs at the next tick.
+    host_session_gate: Option<(bool, bool)>,
     /// The GPU APIs this node provides, from the latest probe (gpuapi.rs): `{host, containers, evidence}`.
     gpu_apis: Value,
     pub coord_install: crate::coordinstall::CoordInstall,
@@ -204,7 +209,7 @@ impl Agent {
                    services: None, services_seen: Default::default(), services_caps: vec![], gpu_apis: Value::Null,
                    folders: crate::folders::Folders::load(&layout.state().join("folders.json")),
             rerun_doctors: true,                 // a release installed before a restart: its doctors run again before any claim
-            host_session: None,
+            host_session: None, host_session_result: None, host_session_gate: None,
             services_halted: false, coord_install: Default::default(), status: Default::default(), layout,
             tools: Value::Null, tool_pins: json!({}), detect_due: true, detected: None, settings_report: Value::Null,
             settings_base: initial_directives(), managed: Default::default(), managed_by: None, managed_read: None,
@@ -1130,6 +1135,7 @@ impl Agent {
                     self.detect_due = true;
                 }
                 self.folders = f;
+                self.sync_host_session_request();
                 #[cfg(windows)]
                 crate::sandbox_windows::reconcile_folder_grants(&self.layout, self.release.as_ref(), &self.folders);
             }
@@ -2074,6 +2080,10 @@ impl Agent {
         let stale = self.host_session.as_ref().is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(10));
         if stale && crate::hostsession::platform_support(self.session_hub).is_ok() {
             self.host_session = Some((std::time::Instant::now(), crate::hostsession::helper_status()));
+            self.host_session_result = crate::hostsession::read_result(&crate::hostsession::result_path());
+            if self.host_session_gate != Some(self.host_session_gate_now()) {
+                self.sync_host_session_request();
+            }
         }
         let st = self.host_session.as_ref().map(|(_, s)| s.clone()).unwrap_or_else(|| Err("absent".into()));
         let enabled = self.directives["policy"]["host_sessions"].as_bool() != Some(false);
@@ -2081,7 +2091,11 @@ impl Agent {
             pools.insert(k, v);
         }
         let assigned: Vec<String> = self.folders.host_sessions.keys().cloned().collect();
-        let f = crate::hostsession::facts(self.session_hub, &st, &assigned);
+        let (signing, local_only) = self.host_session_gate_now();
+        let signed = signing && self.folders.signature.is_some();
+        let refusal = crate::hostsession::withheld(self.folders.declares_pools(), signed, local_only);
+        let declared = crate::hostsession::declared(self.host_session_result.as_ref(), refusal);
+        let f = crate::hostsession::facts(self.session_hub, &st, &assigned, declared);
         if !self.facts.is_null() && self.facts["host_session"] != f {
             let first = self.facts.get("host_session").is_none();
             self.facts["host_session"] = f.clone();
@@ -2095,6 +2109,39 @@ impl Agent {
         }
         line["enabled"] = json!(enabled);
         self.status.put("host_session", line);
+    }
+
+    /// (signing mode, this node keeps its pools local): what the request to the root job depends on besides the
+    /// statement. Local: the effective `host_session_pools` setting is `local` (the owner's, at fleet, group or node
+    /// scope, or this machine's managed policy tightening it), as the coordinator reads it to call the pools forbidden;
+    /// or the managed policy sets it before any directive came.
+    fn host_session_gate_now(&self) -> (bool, bool) {
+        let setting = self.directives["policy"]["host_session_pools"].as_str() == Some("local");
+        (self.signing.pinned_key.is_some(), setting || crate::hostsession::local_only(&self.managed))
+    }
+
+    /// Hand the applied statement to the root job that applies declared pools (hostsession.rs `sync_request`; D72):
+    /// after every accepted statement and when signing mode or the managed policy changes. Only where host sessions
+    /// run; a failed write is tried again at the next tick.
+    fn sync_host_session_request(&mut self) {
+        if crate::hostsession::platform_support(self.session_hub).is_err() {
+            return;
+        }
+        let gate = self.host_session_gate_now();
+        let f = &self.folders;
+        match crate::hostsession::sync_request(&crate::hostsession::request_path(&self.layout.home), f.statement.as_deref(),
+                                               f.signature.as_deref(), f.declares_pools(), gate.0, gate.1) {
+            Ok(wrote) => {
+                if wrote {
+                    info!(seq = f.seq, "host-session pools: the statement is handed to the root job");
+                }
+                self.host_session_gate = Some(gate);
+            }
+            Err(e) => {
+                warn!(error = %e, "host-session pools: cannot write the request for the root job");
+                self.host_session_gate = None;
+            }
+        }
     }
 }
 
@@ -2480,7 +2527,7 @@ pub mod tests {
         use crate::container_runtime::Caps;
         use std::sync::atomic::Ordering::SeqCst;
         let (_tmp, mut agent, made, stops, actual) = container_agent("agent-ct-size");
-        agent.after_directives(&settings_directive(json!({}), json!({"vm_mem_gb": 6.5, "vm_cpus": 2}), 1)).await;
+        agent.after_directives(&settings_directive(json!({"containers": "always"}), json!({"vm_mem_gb": 6.5, "vm_cpus": 2}), 1)).await;
         let rts = agent.container_runtime().unwrap();
         assert_eq!(made.lock().unwrap().as_slice(), [Caps { mem_gb: Some(6.5), cpus: Some(2) }]);
         agent.govern_containers().await;
@@ -2633,5 +2680,60 @@ pub mod tests {
         assert_eq!(agent.move_state["state"], "pending");
         let saved = Config::load(&agent.layout.config()).unwrap().unwrap();
         assert!(saved.coordinator_trust.pending_move.is_some() && saved.coordinator_trust.owner_rescue.len() == 1);
+    }
+
+    /// D72: an accepted statement declaring pools is handed to the root job only in signing mode, exactly as received;
+    /// without signing the facts say why (macOS only: elsewhere host sessions are not built).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_accepted_statement_with_pools_is_handed_to_root_only_when_signed() {
+        use base64::Engine;
+        use ed25519_dalek::Signer;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let tmp = crate::scratch("agent-hs-pools");
+        let home = tmp.path().to_path_buf();
+        let mut agent = Agent::open(Layout::new(home.clone()), Some("https://127.0.0.1:9")).unwrap();
+        agent.session_hub = true;
+        agent.node_id = Some("n1".into());
+        agent.facts = json!({});
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let stmt = |seq: i64| json!({"type": crate::folders::STATEMENT_TYPE, "node_id": "n1", "seq": seq, "folders": {},
+                                     "host_session_pools": {"ci": {"slots": 1, "modules": null, "home_max_gb": null}}}).to_string();
+        let req = crate::hostsession::request_path(&home);
+        // no signing mode: applied (as today), not handed to root, reported
+        agent.observe_statement(&json!({"statement": stmt(1), "signature": null}));
+        assert_eq!(agent.folders.seq, 1);
+        assert!(!req.exists());
+        agent.host_sessions(&mut Default::default());
+        assert!(agent.facts["host_session"]["declared"]["error"].as_str().unwrap().starts_with("HOST_SESSION_POOLS_UNSIGNED: "));
+        // signing mode: the next signed statement is written as received
+        agent.signing.pinned_key = Some(b64.encode(owner.verifying_key().to_bytes()));
+        let s2 = stmt(2);
+        let sig = b64.encode(owner.sign(s2.as_bytes()).to_bytes());
+        agent.observe_statement(&json!({"statement": s2, "signature": sig}));
+        assert_eq!(agent.folders.seq, 2);
+        let v: Value = serde_json::from_slice(&std::fs::read(&req).unwrap()).unwrap();
+        assert_eq!(v, json!({"format": 1, "statement": s2, "signature": sig}));
+        agent.host_sessions(&mut Default::default());
+        assert!(!agent.facts["host_session"]["declared"]["error"].as_str().unwrap_or("").starts_with("HOST_SESSION_POOLS_"));
+        // the managed policy keeps pools local: reported, the request is left alone
+        agent.managed.insert("host_session_pools".into(), json!("local"));
+        agent.host_sessions(&mut Default::default());
+        assert!(agent.facts["host_session"]["declared"]["error"].as_str().unwrap().starts_with("HOST_SESSION_POOLS_FORBIDDEN: "));
+        // the owner's setting keeps this node's pools local (no managed policy): withheld the same way
+        agent.managed.clear();
+        agent.host_sessions(&mut Default::default());
+        assert!(!agent.facts["host_session"]["declared"]["error"].as_str().unwrap_or("").starts_with("HOST_SESSION_POOLS_"));
+        agent.directives["policy"]["host_session_pools"] = json!("local");
+        agent.host_sessions(&mut Default::default());
+        assert!(agent.facts["host_session"]["declared"]["error"].as_str().unwrap().starts_with("HOST_SESSION_POOLS_FORBIDDEN: "));
+        let s3 = stmt(3);
+        let sig3 = b64.encode(owner.sign(s3.as_bytes()).to_bytes());
+        agent.observe_statement(&json!({"statement": s3, "signature": sig3}));
+        assert_eq!(agent.folders.seq, 3);
+        let v: Value = serde_json::from_slice(&std::fs::read(&req).unwrap()).unwrap();
+        assert_eq!(v["signature"], json!(sig), "a statement accepted while pools are local is not handed to root");
+        // a restart keeps the raw statement, so the request can be synced again
+        assert_eq!(crate::folders::Folders::load(&home.join("state/folders.json")).signature.as_deref(), Some(sig3.as_str()));
     }
 }

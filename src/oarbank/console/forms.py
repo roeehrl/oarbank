@@ -1,5 +1,6 @@
 """Form fields -> operation params, per operation (the console's only knowledge of form layouts)."""
 import json
+import re
 
 
 class FieldErrors(ValueError):
@@ -308,6 +309,18 @@ def admission(form) -> dict:
     return out
 
 
+def pool_declaration(form) -> dict:
+    """The node page's pool form (templates/_node_host_sessions.html): `p.pool`, `p.slots`, the modules as a comma- or
+    space-separated list (empty: any assigned module) and an optional home size in GB (empty: the Mac's default)."""
+    out = {"pool": (form.get("p.pool") or "").strip(), "slots": int(form.get("p.slots") or 0)}
+    mods = [x for x in re.split(r"[\s,]+", form.get("p.modules") or "") if x]
+    if mods:
+        out["modules"] = mods
+    if (form.get("p.home_max_gb") or "").strip():
+        out["home_max_gb"] = float(form["p.home_max_gb"])
+    return out
+
+
 MAPPERS = {
     "nodes.join_code": lambda f, ctx: join_code(f),
     # a device code stays a string (WDJB-MJHT); the coordinator folds case and dashes
@@ -340,6 +353,7 @@ MAPPERS = {
                                      **({"group": f.get("p.group")} if f.get("p.group") else {})},
     "jobs.set_priority": lambda f, ctx: {"priority": int(f.get("priority") or 0)},
     "listeners.configure": lambda f, ctx: listener_entry(f),
+    "hostsessions.pool_set": lambda f, ctx: pool_declaration(f),
 }
 
 

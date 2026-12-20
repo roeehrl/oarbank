@@ -121,6 +121,45 @@ fn a_field_phase_follows_the_newest_session_file() {
     assert!(!s.phase_on("r#0", &spec));
 }
 
+/// A field phase with a list of paths: the first path present on a line decides it; a string is the one-path case.
+#[test]
+fn a_field_phase_takes_the_first_present_of_a_list_of_paths() {
+    let one = PhaseRule::from_json(&json!({"event": "heartbeat_response", "field": "response.phase",
+                                          "on": ["weights_uploading"]}))
+    .unwrap();
+    let hb = |body: &str| format!("{{\"event\":\"heartbeat_response\",\"response\":{body}}}");
+    assert_eq!(one.apply(&hb("{\"phase\":\"weights_uploading\"}")), Some(true));
+    assert_eq!(one.apply(&hb("{\"phase\":\"training\"}")), Some(false));
+    assert_eq!(one.apply(&hb("{}")), None);
+    assert_eq!(one.apply("{\"event\":\"other\",\"response\":{\"phase\":\"weights_uploading\"}}"), None);
+
+    let list = PhaseRule::from_json(&json!({"event": "heartbeat_response",
+        "field": ["response.phase", "response.error_dict.actual_status"],
+        "on": ["weights_uploading", "merging_partitions"]}))
+    .unwrap();
+    // the error form carries the phase in the second path
+    let err = |s: &str| hb(&format!("{{\"error_dict\":{{\"actual_status\":\"{s}\"}}}}"));
+    assert_eq!(list.apply(&err("merging_partitions")), Some(true));
+    assert_eq!(list.apply(&err("training")), Some(false));
+    assert_eq!(list.apply(&hb("{\"phase\":\"training\"}")), Some(false));
+    assert_eq!(list.apply(&hb("{\"phase\":\"weights_uploading\"}")), Some(true));
+    // the first present path wins, even when a later one would say otherwise
+    assert_eq!(list.apply(&hb("{\"phase\":\"training\",\"error_dict\":{\"actual_status\":\"weights_uploading\"}}")),
+               Some(false));
+    // a path holding no text (an object, null) is skipped like an absent one
+    assert_eq!(list.apply(&hb("{\"phase\":null,\"error_dict\":{\"actual_status\":\"weights_uploading\"}}")),
+               Some(true));
+    // none present: the line says nothing
+    assert_eq!(list.apply(&hb("{\"other\":1}")), None);
+    // a list of one is the string form
+    let single = PhaseRule::from_json(&json!({"event": "heartbeat_response", "field": ["response.phase"],
+                                             "on": ["weights_uploading"]}))
+    .unwrap();
+    assert_eq!(single, one);
+    assert!(PhaseRule::from_json(&json!({"field": [], "on": ["x"]})).is_none());
+    assert!(PhaseRule::from_json(&json!({"field": ["a", 2], "on": ["x"]})).is_none());
+}
+
 #[test]
 fn the_tail_survives_rotation_truncation_and_partial_lines() {
     let dir = scratch("tail");

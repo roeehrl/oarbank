@@ -2,7 +2,9 @@
 //! LaunchDaemon of its own. It serves one Unix socket that only the agent's account (the registry's `agent_uid`) and
 //! root may use, and owns the slot state machine (machine.rs).
 //!
-//! Protocol: newline-delimited JSON. A connection's first line is `{"op": "status"}` (answered, then closed) or
+//! Protocol: newline-delimited JSON. A connection's first line is `{"op": "status"}` (answered, then closed),
+//! `{"op": "retry_quarantine", pool}` (root only: root's reconciler releasing a pool's quarantined slots now for the
+//! owner's `host_session_release`, D72; answered with the slots it cleans again, then closed) or
 //! `{"op": "acquire", pool, module, attempt, network, proxy_port?, work, data}`; an acquired connection **is** the
 //! lease: it ends, and the slot is cleaned, when the agent sends `release` or the connection closes for any reason.
 //! On a lease: `run {id, argv, cwd, env, timeout_s, stdin_b64?}` (events `started`, `out {fd, b64}`, `exit {exit_code,
@@ -167,6 +169,24 @@ impl Helper {
         }
     }
 
+    /// Clean every quarantined slot of `pool` again now (the owner's release, D72), as the 5-minute retry would: the
+    /// slots it moved to cleaning, cleaned in the background.
+    pub fn retry_quarantine(self: &Arc<Self>, pool: &str) -> Value {
+        let Some(names) = self.reg.lock().unwrap().pool(pool).map(|p| p.slots.iter().map(|s| s.name.clone()).collect::<Vec<_>>()) else {
+            return json!({"ok": false, "re": "retry_quarantine", "error": "unknown_pool", "detail": format!("no pool {pool:?}")});
+        };
+        let retried: Vec<String> = names.into_iter().filter(|n| self.slots.lock().unwrap().retry(n)).collect();
+        self.flush();
+        for n in retried.clone() {
+            let h = self.clone();
+            std::thread::spawn(move || {
+                let old = h.old_shares(&n);
+                h.clean(&n, &old);
+            });
+        }
+        json!({"ok": true, "re": "retry_quarantine", "pool": pool, "retried": retried})
+    }
+
     /// Retry quarantined slots every 5 minutes (D67).
     fn retry_loop(self: &Arc<Self>) {
         let h = self.clone();
@@ -196,6 +216,7 @@ impl Helper {
             json!({"name": p.name, "slots": names.len(), "free": s.count(&names, "free"), "leased": s.count(&names, "leased"),
                    "cleaning": s.count(&names, "cleaning"), "quarantined": s.count(&names, "quarantined"),
                    "network": net.get(&p.name).cloned().unwrap_or_default(), "modules": p.modules, "home_max_gb": p.home_max_gb,
+                   "origin": p.origin,
                    "quarantine": quarantine})
         }).collect();
         json!({"ok": true, "supported": true, "helper": "running", "test": self.paths.test, "pools": pools})
@@ -341,7 +362,10 @@ fn peer_uid(s: &std::os::unix::net::UnixStream) -> Option<u32> {
 fn serve(h: Arc<Helper>, stream: std::os::unix::net::UnixStream) {
     let me = unsafe { libc::geteuid() };
     let agent = h.reg.lock().unwrap().agent_uid;
-    let ok = peer_uid(&stream).is_some_and(|u| u == agent || u == 0 || (h.paths.test && u == me));
+    let peer = peer_uid(&stream);
+    let ok = peer.is_some_and(|u| u == agent || u == 0 || (h.paths.test && u == me));
+    // root's own requests: the reconciler's (the test helper's own account in test mode), never the agent's
+    let root = peer.is_some_and(|u| u == 0 || (h.paths.test && u == me));
     let Ok(w) = stream.try_clone() else { return };
     let conn = Arc::new(Conn { w: Mutex::new(w) });
     if !ok {
@@ -352,6 +376,9 @@ fn serve(h: Arc<Helper>, stream: std::os::unix::net::UnixStream) {
     let Some(first) = read_line(&mut r) else { return };
     match first["op"].as_str() {
         Some("status") => conn.send(&h.status()),
+        Some("retry_quarantine") if root => conn.send(&h.retry_quarantine(first["pool"].as_str().unwrap_or(""))),
+        Some("retry_quarantine") => conn.send(&json!({"ok": false, "re": "retry_quarantine", "error": "not_allowed",
+                                                       "detail": "only root releases quarantined slots"})),
         Some("acquire") => match h.acquire(&first) {
             Ok((lease, l)) => {
                 conn.send(&json!({"ok": true, "re": "acquire", "slot": l.slot.name, "uid": l.slot.uid, "home": l.slot.home,
@@ -361,7 +388,7 @@ fn serve(h: Arc<Helper>, stream: std::os::unix::net::UnixStream) {
             }
             Err((code, detail)) => conn.send(&json!({"ok": false, "re": "acquire", "error": code, "detail": detail})),
         },
-        _ => conn.send(&json!({"ok": false, "error": "bad_request", "detail": "the first request is status or acquire"})),
+        _ => conn.send(&json!({"ok": false, "error": "bad_request", "detail": "the first request is status, acquire or retry_quarantine"})),
     }
 }
 
@@ -619,9 +646,10 @@ mod tests {
         std::fs::create_dir_all(work.join(".grants")).unwrap();
         std::fs::create_dir_all(&data).unwrap();
         let reg = Registry { version: 1, agent_account: "me".into(), agent_uid: me, agent_gid: gid, agent_home: agent.clone(),
-                             pools: vec![Pool { name: "ci".into(), home_max_gb: 50.0, modules: vec![],
+                             pools: vec![Pool { name: "ci".into(), home_max_gb: 50.0, modules: vec![], origin: Default::default(),
                                                 slots: (1..=slots).map(|i| Slot { name: format!("obhs-ci-{i}"), uid: me, gid,
-                                                                                  home: t.path().join(format!("home{i}")) }).collect() }] };
+                                                                                  home: t.path().join(format!("home{i}")) }).collect() }],
+                             pending: vec![], retired: vec![] };
         let paths = Paths { registry: t.path().join("pools.json"), journal: t.path().join("journal.jsonl"), socket: t.path().join("h.sock"), test: true };
         let os = TestOs::new(network.iter().map(|s| s.to_string()).collect()).unwrap();
         let h = Helper::new(paths, reg, Box::new(os));
@@ -754,6 +782,31 @@ mod tests {
         send(&mut s, json!({"op": "status"}));
         let st = read_line(&mut r).unwrap();
         assert_eq!((st["supported"].as_bool(), st["pools"][0]["network"].clone()), (Some(true), json!(["none"])));
+    }
+
+    /// The owner's release (D72): root asks, the pool's quarantined slots are cleaned again now, not in 5 minutes.
+    #[test]
+    fn retry_quarantine_cleans_a_quarantined_slot_now() {
+        let (_t, _work, _data, h) = world(2, &["none"]);
+        wait_free(&h, 2);
+        {
+            let mut s = h.slots.lock().unwrap();
+            let names = vec!["obhs-ci-1".to_string()];
+            let (n, l) = s.acquire(&names, 1, "ci").unwrap();
+            s.release(l, "test");
+            s.cleaned(&n, Err("home not wiped".into()));
+        }
+        h.flush();
+        assert_eq!(h.status()["pools"][0]["quarantined"], 1);
+        assert_eq!(h.status()["pools"][0]["origin"], "local");
+        let (mut s, mut r) = connect(&h);
+        send(&mut s, json!({"op": "retry_quarantine", "pool": "ci"}));
+        let v = read_line(&mut r).unwrap();
+        assert_eq!((v["ok"].as_bool(), v["retried"].clone()), (Some(true), json!(["obhs-ci-1"])), "{v}");
+        wait_free(&h, 2);
+        let (mut s, mut r) = connect(&h);
+        send(&mut s, json!({"op": "retry_quarantine", "pool": "vm"}));
+        assert_eq!(read_line(&mut r).unwrap()["error"], "unknown_pool");
     }
 
     #[test]

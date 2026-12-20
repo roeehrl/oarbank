@@ -12,6 +12,8 @@
 mod container_support;
 mod host_session;
 mod node;
+#[cfg(unix)]
+mod rootfs;
 mod setup;
 mod update;
 #[cfg_attr(target_os = "macos", path = "svc_launchd.rs")]
@@ -135,27 +137,54 @@ fn install(home: &Home, binary: &Path) -> Result<String> {
     let data = std::fs::read(binary).with_context(|| format!("reading {}", binary.display()))?;
     let target = install_path(&data).context("the binary embeds no oarbank-agent version")?;
     let (rel, name) = target.rsplit_once('/').expect("versions/<v>/<name>");
-    let dir = home.0.join(rel);
-    std::fs::create_dir_all(&dir)?;
-    let dst = dir.join(name);
-    if std::fs::read(&dst).ok().as_deref() != Some(&data[..]) {
-        let tmp = dir.join(".oarbank-agent.tmp");
-        std::fs::write(&tmp, &data)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-        }
-        rename(&tmp, &dst)?;
-    }
+    write_version(home, rel, name, &data)?;
     home.point(&target)?;
     let rel = rel.to_string();
     // an agent-only self-update staged or on trial would put its own build back over this one at the next start
     // (before_start): the installed agent wins, and the coordinator offers that update again if it still applies
     if home.read_upgrade().is_some_and(|u| matches!(u["state"].as_str(), Some("staged" | "trial"))) {
-        let _ = std::fs::remove_file(home.upgrade());
+        remove_upgrade(home);
     }
     Ok(rel)
+}
+
+/// Put the agent `data` at `<home>/<rel>/<name>` (mode 0755) unless it is there already. Root runs this in a home the
+/// node's account owns (`oarbank-node join`, the update runner), which could have put a link anywhere in it: below the
+/// home nothing is followed, and the file is written new under a temporary name and renamed into place (rootfs.rs).
+#[cfg(unix)]
+fn write_version(home: &Home, rel: &str, name: &str, data: &[u8]) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    std::fs::create_dir_all(&home.0)?;
+    let dir = rootfs::open_below(&home.0, rel, Some(0o755)).with_context(|| home.0.join(rel).display().to_string())?;
+    let n = std::ffi::OsStr::new(name);
+    if rootfs::read_at(dir.as_raw_fd(), n, data.len() as u64)?.as_deref() != Some(data) {
+        rootfs::replace_at(dir.as_raw_fd(), n, data, 0o755, None).with_context(|| home.0.join(rel).join(name).display().to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_version(home: &Home, rel: &str, name: &str, data: &[u8]) -> Result<()> {
+    let dir = home.0.join(rel);
+    std::fs::create_dir_all(&dir)?;
+    let dst = dir.join(name);
+    if std::fs::read(&dst).ok().as_deref() != Some(data) {
+        let tmp = dir.join(".oarbank-agent.tmp");
+        std::fs::write(&tmp, data)?;
+        rename(&tmp, &dst)?;
+    }
+    Ok(())
+}
+
+/// `state/upgrade.json` removed (never through a link in the home: root may be the one removing it).
+fn remove_upgrade(home: &Home) {
+    #[cfg(unix)]
+    if let Ok(d) = rootfs::open_below(&home.0, "state", None) {
+        use std::os::fd::AsRawFd;
+        let _ = rootfs::unlink_at(d.as_raw_fd(), std::ffi::OsStr::new("upgrade.json"));
+    }
+    #[cfg(not(unix))]
+    let _ = std::fs::remove_file(home.upgrade());
 }
 
 /// The update runner's step: make the package's agent `bin` (its content `data`) current with `install`. Installing
@@ -468,18 +497,30 @@ fn service(home: &Home, rest: &[String]) -> Result<()> {
     svc::service(home, rest)
 }
 
-fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut home: Option<PathBuf> = std::env::var_os("OARBANK_AGENT_HOME").map(PathBuf::from);
-    let mut rest = vec![];
+/// The launcher's own `--home <agent home>` and the command with its arguments. The host-session subcommands take
+/// their own flags, `host-session-wipe --home <account home>` among them: from one of those on, every argument is the
+/// subcommand's, so its `--home` reaches it instead of being taken for the agent home.
+fn split_args(args: Vec<String>, mut home: Option<PathBuf>) -> (Option<PathBuf>, Vec<String>) {
+    let mut rest: Vec<String> = vec![];
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
+        if rest.is_empty() && a.starts_with("host-session-") {
+            rest.push(a);
+            rest.extend(it);
+            break;
+        }
         if a == "--home" {
             home = it.next().map(PathBuf::from);
         } else {
             rest.push(a);
         }
     }
+    (home, rest)
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (home, rest) = split_args(args, std::env::var_os("OARBANK_AGENT_HOME").map(PathBuf::from));
     // `oarbank-node`: the launcher under its second name; its commands also work as `oarbank-launcher join` etc.
     let invoked = std::env::args().next().map(|a| Path::new(&a).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()).unwrap_or_default();
     if invoked == "oarbank-node" && rest.is_empty() {
@@ -546,6 +587,32 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn s(a: &[&str]) -> Vec<String> {
+        a.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn host_session_subcommands_keep_their_own_home() {
+        // the helper's wipe: its --home is the account's home, not the agent's
+        let (home, rest) = split_args(s(&["host-session-wipe", "--home", "/Users/obhs-ci-1", "--shared", "yes", "--as", "600"]), None);
+        assert_eq!(home, None);
+        assert_eq!(rest, s(&["host-session-wipe", "--home", "/Users/obhs-ci-1", "--shared", "yes", "--as", "600"]));
+        // a launcher --home before the subcommand is still the agent home
+        let (home, rest) = split_args(s(&["--home", "/agent", "host-session-wipe", "--home", "/Users/a"]), None);
+        assert_eq!(home, Some(PathBuf::from("/agent")));
+        assert_eq!(rest, s(&["host-session-wipe", "--home", "/Users/a"]));
+    }
+
+    #[test]
+    fn other_commands_take_home_anywhere() {
+        let (home, rest) = split_args(s(&["join", "--home", "/agent", "CODE"]), Some(PathBuf::from("/env")));
+        assert_eq!(home, Some(PathBuf::from("/agent")));
+        assert_eq!(rest, s(&["join", "CODE"]));
+        let (home, rest) = split_args(s(&["status"]), Some(PathBuf::from("/env")));
+        assert_eq!(home, Some(PathBuf::from("/env")));
+        assert_eq!(rest, s(&["status"]));
+    }
 
     fn agent(version: &str) -> Vec<u8> {
         [&b"\x7fELF...."[..], format!("oarbank-agent-version:{version}\0").as_bytes(), b"rest"].concat()

@@ -1,6 +1,8 @@
 #!/bin/sh
 # Remove the Oarbank node from this Mac: the menu bar app, the managed-policy job (so no profile joins the node again
-# halfway through), the update runner's job (so no update starts on the way out) and the root helper with its
+# halfway through), the update runner's job (so no update starts on the way out), the host-session pools job (so no
+# declaration makes accounts on the way out; the pools themselves and the host-session helper are removed with
+# `sudo oarbank-node host-session-pool remove <pool> --force` first) and the root helper with its
 # authorization rights, the node's service, then (with --purge) its home with the node's keys and caches, then the
 # programs, `oarbank-node`, the status document and the update runner's state (its trust, journal, kept packages and
 # logs). Run with sudo for a
@@ -10,6 +12,7 @@ BIN=/Library/Oarbank/bin
 POLICY=dev.codonic.oarbank.agent.policy
 HELPER=dev.codonic.oarbank.agent.helper
 UPDATE=dev.codonic.oarbank.agent.update
+POOLS=dev.codonic.oarbank.agent.pools
 APP="/Applications/Oarbank Node.app"
 root=
 [ "$(/usr/bin/id -u)" = 0 ] && root=yes
@@ -20,6 +23,8 @@ if [ -n "$root" ]; then
     /bin/rm -f "/Library/LaunchDaemons/$POLICY.plist"
     /bin/launchctl bootout "system/$UPDATE" 2>/dev/null || true
     /bin/rm -f "/Library/LaunchDaemons/$UPDATE.plist"
+    /bin/launchctl bootout "system/$POOLS" 2>/dev/null || true
+    /bin/rm -f "/Library/LaunchDaemons/$POOLS.plist"
     /bin/launchctl bootout "system/$HELPER" 2>/dev/null || true
     /bin/rm -f "/Library/LaunchDaemons/$HELPER.plist"
     "$BIN/oarbank-node-helper" remove-rights 2>/dev/null || true

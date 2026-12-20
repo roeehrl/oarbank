@@ -16,6 +16,11 @@
 #     `available` marker in it), its logs root's alone. Then `oarbank-launcher update-trust --from-agent` pins the
 #     owner anchors the agent pinned as root's update trust, while an administrator installs (when trust is pinned
 #     already it leaves it, and makes the marker readable again; it does nothing when the node has no anchors yet).
+#   - The host-session pools job (dev.codonic.oarbank.agent.pools, PLAN D72; docs/design/host-session-pools.md):
+#     (re)loaded. Its state directory beside the pool registry is root's alone (its log, journal and registry), but
+#     traversable for the world-readable result.json the agent reports. Nothing is made in the agent's home: root
+#     never creates, chowns or chmods a path the agent's account can replace (the agent makes its request's directory
+#     itself; the job's StartInterval picks a first request up even where launchd cannot watch it yet).
 #   - An upgrade (a node set up in either scope) makes the package's agent the current one (`oarbank-launcher install`:
 #     the package is the unit, D57: the launcher, helpers, app, runtime and agent move together), renders the service's
 #     job again with the new launcher's keys (`oarbank-launcher service refresh`: a 2.8 job has no ExitTimeOut, so
@@ -33,6 +38,7 @@ LABEL=dev.codonic.oarbank.agent
 POLICY=dev.codonic.oarbank.agent.policy
 HELPER=dev.codonic.oarbank.agent.helper
 UPDATE=dev.codonic.oarbank.agent.update
+POOLS=dev.codonic.oarbank.agent.pools
 SUPPORT="/Library/Application Support/Oarbank"
 APP="/Applications/Oarbank Node.app"
 MANAGED="/Library/Managed Preferences/$LABEL.plist"
@@ -82,6 +88,18 @@ else
         || echo "Oarbank: the update runner starts at the next restart"
 fi
 
+# root's host-session pools job (D72): its directory root's, traversable (the agent reads result.json in it), its
+# files owner-only (the job's Umask, the registry's own mode). Nothing in the agent's home: the agent's account owns
+# it and could swap any path in it for a link, so root never makes, chowns or chmods anything there. Reloaded like
+# the others: it runs in seconds
+/bin/mkdir -p "$SUPPORT/host-sessions"
+/usr/sbin/chown root:wheel "$SUPPORT/host-sessions" 2>/dev/null
+/bin/chmod 711 "$SUPPORT/host-sessions" 2>/dev/null
+/bin/launchctl bootout "system/$POOLS" 2>/dev/null
+/bin/launchctl bootstrap system "/Library/LaunchDaemons/$POOLS.plist" 2>/dev/null \
+    || { /bin/sleep 1; /bin/launchctl bootstrap system "/Library/LaunchDaemons/$POOLS.plist" 2>/dev/null; } \
+    || echo "Oarbank: the host-session pools job starts at the next restart"
+
 # inbound listeners (docs/design/inbound-listeners.md): with the Application Firewall on, an agent it does not list gets a
 # prompt at its first incoming connection, which holds every connection while nobody answers it (measured on macOS 26):
 # list the agent as allowed now. A Developer ID-signed agent is matched by its signature, so updates keep the rule.
@@ -92,13 +110,16 @@ fi
 
 upgraded=
 if [ -f "/Library/LaunchDaemons/$LABEL.plist" ]; then
-    # the package's agent becomes current before the service restarts on it, owned by the node's account like the rest
-    # of its home
+    acct=$(/usr/bin/plutil -extract UserName raw -o - "/Library/LaunchDaemons/$LABEL.plist" 2>/dev/null)
+    [ -n "$acct" ] || acct=_oarbank
+    # the package's agent becomes current before the service restarts on it. The node's account owns its home and could
+    # swap any path in it for a link, so root never writes or chowns there: the install runs as that account, which
+    # makes the files its own
     home="$SUPPORT/agent"
     if [ -e "$home/current" ] || [ -L "$home/current" ]; then
-        if "$BIN/oarbank-launcher" --home "$home" install "$BIN/oarbank-agent" >/dev/null 2>&1; then
-            /usr/sbin/chown -R _oarbank:_oarbank "$home/versions" 2>/dev/null
-            /usr/sbin/chown -h _oarbank:_oarbank "$home/current" 2>/dev/null
+        if [ "$acct" = root ]; then as_acct=; else as_acct="/usr/bin/sudo -u $acct"; fi
+        if $as_acct "$BIN/oarbank-launcher" --home "$home" install "$BIN/oarbank-agent" >/dev/null 2>&1; then
+            :
         else
             echo "Oarbank: the package's agent could not be made current; the service keeps the agent it had"
         fi
@@ -106,8 +127,6 @@ if [ -f "/Library/LaunchDaemons/$LABEL.plist" ]; then
     # the session helpers' socket directory, the service account's and everyone's to enter (svc_launchd.rs): only the
     # first install made it, and a node without it served no helper, so rules missed the people's processes. Made
     # before the service restarts; `service refresh` makes it too
-    acct=$(/usr/bin/plutil -extract UserName raw -o - "/Library/LaunchDaemons/$LABEL.plist" 2>/dev/null)
-    [ -n "$acct" ] || acct=_oarbank
     /bin/mkdir -p "$SUPPORT/run"
     /usr/sbin/chown "$acct:$acct" "$SUPPORT/run" 2>/dev/null || /usr/sbin/chown "$acct" "$SUPPORT/run" 2>/dev/null
     /bin/chmod 755 "$SUPPORT/run"

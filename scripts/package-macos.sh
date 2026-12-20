@@ -17,7 +17,8 @@
 # elevation"): /Library/Oarbank/bin/oarbank-node-helper (deploy/macos/node/NodeHelper.swift and Elevation.swift) and its
 # job /Library/LaunchDaemons/dev.codonic.oarbank.agent.helper.plist, and the update runner's job
 # /Library/LaunchDaemons/dev.codonic.oarbank.agent.update.plist (PLAN D57: `oarbank-launcher update-run` as root on the
-# agent's update request). The postinstall links /usr/local/bin/oarbank-node to the launcher, loads the jobs, registers
+# agent's update request), and the host-session pools job /Library/LaunchDaemons/dev.codonic.oarbank.agent.pools.plist
+# (PLAN D72: `oarbank-launcher host-session-reconcile --once` as root on the agent's request). The postinstall links /usr/local/bin/oarbank-node to the launcher, loads the jobs, registers
 # the helper's authorization rights and pins root's update trust.
 #
 # Signing is the owner's: nothing here holds keys.
@@ -72,10 +73,11 @@ for f in join-window.py join-window.html; do
     [[ -f "$REPO/deploy/node/$f" ]] || { echo "deploy/node/$f is missing: the package has no join window" >&2; exit 1; }
     install -m 644 "$REPO/deploy/node/$f" "$JOIN/$f"
 done
-# the managed-policy job, the helper's and the update runner's (docs/design/fleet-updates.md); Installer's recommended
+# the managed-policy job, the helper's, the update runner's (docs/design/fleet-updates.md) and the host-session pools
+# job's (docs/design/host-session-pools.md); Installer's recommended
 # ownership makes them root:wheel, which launchd requires of a daemon
 mkdir -p "$WORK/root/Library/LaunchDaemons"
-for job in dev.codonic.oarbank.agent.policy dev.codonic.oarbank.agent.helper dev.codonic.oarbank.agent.update; do
+for job in dev.codonic.oarbank.agent.policy dev.codonic.oarbank.agent.helper dev.codonic.oarbank.agent.update dev.codonic.oarbank.agent.pools; do
     plutil -lint -s "$REPO/deploy/macos/$job.plist"
     # Login Items, Allow in the Background lists the job under Oarbank Node (the app below), not the signing team
     [[ "$(plutil -extract AssociatedBundleIdentifiers.0 raw -o - "$REPO/deploy/macos/$job.plist")" == dev.codonic.oarbank.node ]] \

@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Host-session pools from the coordinator (PLAN D72; docs/design/host-session-pools.md): launchd runs
+  `oarbank-launcher host-session-reconcile` (once) as root when the agent writes the owner-signed node statement into
+  its request file, at load (boot, the pkg's postinstall) and every 5 minutes, then it exits. The job trusts nothing in
+  the request: it verifies the statement against the owner keys in root's update trust (/Library/Application Support/
+  Oarbank/update/trust.json), refuses a statement for another node than the one its journal pins or a seq below the
+  last it applied, and only ever makes, resizes or removes the pools the statement declares (never an administrator's
+  own pools, unless the owner adopts one explicitly). Its outcome is the world-readable
+  /Library/Application Support/Oarbank/host-sessions/result.json, which the agent reports.
+
+  Root never creates, chowns or chmods anything in the agent's home: the agent makes its request's directory itself
+  on its first write. launchd may not watch a file whose directory does not exist yet, so StartInterval is the
+  fallback that picks the first request up within 5 minutes; a run with nothing new to do changes nothing (and makes
+  sure the host-session helper is loaded while pools exist). Logs: root's alone, beside the pool registry (the
+  postinstall creates the directory 0711 root:wheel; Umask 077). No KeepAlive: one run per change.
+
+  AssociatedBundleIdentifiers: System Settings, Login Items, "Allow in the Background" lists this job under Oarbank
+  Node (the app's name and icon) with the node's other jobs, not under the signing team's name.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.codonic.oarbank.agent.pools</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Library/Oarbank/bin/oarbank-launcher</string>
+        <string>host-session-reconcile</string>
+        <string>--once</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>WatchPaths</key>
+    <array>
+        <string>/Library/Application Support/Oarbank/agent/host-sessions/request.json</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>300</integer>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>StandardOutPath</key>
+    <string>/Library/Application Support/Oarbank/host-sessions/reconcile.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Library/Application Support/Oarbank/host-sessions/reconcile.log</string>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>dev.codonic.oarbank.node</string>
+    </array>
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

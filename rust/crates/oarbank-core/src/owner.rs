@@ -28,6 +28,16 @@ pub fn any_key_verifies(keys: &[String], msg: &[u8], sig: &str) -> bool {
     keys.iter().any(|k| verify_ed25519(k, msg, sig).is_ok())
 }
 
+/// Sign `msg` with the Ed25519 key of a 32-byte seed: (its public key, the signature), base64 as `verify_ed25519`
+/// reads them. What an owner's tool does to a statement; the node side never signs, so this exists only for tests
+/// (this crate's, and the launcher's through the `test-util` feature of its dev-dependency).
+#[cfg(any(test, feature = "test-util"))]
+pub fn sign_ed25519(seed: &[u8; 32], msg: &[u8]) -> (String, String) {
+    use ed25519_dalek::{Signer, SigningKey};
+    let sk = SigningKey::from_bytes(seed);
+    (B64.encode(sk.verifying_key().to_bytes()), B64.encode(sk.sign(msg).to_bytes()))
+}
+
 /// A verified owner key set.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OwnerSet {
@@ -106,6 +116,8 @@ pub(crate) mod tests {
         assert!(verify_ed25519(&key(2).1, b"hello", &s).is_err());
         assert!(verify_ed25519("AAAA", b"hello", &s).is_err());
         assert!(verify_ed25519(&p, b"hello", "not base64!").is_err());
+        let (pk, sig) = sign_ed25519(&[1; 32], b"hello");
+        assert_eq!((pk.as_str(), sig.as_str()), (p.as_str(), s.as_str()), "the same key and signature as the test key's");
         assert!(any_key_verifies(&[key(2).1, p], b"hello", &s));
     }
 

@@ -545,15 +545,33 @@ pub fn write_durable(p: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// How root's runner changes files in the agent's spool, a directory the agent's account owns and could fill with
+/// links: the launcher's operations that never follow one (its rootfs.rs) on Unix. Without them (Windows, tests) the
+/// spool uses plain paths.
+#[derive(Clone, Copy)]
+pub struct SpoolFs {
+    /// Replace `name` in the spool directory `dir` with a new file holding `data`, owned as `dir` is.
+    pub replace: fn(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<()>,
+    /// Remove `name` from `dir` (a link itself, never what it names; nothing when missing), or, when it cannot be
+    /// removed (not a file), rename it to `aside` in `dir`.
+    pub remove: fn(dir: &Path, name: &str, aside: &str) -> std::io::Result<()>,
+}
+
 /// The agent's spool (`<agent home>/updates/`, the agent account's) and the runner's state directory (root's).
 pub struct Spool {
     pub agent: PathBuf,
     pub state: PathBuf,
+    pub fs: Option<SpoolFs>,
 }
 
 impl Spool {
     pub fn new(agent_home: &Path, state: &Path) -> Spool {
-        Spool { agent: agent_home.join("updates"), state: state.to_path_buf() }
+        Spool { agent: agent_home.join("updates"), state: state.to_path_buf(), fs: None }
+    }
+    /// The same, changing the spool's files with `fs`.
+    pub fn with_fs(mut self, fs: SpoolFs) -> Spool {
+        self.fs = Some(fs);
+        self
     }
     pub fn request(&self) -> PathBuf { self.agent.join("request.json") }
     pub fn package(&self) -> PathBuf { self.agent.join("package") }
@@ -605,12 +623,24 @@ impl Spool {
     /// Never left in place: a request that stays would start the runner again and again (a systemd path unit stops
     /// at its start limit). What cannot be removed (not a file) is moved aside to `request.rejected-<ts>.json`.
     fn remove_request(&self) -> Result<(), Halt> {
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let aside = format!("request.rejected-{ts}.json");
+        if let Some(fs) = self.fs {
+            return (fs.remove)(&self.agent, "request.json", &aside).map_err(io);
+        }
         match std::fs::remove_file(self.request()) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-                std::fs::rename(self.request(), self.agent.join(format!("request.rejected-{ts}.json"))).map_err(|_| io(e))
+                std::fs::rename(self.request(), self.agent.join(aside)).map_err(|_| io(e))
             }
             _ => Ok(()),
+        }
+    }
+
+    /// The agent's confirmation removed (never through a link in the spool).
+    fn remove_confirmed(&self) {
+        match self.fs {
+            Some(fs) => { let _ = (fs.remove)(&self.agent, "confirmed", "confirmed.rejected"); }
+            None => { let _ = std::fs::remove_file(self.confirmed()); }
         }
     }
 
@@ -622,6 +652,9 @@ impl Spool {
     /// `result.json`, the agent account's (it owns the spool).
     pub fn write_result(&self, doc: &Value) -> Result<(), Halt> {
         let p = self.result();
+        if let Some(fs) = self.fs {
+            return (fs.replace)(&self.agent, "result.json", &serde_json::to_vec_pretty(doc).expect("serializes")).map_err(io);
+        }
         write_durable(&p, &serde_json::to_vec_pretty(doc).expect("serializes")).map_err(io)?;
         #[cfg(unix)]
         {
@@ -888,7 +921,7 @@ impl<I: Installer, C: Clock> Runner<I, C> {
                         continue;
                     }
                     self.clock.checkpoint("pointed")?;
-                    let _ = std::fs::remove_file(self.spool.confirmed());
+                    self.spool.remove_confirmed();
                     self.result(Some(&a.id), Some(&a.release), "installed", None, false, a.reboot_pending)?;
                     a.step = Step::Probation;
                     a.deadline = Some(self.clock.now() + self.probation_s);
@@ -929,7 +962,7 @@ impl<I: Installer, C: Clock> Runner<I, C> {
                     j.active = None;
                     j.finish(&a.id);
                     self.spool.write_journal(j)?;
-                    let _ = std::fs::remove_file(self.spool.confirmed());
+                    self.spool.remove_confirmed();
                     return Ok(Ran::Finished { id: a.id, state: "done".into() });
                 }
                 Step::RollingBack => return self.roll_back(j, a),

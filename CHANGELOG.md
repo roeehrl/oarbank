@@ -4,6 +4,76 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## 2.13.0 (2026-12-20)
+
+Module SDK: **oarbank-sdk 1.9.0**, unchanged. Agents and the coordinator update together; a 2.12 agent ignores declared
+pools.
+
+### Added
+
+- **Host-session pools from the coordinator** ([design](docs/design/host-session-pools.md), D72). An owner declares a
+  node's pools (slots, the modules that may use them, a home size) in the owner-signed node statement instead of running
+  `sudo oarbank-node host-session-pool create` on each Mac: `oarbank host-session pool set|remove|adopt|release|list`,
+  the operations `hostsessions.pool_set`, `pool_remove`, `pool_adopt` and `release_quarantine`, and Add pool, Resize,
+  Remove, Release quarantine and Manage from here on the node page's Host sessions card. On the Mac a new root job,
+  `dev.codonic.oarbank.agent.pools`, verifies the statement against the owner keys in root's update trust, checks the
+  node, fleet and seq, and creates, resizes and removes only declared pools, within 8 slots per pool and 4 pools per
+  node. A pool made by hand stays local until it is adopted (`pool adopt`, which declares it at its current size and
+  marks it adopted; `pool set` on its name is refused). Root pins the node's id at the first statement it applies and
+  refuses any other; `oarbank-node leave` clears the pin, and so does `sudo oarbank-node host-session-pool repin`
+  after a re-join. Root reads the agent's request as untrusted input and writes nothing in the agent's home. Each pool shows its
+  declared and actual slots and its state (pending signature, applying, applied, failed, forbidden), and explain says
+  `HOST_SESSION_POOL_APPLYING` or `HOST_SESSION_POOL_FAILED` for a declared pool that is not there yet. It needs signing
+  mode; the managed setting `host_session_pools = local` keeps a machine's pools local. **Applying a pool change
+  restarts the node's helper: every running host session on that node ends and its job is requeued.**
+- **A field phase source reads several fields.** In a protection rule's `jsonl` source, `field` may be a list of dotted
+  paths; the first one present on a line decides the phase, and a line with none says nothing (for example
+  `field = ["response.phase", "response.error_dict.actual_status"]`, for a program that writes its phase elsewhere on
+  an error). A single path works as before.
+
+### Changed
+
+- **`oarbank node sign` checks and shows what it signs.** It checks the statement on the owner's machine (type, node
+  id, fleet, a seq above the last one signed there, no unknown fields), prints what the signature grants and what
+  changed since the last statement signed, with host-session pools and quarantine releases spelled out, and the
+  statement's sha256, and keeps a record in `node-statements.json` beside the key. A change to host-session pools is
+  never signed by `--yes` alone: confirm at a terminal or pass `--expect-sha256 <hex>`. `--show` signs nothing.
+- **`oarbank coordinator sign` checks and shows the move it signs**, and so does every other owner signature. Before
+  signing a move it checks the type, the pinned fleet, an epoch and issue time above the last move signed there, the
+  times and unknown fields; it shows the new coordinator's address, key fingerprint and tailnet identity, what changed
+  since the last move signed, and the sha256, and records the move in `coordinator-moves.json` beside the key. It asks
+  at a terminal; `--yes` alone never signs a move, so a script passes `--expect-sha256`. `owner rescue-move` works the
+  same way, with the hash of the request file. **`agent sign`, `coordinator-build sign`, `release sign` and
+  `update sign` now show the hash they vouch for and confirm: without a terminal they need `--yes` or
+  `--expect-sha256`** (`--show` signs nothing). `owner set` and `owner disable` refuse a coordinator of another fleet.
+- **`containers` defaults to `on_demand`.** The container VM (Colima on macOS, the WSL session on Windows) starts with
+  the first job that needs it and stops when idle, instead of holding its memory all the time. Set
+  `containers = always` to keep it running. Linux has no VM and is unchanged.
+- **`scripts/package-macos.sh` signs as Codonic Dev LLC (`J9WSQUD2PU`) by default**, the signer of the published
+  packages since 2.12; `OARBANK_TEAM_ID` still overrides it.
+
+### Fixed
+
+- **A host session's account is wiped between leases.** The launcher took every `--home` on its command line for the
+  agent's home, including the account home the root helper passes to `host-session-wipe`, so the wipe stopped at
+  "--home is required" and a new pool's slots went to quarantine at their first clean (the helper's retries failed
+  the same way). From a `host-session-*` subcommand on, every argument is now the subcommand's own. A slot already
+  quarantined by this is cleaned by the helper's next retry, within 5 minutes of the new agent starting.
+- **Root never follows a link in the service account's directories.** `oarbank-node join` at system scope ran
+  `chown -R` over the agent home and the status directory; it now hands them to the account without following links
+  or entering another filesystem, and skips and names any hard-linked file that is not the account's. Root's update
+  runner wrote and chowned its result through a link the account could plant, which could overwrite a system file and
+  hand it over; it, `leave`, the managed-policy job, the launcher's install and the Linux package's upgrade step now
+  write through descriptors opened without following links.
+- **A deleted host-session slot's uid is never given to another account**: it is retired in the pool registry, so no
+  new account owns files an old one left outside its home.
+- **The macOS package no longer changes ownership inside the agent's home as root.** An upgrade ran the launcher's
+  install as root and then chowned `versions` and `current` to the node's account, which owns that home and could
+  have swapped either for a link. The install now runs as the node's account.
+- **`oarbank node state <node> <state> --module-on|--module-off <module>` applies the module switches**; it ignored
+  them. The approval options given to any other `oarbank node` action are refused with the command to use.
+- **`oarbank host-session assign|unassign` reach their operations**; the CLI called names that were not registered.
+
 ## 2.12.1 (2026-12-15)
 
 A fix release for 2.12.0. Module SDK: **oarbank-sdk 1.9.0**, unchanged. Coming from 2.11, read the

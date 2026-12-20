@@ -296,6 +296,22 @@ def test_protection_rule_validation(rule, match):
         prot.ProtectionConfig.model_validate({"rule": [rule]})
 
 
+def test_a_field_phase_takes_a_path_or_a_list_of_paths():
+    """`field` is a dotted path or a list of them (the first present on a line decides the phase)."""
+    def rule(field):
+        return {"id": "t", "match": {"name": "trainer"}, "during": [{
+            "source": {"jsonl": "~/e-*.jsonl", "event": "heartbeat_response", "field": field,
+                       "on": ["weights_uploading", "merging_partitions"]}, "pause_fleet": {"scope": "gpu"}}]}
+    one = prot.ProtectionConfig.model_validate({"rule": [rule("response.phase")]}).rules[0].during[0].source
+    assert one.field == "response.phase" and one.is_phase()
+    paths = ["response.phase", "response.error_dict.actual_status"]
+    many = prot.ProtectionConfig.model_validate({"rule": [rule(paths)]}).rules[0].during[0].source
+    assert many.field == paths and many.is_phase()
+    for bad in ([], ["response.phase", ""], ["response.phase", 1]):
+        with pytest.raises(ValidationError):
+            prot.ProtectionConfig.model_validate({"rule": [rule(bad)]})
+
+
 def test_no_action_can_target_a_protected_process():
     """S16 structurally: every action field is a fleet-side verb."""
     assert set(prot.ACTION_KEYS) == {"reserve", "cap_fleet", "lower_fleet", "pause_fleet", "protect", "evict"}

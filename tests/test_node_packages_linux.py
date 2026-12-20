@@ -203,6 +203,11 @@ with open(os.path.join(d, "tools.jsonl"), "a") as f:
     f.write(json.dumps([os.path.basename(sys.argv[0])] + sys.argv[1:]) + "\n")
 """
 
+# runuser: recorded like a tool, then runs the command after `--` (as the test's own account)
+FAKE_RUNUSER = FAKE_TOOL + r"""a = sys.argv[1:]
+os.execv(a[a.index("--") + 1], a[a.index("--") + 1:])
+"""
+
 
 class Sandbox:
     """A maintainer script copied with its system paths moved under `root`: the launcher, the joined marker, systemd's
@@ -215,6 +220,7 @@ class Sandbox:
         write_fake(self.launcher, FAKE_LAUNCHER)
         for tool in ("systemctl", "loginctl", "chown", "pkill"):
             write_fake(self.bin / tool, FAKE_TOOL)
+        write_fake(self.bin / "runuser", FAKE_RUNUSER)
         os.symlink(shutil.which("rm"), self.bin / "rm")      # postremove's purge
         self.var = root / "var-lib-oarbank"
         self.systemd = root / "run-systemd-system"
@@ -321,8 +327,8 @@ def test_without_systemd_it_stages_without_a_service_and_exits_0(tmp_path):
 
 
 def test_an_upgrade_of_a_joined_node_makes_the_packages_agent_current_renders_its_unit_again_and_runs_no_setup(post):
-    # the package is the unit (D57): its agent becomes current, owned by the node's account, before the service
-    # restarts. A 2.8 unit has no TimeoutStopSec: the new launcher renders it again (and restarts the service itself),
+    # the package is the unit (D57): its agent becomes current, made by the node's account (root never writes or chowns
+    # in the home it owns), before the service restarts. A 2.8 unit has no TimeoutStopSec: the new launcher renders it again (and restarts the service itself),
     # so a stop gives the agent the time to stop its jobs
     home = post.var / "agent"
     home.mkdir(parents=True)
@@ -330,8 +336,9 @@ def test_an_upgrade_of_a_joined_node_makes_the_packages_agent_current_renders_it
     r = post.run(env={"OARBANK_JOIN_CODE": SECRET})
     assert r.returncode == 0 and [c["argv"] for c in post.calls()] == [
         ["--home", str(home), "install", "/usr/lib/oarbank/oarbank-agent"], ["service", "refresh", "--system"]]
-    assert post.tools()[:2] == [["chown", "-R", "oarbank:oarbank", f"{home}/versions"],
-                                ["chown", "-h", "oarbank:oarbank", f"{home}/current"]]
+    assert post.tools()[0] == ["runuser", "-u", "oarbank", "--", str(post.launcher), "--home", str(home), "install",
+                               "/usr/lib/oarbank/oarbank-agent"]
+    assert not [t for t in post.tools() if t[0] == "chown"]
     assert ["systemctl", "try-restart", "dev.codonic.oarbank.agent.service"] not in post.tools()
     # every person's session helper restarts on the new binary (its user manager starts it again)
     assert ["pkill", "-TERM", "-f", "^/usr/lib/oarbank/oarbank-agent session-helper"] in post.tools()
@@ -346,6 +353,13 @@ def test_an_upgrade_of_a_joined_node_makes_the_packages_agent_current_renders_it
     assert "Oarbank: the package's agent could not be made current; the service keeps the agent it had" in r.stdout
     assert not [t for t in post.tools() if t[0] == "chown"]
     assert ["systemctl", "try-restart", "dev.codonic.oarbank.agent.service"] in post.tools()
+    # no runuser nor setpriv: nothing is installed as root instead
+    post.rcs(0)
+    (post.bin / "runuser").unlink()
+    (post.bin / "calls.jsonl").unlink()
+    r = post.run()
+    assert r.returncode == 0 and [c["argv"] for c in post.calls()] == [["service", "refresh", "--system"]]
+    assert "Oarbank: the package's agent could not be made current; the service keeps the agent it had" in r.stdout
 
 
 UPDATE_UNITS = ["dev.codonic.oarbank.agent.update.service", "dev.codonic.oarbank.agent.update.path"]

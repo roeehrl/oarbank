@@ -114,6 +114,22 @@ def test_rules_update_is_previewed_written_on_the_chain_and_kept_in_history(db):
         op(db, "nodes.set_mode", nid, params={"mode": "yolo"})
 
 
+def test_a_field_phase_with_a_list_of_paths_is_previewed_and_written_as_given(db):
+    node = certify(db, enrolled_node(db)[1])
+    nid = node["node_id"]
+    rule = {"id": "trainer", "match": {"path_contains": "trainer"}, "during": [{
+        "source": {"jsonl": "~/events-*.jsonl", "event": "heartbeat_response",
+                   "field": ["response.phase", "response.error_dict.actual_status"],
+                   "on": ["weights_uploading", "merging_partitions"]}, "pause_fleet": {"scope": "gpu"}}]}
+    plan, _ = planned(db, "protection.rules.update", nid, {"config": {"schema": 1, "rule": [rule]}})
+    assert plan["tier"] == "T2"
+    assert protection.current(db, nid) == (1, effective([rule]))
+    with pytest.raises(core.ApiError) as e:
+        op(db, "protection.rules.update", nid, dry_run=True, params={"config": {"schema": 1, "rule": [
+            {**rule, "during": [{**rule["during"][0], "source": {**rule["during"][0]["source"], "field": []}}]}]}})
+    assert e.value.code == "bad_protection"
+
+
 def test_every_protection_write_reaches_the_agents_policy(db):
     nid = enrolled_node(db)[1]["node_id"]
     with db.tx():

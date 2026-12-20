@@ -8,12 +8,13 @@ not sign: the keys live with the owner, not on the coordinator.
 
 | What | Statement names | Signed with | Command |
 |---|---|---|---|
-| A release (the module composition for one platform) holding module code; an [empty release](#empty-releases) needs none | release id, bundle sha256, a rising seq | the release key | `oarbank release sign <release> [--promote]` |
-| An agent build | the binary's sha256, version, platforms, a rising seq | the release key | `oarbank agent sign <build>` |
-| A fleet release (`oarbank-fleet-<v>.json`: every package, agent and coordinator build of a version) | the manifest's sha256, version, its seq | an owner key | `oarbank update sign <version>` |
-| A coordinator build (what a move installs) | the archive's sha256, version, platform, a rising seq | an owner key | `oarbank coordinator-build sign <build>` |
-| A coordinator move | both coordinators, the next epoch, the time lock | both coordinators and an owner key | `oarbank coordinator sign --owner-key <key>` |
-| The owner key set (primary, offline backup, rescue locations) | the keys and a rising version | every new key and one current key | `oarbank owner set --key <primary> --backup-key <backup>` |
+| A release (the module composition for one platform) holding module code; an [empty release](#empty-releases) needs none | release id, bundle sha256, a rising seq | the release key | `oarbank release sign <release> [--promote]` ([shown first](#signing-what-the-coordinator-reports)) |
+| An agent build | the binary's sha256, version, platforms, a rising seq | the release key | `oarbank agent sign <build>` ([shown first](#signing-what-the-coordinator-reports)) |
+| A fleet release (`oarbank-fleet-<v>.json`: every package, agent and coordinator build of a version) | the manifest's sha256, version, its seq | an owner key | `oarbank update sign <version>` ([shown first](#signing-what-the-coordinator-reports)) |
+| A coordinator build (what a move installs) | the archive's sha256, version, platform, a rising seq | an owner key | `oarbank coordinator-build sign <build>` ([shown first](#signing-what-the-coordinator-reports)) |
+| A node statement (`oarbank.node/v1`: what one node may apply) | the node, the fleet, a rising seq, its folders, added tool paths, listeners, host-session assignments, declared host-session pools and quarantine releases | the release key | `oarbank node sign <node>` ([checked first](#signing-node-statements)) |
+| A coordinator move | both coordinators, the next epoch, the time lock | both coordinators and an owner key | `oarbank coordinator sign --owner-key <key>` ([checked first](#signing-coordinator-moves)); a rescue move: `oarbank owner rescue-move` |
+| The owner key set (primary, offline backup, rescue locations) | the keys and a rising version | every new key and one current key | `oarbank owner set --key <primary> --backup-key <backup>` (refused for a coordinator of another fleet than the one pinned beside the key) |
 | Leaving signing mode | the fleet and the owner set's version | an owner key | `oarbank owner disable` |
 
 The release key is the owner set's primary key. Keep the backup offline (another machine or a hardware key).
@@ -87,6 +88,86 @@ signature, and asking for one would only make the owner sign the same nothing ag
   definitions in them). After the upgrade, oarbankd's background loop builds and promotes each platform's empty
   release, retires the waiting empty candidates and resolves their alerts; there is nothing to sign. An agent older
   than this change still refuses an unsigned empty release; it takes it once updated.
+
+## Signing node statements
+
+A node statement grants access on one node: folders its modules may use, tool paths, inbound listeners, host-session
+assignments and, since 2.13, the host-session pools root on the node creates and deletes local accounts for
+([host-session-pools.md](design/host-session-pools.md), D72). The coordinator builds it but does not hold the key, so
+`oarbank node sign <node>` trusts nothing from it beyond the bytes to sign (`cli/nodesign.py`):
+
+- **Checked.** The statement must be `oarbank.node/v1`, name the node asked for (a hostname is resolved by the
+  coordinator; the summary shows the id, and a statement for another id is refused), name the fleet this key signs
+  for, carry a seq above the last statement signed from this machine for that node, and hold no field this version
+  does not know.
+- **Recorded.** `node-statements.json` beside the signing key (in the config directory, 0600; never fetched from the
+  coordinator) keeps, per node, the last statement signed and its seq, and the fleet id: pinned by `oarbank owner
+  set`, or by the first node statement signed with a key in that directory. It is written only after the
+  coordinator accepted the signature. Removing it makes the next signature show everything as new (and forgets the
+  seq floor).
+- **Shown.** Every run prints what the signature grants and what changed since the statement last signed for the node
+  (`+` new, `~` changed, `-` removed; the first signature for a node shows everything as new), and its sha256. Pools
+  are spelled out: created, resized, removed (root deletes their accounts and homes) or adopted, with their slots,
+  modules and home limit, quarantine releases, and that applying restarts the node's host-session helper, ending every
+  host session running there.
+- **Confirmed.** At a terminal it asks `[y/N]`. `--yes` signs without asking only when the statement does not change
+  `host_session_pools` or `host_session_release`; a change to them needs the terminal, or `--expect-sha256 <hex>` of
+  the exact statement for a script. `oarbank node sign <node> --show` (or `--dry-run`) prints the summary and the hash
+  and signs nothing.
+
+```bash
+oarbank node sign mini --show                          # what it grants, what changed, sha256 ...
+oarbank node sign mini --expect-sha256 3f1c...e9       # sign exactly that statement, no terminal needed
+```
+
+## Signing coordinator moves
+
+In signing mode a node follows a [coordinator move](design/coordinator-move.md) only with an owner signature on its
+statement. That signature tells every node to send its credentials to the coordinator the statement names and to take
+its work, releases and settings from it: a forged move hands the fleet to whoever holds the key it names. The
+coordinator builds the statement but never holds the owner key, so `oarbank coordinator sign --owner-key <key>` (and
+`oarbank coordinator move --owner-key <key>`, which signs right after the move is written) trusts nothing from it
+beyond the bytes to sign (`cli/movesign.py`):
+
+- **Checked.** The statement must be `oarbank.coordinator-move/v1`, name the fleet this key signs for (the pin in
+  `node-statements.json`, above), carry an epoch and issue time above the last move signed from this machine (a later
+  statement for the same epoch is accepted only after a cancel, and the summary says so), have a time lock and an
+  expiry that make sense and have not passed, carry real keys, and hold no field this version does not know (top
+  level, `from` and `to`). A coordinator never hands out a rescue move: one is refused here.
+- **Recorded.** `coordinator-moves.json` beside the signing key (0600; never fetched from the coordinator) keeps the
+  last move signed: its id, epoch, issue time, both coordinators and the statement. It is written only after the
+  coordinator accepted the signature. The first move signed with a key directory that pinned no fleet pins it.
+- **Shown.** Every run prints where the fleet goes: the new coordinator's address, its key fingerprint (compare it on
+  the target with `oarbank coordinator status`), the tailnet stable node id nodes check (or that there is none and
+  only the key is checked), the required tag, the old coordinator, the time lock, the expiry, the canary nodes and the
+  previous statement's hash; then what changed since the move last signed here: whether this move starts at the
+  coordinator the last one went to, whether `to` changed, and whether `prev` is the last move's hash. And the
+  statement's sha256.
+- **Confirmed.** `--yes` never signs a move. At a terminal it asks `[y/N]`; a script passes `--expect-sha256 <hex>` of
+  the exact statement, taken from `--show`. A wrong hash is always refused. `--show` (or `--dry-run`) prints the
+  summary and the hash and signs nothing.
+
+```bash
+oarbank coordinator sign --owner-key <key> --show                       # where the fleet goes, what changed, sha256 ...
+oarbank coordinator sign --owner-key <key> --expect-sha256 9a0d...42    # sign exactly that move, no terminal needed
+```
+
+A **rescue move** (`oarbank owner rescue-move --request rescue-request.json --out move.json`) gets the same checks and
+summary, with the new coordinator's audit key; the record is written once `move.json` is. Its statement is made
+fresh on every run (its id and times), so the hash a script passes with `--expect-sha256` is the request file's, which
+`--show` prints. A rescue from an older copy of the coordinator's home, at an epoch below a move signed since, is
+refused.
+
+## Signing what the coordinator reports
+
+`oarbank agent sign`, `oarbank coordinator-build sign`, `oarbank release sign` and `oarbank update sign` build their
+statement here, but around a hash the coordinator reports: the agent binary's, the coordinator build's, the module
+release bundle's, the fleet release manifest's. Each prints what the signature vouches for (version, platforms,
+seq, module contents) and that hash, then confirms: `[y/N]` at a terminal; `--yes` or `--expect-sha256 <hex>` without
+one. `--expect-sha256` is the artifact's hash, not the statement's (a statement carries its signing time): check it
+against the file you built or downloaded (`shasum -a 256 oarbank-fleet-<v>.json`), and a coordinator that names
+another artifact is refused. `--show` prints and signs nothing. `oarbank owner set` and `oarbank owner disable` build
+their statements from local keys and refuse a coordinator whose fleet is not the one pinned beside the key.
 
 ## What nodes do
 
@@ -194,6 +275,8 @@ to these interpreters, so every module process runs under that signature.
 ## Testing
 
 `tests/test_signing.py` and `tests/test_coordinator_move.py` cover the statements and the owner rules;
+`tests/test_node_sign.py` and `tests/test_move_sign.py` the owner's checks before signing node statements, moves and
+coordinator-reported builds;
 `tests/test_release_signing_ux.py` the waiting releases (one build per platform and composition, the banner, alert,
 reason codes and `oarbank release list`), the module readiness checklist, and empty releases (never waiting, module
 code still waiting, the upgrade clearing old empty candidates); the agent's `signing` and `release` unit tests refuse

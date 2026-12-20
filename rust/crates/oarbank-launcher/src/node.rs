@@ -6,7 +6,7 @@
 
 use crate::container_support;
 use crate::setup::{self, SetupOpts};
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -20,10 +20,29 @@ pub const USAGE: &str = "usage: oarbank-node join [--code-stdin | --code-file PA
        oarbank-node leave
        oarbank-node doctor [--json]
        oarbank-node host-session-pool create <pool> --slots N [--home-max-gb G] [--modules m1,m2] [--dry-run]
-       oarbank-node host-session-pool list [--json] | remove <pool> [--dry-run]";
+       oarbank-node host-session-pool list [--json] | remove <pool> [--force] [--dry-run] | repin
+       (pools the coordinator declares, origin declared, are applied by root's job: oarbank-launcher host-session-reconcile --once [--dry-run])";
 
 /// A directory removed when this is dropped: on every way out of its scope, an error or a panic included.
 struct RemovedOnDrop(PathBuf);
+
+/// A new directory `<temp>/<prefix>-<pid>-<n>`, made here (never one that existed: `mkdir`, not `mkdir -p`) and
+/// owner-only from its creation.
+fn private_temp_dir(prefix: &str) -> Result<PathBuf> {
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    let base = std::env::temp_dir();
+    for n in 0..100 {
+        let d = base.join(format!("{prefix}-{}-{n}", std::process::id()));
+        match b.create(&d) {
+            Ok(()) => return Ok(d),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| d.display().to_string()),
+        }
+    }
+    bail!("no free name for a private directory in {}", base.display())
+}
 
 impl Drop for RemovedOnDrop {
     fn drop(&mut self) {
@@ -588,10 +607,20 @@ fn leave_scope(explicit_home: Option<&Path>, scope: &str) -> Result<()> {
     let home = setup::scope_home(scope, explicit_home)?;
     let status = setup::status_file(&home);
     let _ = setup::remove(explicit_home, &["remove".into(), "--scope".into(), scope.into(), "--purge".into()]);
+    // root's host-session pools job (D72) pinned the node id it applies statements for: the node is leaving, so the
+    // next join's id is pinned afresh (root only: the pin is in root's own journal)
+    if cfg!(target_os = "macos") && scope == "system" && setup::privileged() {
+        let journal = crate::host_session::reconcile::Where::from_args(&[]).journal;
+        match crate::host_session::reconcile::unpin(&journal) {
+            Ok(Some(n)) => eprintln!("host-session pools: node {n} unpinned"),
+            Ok(None) => {}
+            Err(e) => eprintln!("host-session pools: the pinned node id could not be cleared ({e:#}): sudo oarbank-node host-session-pool repin"),
+        }
+    }
     if let Some(d) = status.parent() {
         let _ = std::fs::remove_file(d.join("joined"));
     }
-    let _ = std::fs::write(&status, serde_json::to_vec_pretty(&json!({"format": 1, "state": "unjoined", "updated_at": now()}))?);
+    let _ = setup::write_status(&status, &serde_json::to_vec_pretty(&json!({"format": 1, "state": "unjoined", "updated_at": now()}))?);
     if !cfg!(target_os = "macos") {
         setup::setup_with(explicit_home, &SetupOpts { scope: scope.into(), ..Default::default() })?;
     }
@@ -745,16 +774,12 @@ fn policy_apply(explicit_home: Option<&Path>) -> Result<i32> {
     let o = Opts { rest };
     let r = match &code {
         Some(c) => {
-            let dir = std::env::temp_dir().join(format!("oarbank-policy-{}", std::process::id()));
+            // root's own new directory, owner-only from its creation: the temporary directory is everyone's, and a
+            // name someone else made first (a link, a directory of theirs) is never used
+            let dir = private_temp_dir("oarbank-policy")?;
             let _dir_goes = RemovedOnDrop(dir.clone());           // with the code in it, on every way out
-            std::fs::create_dir_all(&dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-            }
             let f = dir.join("code");
-            std::fs::write(&f, c)?;
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&f)?.write_all(c.as_bytes())?;
             let mut o2 = Opts { rest: o.rest.clone() };
             o2.rest.extend(["--code-file".into(), f.display().to_string()]);
             join(explicit_home, &o2, &mut out)
@@ -763,7 +788,7 @@ fn policy_apply(explicit_home: Option<&Path>) -> Result<i32> {
     };
     if matches!(r, 2 | 4 | 5) {
         let _ = std::fs::create_dir_all(marker.parent().unwrap());
-        let _ = std::fs::write(&marker, &digest);
+        let _ = setup::write_status(&marker, digest.as_bytes());
     }
     Ok(r)
 }

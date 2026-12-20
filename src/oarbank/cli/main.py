@@ -368,11 +368,17 @@ def cmd_coordinator(a):
         res = run_op("coordinator.move", None, params, **{**ask, "confirm": a.confirm or "move"})
         st = (res.get("result") or {}).get("state")
         if st == "awaiting_owner" and a.owner_key:
-            res = _sign_move(a, ask)
+            print(json.dumps(res, indent=1, default=str))
+            res = _sign_move(a, yes=False)      # --yes answered the move; the signature is the owner's own answer
+            if res is None:
+                return
         elif st == "awaiting_owner":
-            print("this fleet requires the owner's signature: oarbank coordinator sign --owner-key <key>")
+            print("this fleet requires the owner's signature: oarbank coordinator sign --owner-key <key> (it shows the move "
+                  "and asks)")
     elif a.action == "sign":
-        res = _sign_move(a, ask)
+        res = _sign_move(a, yes=a.yes)
+        if res is None:
+            return
     else:
         res = run_op(f"coordinator.{a.action}", None, {}, **ask)
     print(json.dumps(res, indent=1, default=str))
@@ -417,15 +423,28 @@ def _migrate(a) -> int:
         return 1
 
 
-def _sign_move(a, ask):
+def _sign_move(a, yes):
+    """Checked, summarised and confirmed on the owner's side (cli/movesign.py); None: --show, nothing signed."""
     from .. import signing
-    s = api("GET", "/api/v1/coordinator")
-    if not s.get("move") or s["move"]["state"] != "awaiting_owner":
-        sys.exit("no move is waiting for the owner's signature")
-    stmt = api("GET", "/api/v1/coordinator/statement")["statement"]
-    print(json.dumps(json.loads(stmt), indent=1))
-    sig = signing.sign(stmt, Path(a.owner_key) if a.owner_key else signing.DEFAULT_KEY)
-    return run_op("coordinator.sign_move", None, {"owner_sig": sig}, **ask)
+    from . import movesign
+    try:
+        return movesign.sign_move(Path(a.owner_key) if a.owner_key else signing.DEFAULT_KEY, api=api, run_op=run_op,
+                                  show=a.show or a.dry_run, yes=yes, expect_sha256=a.expect_sha256, reason=a.reason)
+    except movesign.SignRefused as e:
+        sys.exit(f"oarbank coordinator sign: {e}")
+
+
+def _owner_fleet(key: Path, fleet_id: str) -> None:
+    """The coordinator's fleet must be the one keys in this directory sign for (node-statements.json, cli/nodesign.py)."""
+    from . import nodesign
+    try:
+        pinned = nodesign.pinned_fleet(key)
+    except nodesign.SignRefused as e:
+        sys.exit(str(e))
+    if pinned and pinned != fleet_id:
+        sys.exit(f"this coordinator runs fleet {fleet_id}; the keys in {key.parent} sign for fleet {pinned} "
+                 f"({nodesign.record_path(key)}). Use that fleet's coordinator, or remove the record if these keys now "
+                 "sign for another fleet")
 
 
 def cmd_owner(a):
@@ -436,10 +455,15 @@ def cmd_owner(a):
         # where the owner keys are, offline: the new coordinator's request names everything the move needs
         if not a.request or not a.out:
             sys.exit("oarbank owner rescue-move --request rescue-request.json --out move.json [--key KEY] [--to-stable-id ID]")
-        stmt = signing.rescue_move_statement(json.loads(Path(a.request).read_text(encoding="utf-8")), a.to_stable_id)
-        f = Path(a.key) if a.key else signing.DEFAULT_KEY
-        Path(a.out).write_text(json.dumps({"coordinator_move": {"statement": stmt, "signatures": {"owner": signing.sign(stmt, f)}}},
-                                          indent=1) + "\n", encoding="utf-8", newline="\n")
+        from . import movesign
+        try:                                     # checked, summarised and confirmed like any move (cli/movesign.py)
+            done = movesign.sign_rescue(Path(a.request), Path(a.out), Path(a.key) if a.key else signing.DEFAULT_KEY,
+                                        stable_id=a.to_stable_id, show=a.show or a.dry_run, yes=a.yes,
+                                        expect_sha256=a.expect_sha256)
+        except movesign.SignRefused as e:
+            sys.exit(f"oarbank owner rescue-move: {e}")
+        if done is None:
+            return
         print(f"wrote {a.out}: on the new coordinator, python -m oarbank.coordinator.rescue sign {a.out}; then publish it at"
               f" a rescue location of the owner key set")
         return
@@ -453,6 +477,7 @@ def cmd_owner(a):
         if not a.key or not a.backup_key:
             sys.exit("oarbank owner set --key <primary key file> --backup-key <backup key file> [--old-key <current key file>] [--rescue URL ...]")
         files = [Path(a.key), Path(a.backup_key)]
+        _owner_fleet(files[0], s["fleet_id"])
         for f in files:
             if not f.exists():
                 print(f"creating {f}"); signing.keygen(f)
@@ -462,10 +487,13 @@ def cmd_owner(a):
         if a.old_key and signing.public_key_of(Path(a.old_key)) not in pubs:
             sigs.append({"key": signing.public_key_of(Path(a.old_key)), "sig": signing.sign(stmt, Path(a.old_key))})
         res = run_op("owner.set_anchors", None, {"statement": stmt, "signatures": sigs}, **ask, confirm="owner-keys")
+        from . import nodesign
+        nodesign.pin_fleet(files[0], s["fleet_id"])     # node statements of another fleet are refused from now on
         print("keep the backup key offline (another device, or printed); it recovers a lost primary with no node touched")
     else:
-        stmt = signing.owner_disable_statement(s["fleet_id"], version)
         f = Path(a.key) if a.key else signing.DEFAULT_KEY
+        _owner_fleet(f, s["fleet_id"])
+        stmt = signing.owner_disable_statement(s["fleet_id"], version)
         res = run_op("owner.disable_signing", None, {"statement": stmt, "signatures": [{"key": signing.public_key_of(f),
                                                                                        "sig": signing.sign(stmt, f)}]},
                      **ask, confirm="disable-signing")
@@ -530,9 +558,14 @@ def cmd_agent(a):
             sys.exit(f"{a.what!r} names {len(hit)} agent builds")
         b = hit[0]
         seq = a.seq or 1 + max([x.get("seq") or 0 for x in v["builds"]] + [0])
+        if not _confirm_build(a, [f"agent build {b['version']} for {', '.join(b['platforms'])}, seq {seq}",
+                                  f"  sha256 {b['sha256']} (the binary's, as the coordinator reports it)",
+                                  "SIGNING THIS LETS EVERY NODE ON THOSE PLATFORMS RUN THIS BINARY AS ITS AGENT"],
+                              b["sha256"], f"oarbank agent sign {b['sha256']}", "agent build"):
+            return
         stmt = signing.agent_statement(b["sha256"], b["version"], seq, b["platforms"])
         sig = signing.sign(stmt, Path(a.key) if a.key else signing.DEFAULT_KEY)
-        res = run_op("agent.sign", b["sha256"], {"statement": stmt, "signature": sig}, **ask)
+        res = run_op("agent.sign", b["sha256"], {"statement": stmt, "signature": sig}, **{**ask, "yes": True})
     else:
         res = run_op(f"agent.{a.action}", a.what, {"platform": a.platform} if a.platform else None, **ask)
     print(json.dumps(res, indent=1, default=str))
@@ -649,9 +682,15 @@ def cmd_update(a):
         rel = next((r for r in api("GET", "/api/v1/updates")["releases"] if r["version"] == a.what), None)
         if rel is None:
             sys.exit(f"no fleet release {a.what} is imported")
+        if not _confirm_build(a, [f"fleet release {rel['version']}, seq {rel['seq']}",
+                                  f"  manifest sha256 {rel['manifest_sha256']} (oarbank-fleet-{rel['version']}.json, as the "
+                                  "coordinator reports it)",
+                                  "SIGNING THIS LETS THE COORDINATOR AND EVERY NODE INSTALL THE PACKAGES THAT MANIFEST NAMES"],
+                              rel["manifest_sha256"], f"oarbank update sign {rel['version']}", "fleet release"):
+            return
         stmt = signing.fleet_release_statement(rel["version"], rel["seq"], rel["manifest_sha256"])
         sig = signing.sign(stmt, Path(a.key) if a.key else signing.DEFAULT_KEY)
-        res = run_op("updates.sign", rel["version"], {"statement": stmt, "signature": sig}, **ask_)
+        res = run_op("updates.sign", rel["version"], {"statement": stmt, "signature": sig}, **{**ask_, "yes": True})
     elif act in ("plan", "start", "coordinator"):
         if not a.what:
             sys.exit(f"oarbank update {act} <version>")
@@ -768,9 +807,14 @@ def cmd_coordinator_build(a):
             sys.exit(f"{a.what!r} names {len(hit)} coordinator builds")
         b = hit[0]
         seq = a.seq or 1 + max([x.get("seq") or 0 for x in v["builds"]] + [0])
+        if not _confirm_build(a, [f"coordinator build {b['version']} for {b['platform']}, seq {seq}",
+                                  f"  sha256 {b['sha256']} (the archive's, as the coordinator reports it)",
+                                  "SIGNING THIS LETS A COORDINATOR MOVE INSTALL THIS BUILD AS THE FLEET'S COORDINATOR"],
+                              b["sha256"], f"oarbank coordinator-build sign {b['sha256']}", "coordinator build"):
+            return
         stmt = signing.coordinator_statement(b["sha256"], b["version"], b["platform"], seq)
         sig = signing.sign(stmt, Path(a.key) if a.key else signing.DEFAULT_KEY)
-        res = run_op("coordinator.builds.sign", b["sha256"], {"statement": stmt, "signature": sig}, **ask)
+        res = run_op("coordinator.builds.sign", b["sha256"], {"statement": stmt, "signature": sig}, **{**ask, "yes": True})
     print(json.dumps(res, indent=1, default=str))
 
 
@@ -1070,18 +1114,66 @@ def admission_params(a) -> dict:
     return out
 
 
+def _approval_flags_outside_approval(a) -> None:
+    """The approval options (`--state`, `--module-on|off`, `--set`, `--labels`, `--groups`, `--adopt-settings-from`) only
+    mean something when a node is approved: with another action each is either applied by it (`state` takes `--state`
+    for its value and `--module-on|off` as module switches on the node) or refused, naming the command that does it;
+    none is ever dropped without a word."""
+    if a.action in ("approve", "approve-code"):
+        return
+    n = a.target
+    if a.state:
+        if a.action != "state":
+            sys.exit(f"--state is for approving a node (it names the state the node starts in). For a node that is already "
+                     f"approved: oarbank node state {n} {a.state}")
+        if a.value is not None and a.value != a.state:
+            sys.exit(f"oarbank node state {n}: the state is given twice ({a.value} and --state {a.state})")
+        a.value = a.state
+    if (a.module_on or a.module_off) and a.action != "state":
+        m = (a.module_on or a.module_off)[0]
+        sys.exit(f"--module-on and --module-off are for approving a node, or for oarbank node state. For a node that is "
+                 f"already approved, the module's switch is a setting: oarbank settings set enabled "
+                 f"{'true' if a.module_on else 'false'} --module {m} --node {n}")
+    if a.set:
+        sys.exit(f"--set is for approving a node. For one that is already approved: oarbank settings set <key> <value> --node {n} "
+                 f"(a module's own key: --module <module>)")
+    if a.labels:
+        sys.exit(f"--labels is for approving a node. For one that is already approved: oarbank node label {n} <label>[,<label>...]")
+    if a.groups:
+        sys.exit("--groups is for approving a node. For one that is already approved: oarbank groups update <group> --member "
+                 f"{n}")
+    if a.adopt_settings_from:
+        sys.exit("--adopt-settings-from is for approving a node: it carries an old node's settings over to the new one")
+
+
+def _node_modules_on_off(a) -> None:
+    """`oarbank node state <node> <state> --module-on|--module-off <module>`: the module's `enabled` on the node, as
+    `oarbank settings set enabled <true|false> --module <module> --node <node>` sets it."""
+    mods = {**{m: False for m in a.module_off or []}, **{m: True for m in a.module_on or []}}
+    changes = [{"key": "enabled", "module": m, "value": v, "scope": "node", "scope_id": a.target} for m, v in sorted(mods.items())]
+    res = run_op("settings.apply", a.target, {"changes": changes}, a.reason, a.yes, a.confirm, preview=True)
+    print(((res or {}).get("result") or {}).get("message") or json.dumps((res or {}).get("result"), indent=1, default=str))
+
+
 def cmd_node(a):
     if a.action == "show":
         return node_show(a.target, a.json)
+    _approval_flags_outside_approval(a)
+    clash = set(a.module_off or []) & set(a.module_on or [])
+    if clash:
+        sys.exit(f"--module-off and --module-on both name {', '.join(sorted(clash))}")
     if a.action == "confirm-identity":
         res = run_op("nodes.confirm_identity", a.target, {}, yes=True)
     elif a.action == "sign":
         from .. import signing
-        stmt = (api("GET", "/api/v1/statements")["statements"].get(a.target) or {}).get("statement")
-        if not stmt:
-            sys.exit(f"{a.target} has no statement (it gets one once a folder or an added tool path is set for it)")
-        sig = signing.sign(stmt, Path(a.key) if a.key else signing.DEFAULT_KEY)
-        res = run_op("nodes.sign_statement", a.target, {"statement": stmt, "signature": sig}, a.reason, True)
+        from . import nodesign
+        try:                                     # checked, summarised and confirmed on the owner's side (cli/nodesign.py)
+            res = nodesign.sign_node(a.target, Path(a.key) if a.key else signing.DEFAULT_KEY, api=api, run_op=run_op,
+                                     show=a.show, yes=a.yes, expect_sha256=a.expect_sha256, reason=a.reason)
+        except nodesign.SignRefused as e:
+            sys.exit(f"oarbank node sign {a.target}: {e}")
+        if res is None:
+            return
     elif a.action == "approve":
         res = run_op("nodes.admit", a.target, admission_params(a), a.reason, a.yes, a.confirm)
     elif a.action == "approve-code":
@@ -1108,6 +1200,9 @@ def cmd_node(a):
         if a.value not in NODE_STATE_OPS:
             sys.exit(f"oarbank node state <node> {'|'.join(NODE_STATE_OPS)}")
         res = run_op(NODE_STATE_OPS[a.value], a.target, reason=a.reason, yes=a.yes)
+        if a.module_on or a.module_off:
+            print(json.dumps((res or {}).get("result"), indent=1, default=str))
+            return _node_modules_on_off(a)
     print(json.dumps((res or {}).get("result"), indent=1, default=str))
 
 
@@ -1793,11 +1888,28 @@ def _sign_release(a, key, ask):
     seq = max([x["seq"] or 0 for x in rels.values() if x["signed"]] + [0]) + 1
     if r["signed"] and r["seq"]:
         seq = max(seq, r["seq"] + 1)
+    if not _confirm_build(a, [f"release {r['release_id']} for {r.get('platform') or 'its node'}, seq {seq}: "
+                              + (", ".join(r.get("modules") or []) or "no module"),
+                              f"  bundle sha256 {r['sha256']} (as the coordinator built it)",
+                              "SIGNING THIS LETS ITS NODES RUN THE MODULE CODE IT HOLDS"],
+                          r["sha256"], f"oarbank release sign {r['release_id']}", "release"):
+        return
     stmt = signing.statement(r["release_id"], r["sha256"], seq)
     print(json.dumps(run_op("releases.attach_signature", r["release_id"],
-                            {"statement": stmt, "signature": signing.sign(stmt, key)}, **ask), indent=1, default=str))
+                            {"statement": stmt, "signature": signing.sign(stmt, key)}, **{**ask, "yes": True}),
+                     indent=1, default=str))
     if a.promote:
         print(json.dumps(run_op("releases.promote", r["release_id"], **ask), indent=1, default=str))
+
+
+def _confirm_build(a, lines: list[str], sha: str, command: str, what: str) -> bool:
+    """Show what an owner signature over a coordinator-reported hash vouches for and confirm it (cli/ownersign.py)."""
+    from . import ownersign
+    try:
+        return ownersign.sign_build(lines, sha, command, show=getattr(a, "show", False) or getattr(a, "dry_run", False),
+                                    yes=a.yes, expect_sha256=getattr(a, "expect_sha256", None), what=what)
+    except ownersign.SignRefused as e:
+        sys.exit(f"{command}: {e}")
 
 
 def _print_awaiting(items: list, key) -> None:
@@ -1888,13 +2000,76 @@ def cmd_folders(a):
 
 # ------------------------------------------------------------------ host sessions (docs/design/host-sessions.md)
 
-def cmd_host_session(a):
-    """oarbank host-session list|assign|unassign: let a module's jobs run commands as a pooled local account (outside
-    the sandbox, the highest trust) on a node. The pools themselves are made on the node (oarbank-node
-    host-session-pool create)."""
+def _pool_line(r: dict) -> str:
+    """One pool as `oarbank host-session pool list` shows it: declared next to actual, and its state."""
+    d, x = r.get("declared"), r.get("actual")
+    parts = [(f"declared {d['slots']}" + (" (adopt)" if d.get("adopt") else "")) if d else "not declared",
+             f"actual {x['slots']}" if x else "actual none"]
+    if x and x.get("quarantined"):
+        parts.append(f"{x['quarantined']} quarantined")
+    state = r["state"] + (f": {r['error']}" if r.get("error") else "")
+    mods = (d or x or {}).get("modules")
+    return f"  {r['name']:<20} {r['origin']:<9} {', '.join(parts):<36} {state}" + (f"  (modules {', '.join(mods)})"
+                                                                                    if mods else "")
+
+
+def _host_session_pool(a, words):
+    """oarbank host-session pool set|remove|adopt|release|list: pools declared in the owner-signed node statement and
+    applied by root on the node (docs/design/host-session-pools.md)."""
     from urllib.parse import quote
+    verb, rest = (words[0], words[1:]) if words else ("list", [])
+    if verb == "list":
+        node = rest[0] if rest else a.node
+        v = api("GET", "/api/v1/host-sessions" + (f"?node={quote(node)}" if node else ""))
+        if a.json:
+            print(json.dumps(v, indent=1, default=str))
+            return
+        rows = [d for d in v["nodes"] if d.get("pools")]
+        if not rows:
+            print("no node reports or declares a host-session pool (oarbank host-session pool set <node> <pool> --slots N)")
+        for d in rows:
+            print(f"{d['hostname']} ({d['node_id']}): pools managed on the "
+                  f"{'coordinator' if d.get('managed') == 'coordinator' else 'node'}"
+                  + (" (its managed policy keeps them local)" if d.get("pools_forbidden") else ""))
+            for r in d["pools"]:
+                print(_pool_line(r))
+        return
+    usage = {"set": "pool set <node|group> <pool> --slots N [--modules m1,m2] [--home-max-gb G]",
+             "remove": "pool remove <node|group> <pool>", "adopt": "pool adopt <node> <pool>",
+             "release": "pool release <node> <pool>"}
+    if verb not in usage or len(rest) != 2:
+        sys.exit("oarbank host-session " + (usage.get(verb) or "pool set|remove|adopt|release|list ..."))
+    target, pool = rest
+    params = {"pool": pool}
+    if verb == "set":
+        if a.slots is None:
+            sys.exit("oarbank host-session " + usage["set"])
+        params["slots"] = a.slots
+        if a.modules is not None:
+            params["modules"] = [m.strip() for m in a.modules.split(",") if m.strip()] or None
+        if a.home_max_gb is not None:
+            params["home_max_gb"] = a.home_max_gb
+    op = {"set": "pool_set", "remove": "pool_remove", "adopt": "pool_adopt", "release": "release_quarantine"}[verb]
+    res = run_op(f"hostsessions.{op}", target, params, a.reason, a.yes)
+    r = res.get("result") or {}
+    print(json.dumps(r, indent=1, default=str))
+    if verb == "adopt" and r.get("adopt"):
+        print(f"pool {pool} is declared with adopt: once you sign, root on the node takes over its accounts as they are "
+              f"(at {r.get('slots')} slots only); a later remove deletes them")
+    if r.get("pending_signature") and not a.json:       # declared pools exist only in signing mode
+        print("pending signature: " + "; ".join(f"oarbank node sign {n}" for n in r["pending_signature"]))
+
+
+def cmd_host_session(a):
+    """oarbank host-session list|assign|unassign|pool: let a module's jobs run commands as a pooled local account (outside
+    the sandbox, the highest trust) on a node; `pool` declares the account pools themselves in the signed node statement
+    (or an administrator makes them on the node: oarbank-node host-session-pool create)."""
+    from urllib.parse import quote
+    words = list(a.words or [])
+    if a.action == "pool":
+        return _host_session_pool(a, words)
     if a.action == "list":
-        node = a.node or a.target
+        node = a.node or (words[0] if words else None)
         v = api("GET", "/api/v1/host-sessions" + (f"?node={quote(node)}" if node else ""))
         if a.json:
             print(json.dumps(v, indent=1, default=str))
@@ -1908,11 +2083,15 @@ def cmd_host_session(a):
                 state = "applied" if x["applied"] else "in the statement, not applied yet" if x["in_statement"] else \
                     "assigned, not in the statement (grants not approved)"
                 print(f"  {x['module']:<24} pool {x['pool']:<16} {state}")
+            for r in d.get("pools") or []:
+                if r["state"] != "local":
+                    print(_pool_line(r))
         return
-    if not a.target or not a.module:
+    if len(words) != 2:
         sys.exit(f"oarbank host-session {a.action} <node> <module>")
-    params = {"module": a.module, **({"pool": a.pool} if a.pool else {})}
-    res = run_op(f"host_sessions.{a.action}", a.target, params, a.reason, a.yes)
+    target, module = words
+    params = {"module": module, **({"pool": a.pool} if a.pool else {})}
+    res = run_op(f"hostsessions.{a.action}", target, params, a.reason, a.yes)
     print(json.dumps(res.get("result"), indent=1, default=str))
 
 
@@ -2198,10 +2377,11 @@ def parser() -> argparse.ArgumentParser:
     n.add_argument("--remove", action="store_true", help="label: remove these labels instead of adding them")
     # approve / approve-code: what the node starts as, written with its approval (docs/design/node-enrollment.md)
     n.add_argument("--state", choices=["active", "paused", "draining"],
-                   help="approve: the node's state from the start (paused: no jobs, no certification goldens, until resumed)")
-    n.add_argument("--module-off", action="append", metavar="MODULE", help="approve: turn this module off on the node")
+                   help="approve: the node's state from the start (paused: no jobs, no certification goldens, until resumed); "
+                        "state: the new state, as the value")
+    n.add_argument("--module-off", action="append", metavar="MODULE", help="approve: turn this module off on the node; state: after the state change")
     n.add_argument("--module-on", action="append", metavar="MODULE",
-                   help="approve: turn this module on on the node (with new_node_modules none)")
+                   help="approve: turn this module on on the node (with new_node_modules none); state: after the state change")
     n.add_argument("--set", action="append", metavar="KEY=VALUE",
                    help="approve: a setting of the node's own (<module>:key=value for a module's), checked as settings set checks it")
     n.add_argument("--labels", action="append", metavar="L1,L2", help="approve: the node's labels")
@@ -2212,6 +2392,12 @@ def parser() -> argparse.ArgumentParser:
     n.add_argument("--confirm", help="approve --adopt-settings-from: the old node's name, typed")
     n.add_argument("--json", action="store_true", help="show: the node's detail document as JSON")
     n.add_argument("--key", help="sign: the owner's release key (default: the configured one)")
+    n.add_argument("--show", "--dry-run", dest="show", action="store_true",
+                   help="sign: print what the statement grants, what changed since the one you last signed and its sha256; "
+                        "sign nothing")
+    n.add_argument("--expect-sha256", metavar="HEX",
+                   help="sign: sign only a statement with this sha256 (from --show); needed to sign a change to "
+                        "host-session pools without a terminal, where --yes alone is refused")
     n.add_argument("--reason")
     n.add_argument("--yes", action="store_true")
     n.set_defaults(fn=cmd_node)
@@ -2327,6 +2513,8 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--rotate", action="store_true", help="keygen: replace an existing key (agents must be re-keyed)")
     r.add_argument("--reason")
     r.add_argument("--yes", action="store_true")
+    r.add_argument("--show", action="store_true", help="sign: print what the signature vouches for and its sha256; sign nothing")
+    r.add_argument("--expect-sha256", metavar="HEX", help="sign: sign only if the release bundle's sha256 is this one (from --show)")
     r.set_defaults(fn=cmd_release)
     cp = sub.add_parser("campaign", help="campaigns: every module's grouped work (list, show, pause, resume, cancel, download, ...)")
     cp.add_argument("action", choices=["list", "show", "pause", "resume", "cancel", "retry-failed", "weight", "priority",
@@ -2349,12 +2537,17 @@ def parser() -> argparse.ArgumentParser:
     fo.add_argument("--yes", "-y", action="store_true")
     fo.set_defaults(fn=cmd_folders)
     hs = sub.add_parser("host-session", help="host sessions (commands outside the sandbox as a pooled local account): list, "
-                                              "assign <node> <module>, unassign <node> <module>")
-    hs.add_argument("action", choices=["list", "assign", "unassign"])
-    hs.add_argument("target", nargs="?", help="a node (list: optional)")
-    hs.add_argument("module", nargs="?", help="the module")
+                                              "assign <node> <module>, unassign <node> <module>, pool set|remove|adopt|"
+                                              "release|list (pools declared in the signed node statement)")
+    hs.add_argument("action", choices=["list", "assign", "unassign", "pool"])
+    hs.add_argument("words", nargs="*", help="assign|unassign: <node> <module>; list: [<node>]; pool set <node|group> "
+                                             "<pool>, pool remove <node|group> <pool>, pool adopt|release <node> <pool>, "
+                                             "pool list [<node>]")
     hs.add_argument("--node", help="list: one node")
     hs.add_argument("--pool", help="assign: the pool (the module's request names it; given, it must match)")
+    hs.add_argument("--slots", type=int, help="pool set: slots, 1-8 (one local account each)")
+    hs.add_argument("--modules", help="pool set: the modules the pool serves, comma-separated (default: any assigned)")
+    hs.add_argument("--home-max-gb", type=float, help="pool set: the most a slot's home may hold, in GB")
     hs.add_argument("--json", action="store_true")
     hs.add_argument("--reason")
     hs.add_argument("--yes", "-y", action="store_true")
@@ -2516,8 +2709,12 @@ def parser() -> argparse.ArgumentParser:
     co.add_argument("--reason")
     co.add_argument("--force", action="store_true", help="move: do not let module blockers or failed module checks stop the move")
     co.add_argument("--confirm", help="the T3 confirmation (defaults to the target, or 'move')")
-    co.add_argument("--yes", action="store_true")
-    co.add_argument("--dry-run", action="store_true")
+    co.add_argument("--yes", action="store_true", help="the move's own questions; never signs a move (--expect-sha256)")
+    co.add_argument("--dry-run", action="store_true", help="sign: like --show")
+    co.add_argument("--show", action="store_true", help="sign: print where the move takes the fleet, what changed since the "
+                                                        "move you last signed and its sha256; sign nothing")
+    co.add_argument("--expect-sha256", metavar="HEX", help="sign: sign only a move statement with this sha256 (from --show); "
+                                                           "needed without a terminal, where --yes alone is refused")
     co.set_defaults(fn=cmd_coordinator)
     ow = sub.add_parser("owner", help="the owner key set (signing mode): show, set, disable, rescue-move")
     ow.add_argument("action", choices=["show", "set", "disable", "rescue-move"])
@@ -2529,6 +2726,10 @@ def parser() -> argparse.ArgumentParser:
     ow.add_argument("--to-stable-id", help="rescue-move: the new coordinator's Tailscale stable node id (agents check it)")
     ow.add_argument("--out", help="rescue-move: the file to write")
     ow.add_argument("--reason"); ow.add_argument("--yes", action="store_true"); ow.add_argument("--dry-run", action="store_true")
+    ow.add_argument("--show", action="store_true", help="rescue-move: print where the move takes the fleet and the request's "
+                                                        "sha256; sign nothing (also --dry-run)")
+    ow.add_argument("--expect-sha256", metavar="HEX", help="rescue-move: sign only if the request file has this sha256 "
+                                                           "(from --show); needed without a terminal")
     ow.set_defaults(fn=cmd_owner)
     vm = sub.add_parser("vendor-metadata", help="mirror the vendor's TUF metadata for agents: upload <dir>")
     vm.add_argument("action", choices=["upload"])
@@ -2544,6 +2745,8 @@ def parser() -> argparse.ArgumentParser:
     cb.add_argument("--reason")
     cb.add_argument("--yes", action="store_true")
     cb.add_argument("--dry-run", action="store_true")
+    cb.add_argument("--show", action="store_true", help="sign: print what the signature vouches for and its sha256; sign nothing")
+    cb.add_argument("--expect-sha256", metavar="HEX", help="sign: sign only if the build's sha256 is this one (the archive you built: shasum -a 256)")
     cb.set_defaults(fn=cmd_coordinator_build)
     ac = sub.add_parser("account", help="console accounts: list, create, disable, enable, role, reset-totp, password")
     ac.add_argument("action", choices=["list", "create", "disable", "enable", "role", "reset-totp", "password"])
@@ -2582,6 +2785,8 @@ def parser() -> argparse.ArgumentParser:
     ag.add_argument("--reason")
     ag.add_argument("--yes", action="store_true")
     ag.add_argument("--dry-run", action="store_true")
+    ag.add_argument("--show", action="store_true", help="sign: print what the signature vouches for and its sha256; sign nothing")
+    ag.add_argument("--expect-sha256", metavar="HEX", help="sign: sign only if the build's sha256 is this one (the binary you built: shasum -a 256)")
     ag.set_defaults(fn=cmd_agent)
     up = sub.add_parser("update", help="fleet updates: import, sign and roll out a release to the coordinator and every node")
     up.add_argument("action", choices=["status", "releases", "import", "fetch", "sign", "plan", "start", "pause", "resume", "halt",
@@ -2597,6 +2802,8 @@ def parser() -> argparse.ArgumentParser:
     up.add_argument("--reason", help="hold, pin: why (also the audit record's reason)")
     up.add_argument("--yes", action="store_true")
     up.add_argument("--dry-run", action="store_true")
+    up.add_argument("--show", action="store_true", help="sign: print what the signature vouches for and its sha256; sign nothing")
+    up.add_argument("--expect-sha256", metavar="HEX", help="sign: sign only if the manifest's sha256 is this one (oarbank-fleet-<v>.json from the release: shasum -a 256)")
     up.set_defaults(fn=cmd_update)
     sub.add_parser("modules").set_defaults(fn=lambda a: [print(f"{m['name']:<12} v{m['version']} requires={m['requires']} "
                                                                f"{'enabled' if m['enabled'] else 'disabled'}") for m in api("GET", "/api/v1/modules")])

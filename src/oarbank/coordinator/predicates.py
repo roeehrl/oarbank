@@ -57,11 +57,12 @@ class NodeView:
     pool_cap: dict                    # pools the node offers (core._node_pools)
     pool_use: dict = field(default_factory=dict)
     pool_startable: dict = field(default_factory=dict)   # pools a stopped on-demand container runtime offers once started
-    containers_mode: str = "always"   # the node's `containers` setting (containers.py)
+    containers_mode: str = "on_demand"   # the node's `containers` setting (containers.py)
     containers_start_s: int = 60      # how long its runtime takes to start
     failed_here: set = field(default_factory=set)
     pool_jobs_only: bool = False
     open_network_off: bool = False   # the open network kill switch or setting (D70): no open host session here
+    host_session_pools: object = None  # () -> hostsessions.pool_states(node): read only when a host-session pool is missing
     gpu_cap: int | None = None        # the agent's gpu_jobs ceiling (None: not limited)
     gpu_use: int = 0                  # live GPU attempts on the node
     paused: frozenset = frozenset()   # the work active protection rules pause there (all, cpu, gpu, io): none of it is granted
@@ -365,7 +366,7 @@ def placement(job: dict, nv: NodeView, now: float, *, dep_done: bool, campaign_s
             hs = hostsessions.pool_of(p)
             if hs is not None:                             # a host session (docs/design/host-sessions.md)
                 why = hostsessions.check(nv.node, mod, hs, (job.get("host_session") or {}).get("network") or "none",
-                                         open_off=nv.open_network_off)
+                                         open_off=nv.open_network_off, pools=nv.host_session_pools)
                 if why:
                     out.append(R(f"host session ({hs})", why[0], False, why[1], why[2]))
                     return out
