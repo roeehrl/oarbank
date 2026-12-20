@@ -290,11 +290,11 @@ SETTINGS = (
     # ---------------------------------------------------------------- containers (the agent's container runtime)
     Setting("containers", "Container runtime",
             "When the agent runs its container runtime (the Colima VM on macOS, the WSL containers session on Windows) for "
-            "modules whose stages run containers. always: as soon as a release needs containers, and it stays up; "
-            "on_demand (recommended): stopped until container work waits for this node, stopped again after the idle time "
-            "below, and a stopped VM holds no memory; off: never, the node takes no container work and certifies only "
+            "modules whose stages run containers. on_demand (the default): stopped until container work waits for this node, "
+            "stopped again after the idle time below, and a stopped VM holds no memory; always: as soon as a release needs "
+            "containers, and it stays up; off: never, the node takes no container work and certifies only "
             "its other stages. On Linux the host's engine has no VM: on_demand runs as always.",
-            {"type": "string", "enum": list(CONTAINER_MODES)}, default="always", wire="policy", section="containers",
+            {"type": "string", "enum": list(CONTAINER_MODES)}, default="on_demand", wire="policy", section="containers",
             applies="both", order=CONTAINER_MODES, tighten="higher", managed=True),
     Setting("containers_idle_stop_s", "Stop the runtime after",
             "With containers = on_demand: seconds without a container job, and without container work waiting for this "

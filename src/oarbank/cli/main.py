@@ -1070,9 +1070,54 @@ def admission_params(a) -> dict:
     return out
 
 
+def _approval_flags_outside_approval(a) -> None:
+    """The approval options (`--state`, `--module-on|off`, `--set`, `--labels`, `--groups`, `--adopt-settings-from`) only
+    mean something when a node is approved: with another action each is either applied by it (`state` takes `--state`
+    for its value and `--module-on|off` as module switches on the node) or refused, naming the command that does it;
+    none is ever dropped without a word."""
+    if a.action in ("approve", "approve-code"):
+        return
+    n = a.target
+    if a.state:
+        if a.action != "state":
+            sys.exit(f"--state is for approving a node (it names the state the node starts in). For a node that is already "
+                     f"approved: oarbank node state {n} {a.state}")
+        if a.value is not None and a.value != a.state:
+            sys.exit(f"oarbank node state {n}: the state is given twice ({a.value} and --state {a.state})")
+        a.value = a.state
+    if (a.module_on or a.module_off) and a.action != "state":
+        m = (a.module_on or a.module_off)[0]
+        sys.exit(f"--module-on and --module-off are for approving a node, or for oarbank node state. For a node that is "
+                 f"already approved, the module's switch is a setting: oarbank settings set enabled "
+                 f"{'true' if a.module_on else 'false'} --module {m} --node {n}")
+    if a.set:
+        sys.exit(f"--set is for approving a node. For one that is already approved: oarbank settings set <key> <value> --node {n} "
+                 f"(a module's own key: --module <module>)")
+    if a.labels:
+        sys.exit(f"--labels is for approving a node. For one that is already approved: oarbank node label {n} <label>[,<label>...]")
+    if a.groups:
+        sys.exit("--groups is for approving a node. For one that is already approved: oarbank groups update <group> --member "
+                 f"{n}")
+    if a.adopt_settings_from:
+        sys.exit("--adopt-settings-from is for approving a node: it carries an old node's settings over to the new one")
+
+
+def _node_modules_on_off(a) -> None:
+    """`oarbank node state <node> <state> --module-on|--module-off <module>`: the module's `enabled` on the node, as
+    `oarbank settings set enabled <true|false> --module <module> --node <node>` sets it."""
+    mods = {**{m: False for m in a.module_off or []}, **{m: True for m in a.module_on or []}}
+    changes = [{"key": "enabled", "module": m, "value": v, "scope": "node", "scope_id": a.target} for m, v in sorted(mods.items())]
+    res = run_op("settings.apply", a.target, {"changes": changes}, a.reason, a.yes, a.confirm, preview=True)
+    print(((res or {}).get("result") or {}).get("message") or json.dumps((res or {}).get("result"), indent=1, default=str))
+
+
 def cmd_node(a):
     if a.action == "show":
         return node_show(a.target, a.json)
+    _approval_flags_outside_approval(a)
+    clash = set(a.module_off or []) & set(a.module_on or [])
+    if clash:
+        sys.exit(f"--module-off and --module-on both name {', '.join(sorted(clash))}")
     if a.action == "confirm-identity":
         res = run_op("nodes.confirm_identity", a.target, {}, yes=True)
     elif a.action == "sign":
@@ -1108,6 +1153,9 @@ def cmd_node(a):
         if a.value not in NODE_STATE_OPS:
             sys.exit(f"oarbank node state <node> {'|'.join(NODE_STATE_OPS)}")
         res = run_op(NODE_STATE_OPS[a.value], a.target, reason=a.reason, yes=a.yes)
+        if a.module_on or a.module_off:
+            print(json.dumps((res or {}).get("result"), indent=1, default=str))
+            return _node_modules_on_off(a)
     print(json.dumps((res or {}).get("result"), indent=1, default=str))
 
 
@@ -2198,10 +2246,11 @@ def parser() -> argparse.ArgumentParser:
     n.add_argument("--remove", action="store_true", help="label: remove these labels instead of adding them")
     # approve / approve-code: what the node starts as, written with its approval (docs/design/node-enrollment.md)
     n.add_argument("--state", choices=["active", "paused", "draining"],
-                   help="approve: the node's state from the start (paused: no jobs, no certification goldens, until resumed)")
-    n.add_argument("--module-off", action="append", metavar="MODULE", help="approve: turn this module off on the node")
+                   help="approve: the node's state from the start (paused: no jobs, no certification goldens, until resumed); "
+                        "state: the new state, as the value")
+    n.add_argument("--module-off", action="append", metavar="MODULE", help="approve: turn this module off on the node; state: after the state change")
     n.add_argument("--module-on", action="append", metavar="MODULE",
-                   help="approve: turn this module on on the node (with new_node_modules none)")
+                   help="approve: turn this module on on the node (with new_node_modules none); state: after the state change")
     n.add_argument("--set", action="append", metavar="KEY=VALUE",
                    help="approve: a setting of the node's own (<module>:key=value for a module's), checked as settings set checks it")
     n.add_argument("--labels", action="append", metavar="L1,L2", help="approve: the node's labels")

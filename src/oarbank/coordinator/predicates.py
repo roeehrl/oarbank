@@ -57,7 +57,7 @@ class NodeView:
     pool_cap: dict                    # pools the node offers (core._node_pools)
     pool_use: dict = field(default_factory=dict)
     pool_startable: dict = field(default_factory=dict)   # pools a stopped on-demand container runtime offers once started
-    containers_mode: str = "always"   # the node's `containers` setting (containers.py)
+    containers_mode: str = "on_demand"   # the node's `containers` setting (containers.py)
     containers_start_s: int = 60      # how long its runtime takes to start
     failed_here: set = field(default_factory=set)
     pool_jobs_only: bool = False

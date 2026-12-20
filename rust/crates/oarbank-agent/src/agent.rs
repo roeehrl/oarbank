@@ -2524,7 +2524,7 @@ pub mod tests {
         use crate::container_runtime::Caps;
         use std::sync::atomic::Ordering::SeqCst;
         let (_tmp, mut agent, made, stops, actual) = container_agent("agent-ct-size");
-        agent.after_directives(&settings_directive(json!({}), json!({"vm_mem_gb": 6.5, "vm_cpus": 2}), 1)).await;
+        agent.after_directives(&settings_directive(json!({"containers": "always"}), json!({"vm_mem_gb": 6.5, "vm_cpus": 2}), 1)).await;
         let rts = agent.container_runtime().unwrap();
         assert_eq!(made.lock().unwrap().as_slice(), [Caps { mem_gb: Some(6.5), cpus: Some(2) }]);
         agent.govern_containers().await;

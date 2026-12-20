@@ -121,9 +121,8 @@ ever got container work, and the VM's default size (8 GB up to 32 GB of RAM, 12 
 of machines that also run the owner's memory-heavy programs. The owner's node, group or fleet setting `containers`
 decides now (Settings → Containers, or `oarbank settings set containers on_demand --node <node>`):
 
-- **`always`** (the default, as before): the runtime comes up when a release wants containers and stays up.
-- **`on_demand`** (recommended for a node that runs container work only now and then, such as a module whose
-  container stage is a 50 s scoring step: one or two container nodes are enough): the runtime stays stopped until
+- **`on_demand`** (the default since 2.13, and the right one for a node that runs container work only now and then, such
+  as a module whose container stage is a 50 s scoring step: one or two container nodes are enough): the runtime stays stopped until
   container work waits for this node. A stopped VM holds no memory and no reservation. While stopped the node reports
   `containers.state: "stopped"` and, in its heartbeat, the pool it would offer as `startable` (protocol.md, "Capacity
   and host protection"). Placement counts that pool for whether the node could ever run the work (readiness, its
@@ -135,6 +134,7 @@ decides now (Settings → Containers, or `oarbank settings set containers on_dem
   `containers_idle_stop_s` (600 s by default, at least 60) without a container job or the hint; a hint that comes back
   in that time keeps it up. A start that fails keeps the node from offering the pool for 30 minutes. On Linux, whose
   engine is the host's and not a VM, `on_demand` runs as `always`.
+- **`always`** (the default up to 2.12): the runtime comes up when a release wants containers and stays up.
 - **`off`**: the agent never starts the runtime (one still running stops once its container jobs end) and reports
   `containers.state: "disabled"`, not `missing` or `failed`. The coordinator counts no `containers` or `gpu` pool for
   the node, whatever an agent that has not applied it yet reports, so its container jobs explain `CONTAINERS_DISABLED`
@@ -144,7 +144,7 @@ decides now (Settings → Containers, or `oarbank settings set containers on_dem
 
 `containers` is managed (a machine's policy may set it, tighten-only: `always` < `on_demand` < `off`). The mode is kept
 in `state/containers-setting.json`, so a restarted agent starts no VM before the coordinator has answered. An agent
-with no kept mode (a new node, or the first start after an upgrade from before 2.11) does not take `always`, the
+with no kept mode (a new node, or the first start after an upgrade from before 2.11) does not take `on_demand`, the
 default, for the owner's choice either: it starts nothing until the coordinator's first answer says the mode, and an
 `always` node then starts its runtime at once (2.11.0 started the VM at startup on such a node set to `off`). A stop
 (`off`, the on-demand idle stop, a resize, the agent ending) wins over a start still in flight: `colima start` is not
