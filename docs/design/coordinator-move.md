@@ -217,7 +217,9 @@ with or without one.
    --from <url>` there once.
 2. Wait until `oarbank coordinator status` shows the plan `paired`.
 3. `oarbank coordinator move [--timelock 24h | 15m --reason "…"]`, adding `--owner-key <key>` in signing
-   mode. Agents report it pending; a banner and an ntfy message announce it. `oarbank coordinator cancel`
+   mode: the CLI checks the statement, shows where it takes the fleet (address, key fingerprint, tailnet identity)
+   and asks before signing; `oarbank coordinator sign --owner-key <key> --show`, then `--expect-sha256 <hex>`, does
+   it without a terminal ([release-signing.md](../release-signing.md#signing-coordinator-moves)). Agents report it pending; a banner and an ntfy message announce it. `oarbank coordinator cancel`
    withdraws it before the cutover.
 4. At the time lock:
    - **dispatch pauses** and running work continues;
@@ -247,7 +249,8 @@ with or without one.
      (with `OARBANKD_HOME` naming a new home). It takes the fleet's data, makes its own identity key, audit key and
      TLS CA, keeps A's CA only to verify the client certificates the nodes hold (they renew under the new CA at their
      first hello), stays standby and writes `rescue-request.json`;
-  2. where the owner key is, `oarbank owner rescue-move --request rescue-request.json --out move.json`;
+  2. where the owner key is, `oarbank owner rescue-move --request rescue-request.json --out move.json`: it checks the
+     move, shows it and asks (`--show`, then `--expect-sha256` of the request file, without a terminal);
   3. on the new machine, `python -m oarbank.coordinator.rescue sign move.json`: it checks the move against the
      adopted fleet, adds its signature, records the move and becomes active at the next epoch;
   4. start oarbankd and publish `move.json` at a rescue location of the owner key set. Agents read the locations
