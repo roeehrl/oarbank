@@ -648,7 +648,8 @@ mod tests {
         let reg = Registry { version: 1, agent_account: "me".into(), agent_uid: me, agent_gid: gid, agent_home: agent.clone(),
                              pools: vec![Pool { name: "ci".into(), home_max_gb: 50.0, modules: vec![], origin: Default::default(),
                                                 slots: (1..=slots).map(|i| Slot { name: format!("obhs-ci-{i}"), uid: me, gid,
-                                                                                  home: t.path().join(format!("home{i}")) }).collect() }] };
+                                                                                  home: t.path().join(format!("home{i}")) }).collect() }],
+                             pending: vec![] };
         let paths = Paths { registry: t.path().join("pools.json"), journal: t.path().join("journal.jsonl"), socket: t.path().join("h.sock"), test: true };
         let os = TestOs::new(network.iter().map(|s| s.to_string()).collect()).unwrap();
         let h = Helper::new(paths, reg, Box::new(os));

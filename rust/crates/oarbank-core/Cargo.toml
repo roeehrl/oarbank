@@ -20,6 +20,10 @@ zmij = "1"
 # Ed25519 owner statements (owner.rs; the agent's verifier, now shared)
 ed25519-dalek = "3.0.0"
 
+[features]
+# test support for other crates' tests (owner::sign_ed25519): never enabled by a normal dependency
+test-util = []
+
 [dev-dependencies]
 # tests' scratch directories: a fresh name each, removed when dropped
 tempfile = "3.27.0"

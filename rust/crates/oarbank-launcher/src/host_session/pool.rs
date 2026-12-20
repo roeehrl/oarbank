@@ -13,6 +13,7 @@ use std::process::Command;
 pub const USAGE: &str = "usage: oarbank-node host-session-pool create <pool> --slots N [--home-max-gb G] [--modules m1,m2] [--dry-run]
        oarbank-node host-session-pool list [--json]
        oarbank-node host-session-pool remove <pool> [--force] [--dry-run]
+       oarbank-node host-session-pool repin
        (a pool the coordinator declared, origin declared, is changed there: oarbank host-session pool set|remove)";
 pub const AGENT_ACCOUNT: &str = "_oarbank";
 pub const AGENT_HOME: &str = "/Library/Application Support/Oarbank/agent";
@@ -138,6 +139,23 @@ pub(super) fn account(_name: &str) -> Option<(u32, u32)> {
     None
 }
 
+/// Whether a group of this name exists.
+#[cfg(unix)]
+pub(super) fn group_exists(name: &str) -> bool {
+    let Ok(c) = std::ffi::CString::new(name) else { return false };
+    !unsafe { libc::getgrnam(c.as_ptr()) }.is_null()
+}
+
+#[cfg(not(unix))]
+pub(super) fn group_exists(_name: &str) -> bool {
+    false
+}
+
+/// Whether a slot's name is taken on this machine: an account or a group of that name exists.
+pub(super) fn taken(name: &str) -> bool {
+    account(name).is_some() || group_exists(name)
+}
+
 fn registry_path() -> PathBuf {
     super::Paths::from_env().registry
 }
@@ -149,7 +167,7 @@ pub fn main(rest: &[String]) -> Result<i32> {
     }
     let action = rest.first().map(String::as_str);
     let dry = rest.iter().any(|a| a == "--dry-run");
-    if matches!(action, Some("create" | "remove")) && !dry && !is_root() {
+    if matches!(action, Some("create" | "remove" | "repin")) && !dry && !is_root() {
         eprintln!("this changes accounts and a LaunchDaemon: run it with sudo (or --dry-run to see the commands)");
         return Ok(77);
     }
@@ -157,6 +175,7 @@ pub fn main(rest: &[String]) -> Result<i32> {
         Some("create") => create(rest, Plan { dry }),
         Some("remove") => remove(rest, Plan { dry }),
         Some("list") => list(rest),
+        Some("repin") => repin(),
         _ => {
             eprintln!("{USAGE}");
             Ok(2)
@@ -181,7 +200,8 @@ fn create(rest: &[String], plan: Plan) -> Result<i32> {
             let agent = flag(rest, "--agent-account").unwrap_or_else(|| AGENT_ACCOUNT.into());
             let (uid, gid) = account(&agent).with_context(|| format!("no account {agent}: is this a system install of the node?"))?;
             Registry { version: 1, agent_account: agent, agent_uid: uid, agent_gid: gid,
-                       agent_home: flag(rest, "--agent-home").map(PathBuf::from).unwrap_or_else(|| AGENT_HOME.into()), pools: vec![] }
+                       agent_home: flag(rest, "--agent-home").map(PathBuf::from).unwrap_or_else(|| AGENT_HOME.into()), pools: vec![],
+                       pending: vec![] }
         }
         Err(e) => return Err(e),
     };
@@ -207,8 +227,8 @@ fn create(rest: &[String], plan: Plan) -> Result<i32> {
 /// Make slot `i` of `pool` with uid and gid `id`: its account and group (D68), and its home, 0700.
 pub(super) fn make_slot(plan: &Plan, pool: &str, i: usize, id: u32) -> Result<Slot> {
     let n = slot_name(pool, i);
-    if account(&n).is_some() {
-        bail!("an account {n} exists already");
+    if taken(&n) {
+        bail!("an account or group {n} exists already and this node did not make it: it is never taken over (delete it, or pick another pool name)");
     }
     for s in account_steps(&n, id, id, pool, i) {
         let mut argv = vec!["/usr/bin/dscl", "."];
@@ -216,32 +236,114 @@ pub(super) fn make_slot(plan: &Plan, pool: &str, i: usize, id: u32) -> Result<Sl
         plan.run(&argv)?;
     }
     let home = PathBuf::from(format!("/Users/{n}"));
+    if std::fs::symlink_metadata(&home).is_ok_and(|m| !m.is_dir()) {
+        bail!("{} exists and is not a directory: the slot's home is never made through it", home.display());
+    }
     plan.run(&["/bin/mkdir", "-p", &home.display().to_string()])?;
     plan.run(&["/usr/sbin/chown", &format!("{id}:{id}"), &home.display().to_string()])?;
     plan.run(&["/bin/chmod", "700", &home.display().to_string()])?;
     Ok(Slot { name: n, uid: id, gid: id, home })
 }
 
-/// Delete a slot (the helper stopped first, so it holds no lease): every process of its account killed, the account,
-/// its group and its home deleted.
-pub(super) fn delete_slot(plan: &Plan, s: &Slot) -> Result<()> {
+/// What the directory service holds for a slot's account or group: nothing, a record without its id (a creation cut
+/// short), or the record with its id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DsId {
+    Missing,
+    NoId,
+    Id(u32),
+}
+
+/// `dscl . -read <path> <key>`'s answer as a DsId (an error for anything else).
+pub fn parse_ds_id(ok: bool, out: &str, err: &str, key: &str) -> Result<DsId> {
+    if out.contains("No such key") || err.contains("No such key") {
+        return Ok(DsId::NoId);
+    }
+    if !ok {
+        if err.contains("eDSRecordNotFound") || err.contains("-14136") {
+            return Ok(DsId::Missing);
+        }
+        bail!("dscl -read {key}: {}", err.trim());
+    }
+    Ok(out.lines().find_map(|l| l.strip_prefix(&format!("{key}:"))?.trim().parse().ok()).map(DsId::Id).unwrap_or(DsId::NoId))
+}
+
+fn ds_id(path: &str, key: &str) -> Result<DsId> {
+    let o = Command::new("/usr/bin/dscl").args([".", "-read", path, key]).output().context("/usr/bin/dscl")?;
+    parse_ds_id(o.status.success(), &String::from_utf8_lossy(&o.stdout), &String::from_utf8_lossy(&o.stderr), key)
+}
+
+/// Whether to delete a slot's account or group record: one already gone is skipped (a retry after a partial delete),
+/// one of another id is not this slot's (never deleted), a record without an id is the slot's creation cut short.
+pub fn ours(what: &str, found: DsId, want: u32) -> bool {
+    match found {
+        DsId::Missing => false,
+        DsId::NoId => true,
+        DsId::Id(id) if id == want => true,
+        DsId::Id(id) => {
+            eprintln!("warning: {what} has id {id}, not the slot's {want}: not this node's, left alone");
+            false
+        }
+    }
+}
+
+/// The checks before a slot's home is deleted: the slot is `obhs-<pool>-<n>` of its pool, its home exactly
+/// `<homes>/<slot>` (homes: /Users, or the test mode's directory) and a real directory, not a link. Ok(false): there
+/// is no home (a retry, or a creation cut short).
+pub fn check_home(pool: &str, s: &Slot, homes: &Path) -> Result<bool> {
+    let n = s.name.strip_prefix(&format!("obhs-{pool}-")).and_then(|n| n.parse::<usize>().ok());
+    if !valid_pool_name(pool) || !n.is_some_and(|n| n >= 1 && slot_name(pool, n) == s.name) {
+        bail!("{} is not a slot of pool {pool}: its home is not deleted", s.name);
+    }
+    if s.home != homes.join(&s.name) {
+        bail!("slot {}'s home {} is not {}: it is not deleted", s.name, s.home.display(), homes.join(&s.name).display());
+    }
+    match std::fs::symlink_metadata(&s.home) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| s.home.display().to_string()),
+        Ok(m) if m.file_type().is_symlink() => bail!("slot {}'s home {} is a symbolic link: it is not deleted", s.name, s.home.display()),
+        Ok(m) if !m.is_dir() => bail!("slot {}'s home {} is not a directory: it is not deleted", s.name, s.home.display()),
+        Ok(_) => Ok(true),
+    }
+}
+
+/// Delete a slot of `pool` (the helper stopped first, so it holds no lease): every process of its account killed, the
+/// account, its group and its home deleted. A part already gone is skipped, so a retry after a failure or a crash
+/// finishes the job; an account or group of another id is not this slot's and is left alone.
+pub(super) fn delete_slot(plan: &Plan, pool: &str, s: &Slot) -> Result<()> {
+    let home = check_home(pool, s, Path::new("/Users"))?;
+    let user = format!("/Users/{}", s.name);
+    let group = format!("/Groups/{}", s.name);
+    let user_ours = ours(&user, ds_id(&user, "UniqueID")?, s.uid);
     #[cfg(target_os = "macos")]
-    if !plan.dry {
+    if !plan.dry && user_ours {
         use super::os::HostOs;
         let os = super::os::MacOs::new();
         if let Err(e) = os.kill_all(s) {
             eprintln!("warning: {}: {e}", s.name);
         }
     }
-    plan.run(&["/usr/bin/dscl", ".", "-delete", &format!("/Users/{}", s.name)])?;
-    plan.run(&["/usr/bin/dscl", ".", "-delete", &format!("/Groups/{}", s.name)])?;
-    plan.run(&["/bin/rm", "-rf", &s.home.display().to_string()])
+    if user_ours {
+        plan.run(&["/usr/bin/dscl", ".", "-delete", &user])?;
+    }
+    if ours(&group, ds_id(&group, "PrimaryGroupID")?, s.gid) {
+        plan.run(&["/usr/bin/dscl", ".", "-delete", &group])?;
+    }
+    if home {
+        plan.run(&["/bin/rm", "-rf", "--", &s.home.display().to_string()])?;
+    }
+    Ok(())
 }
 
 /// Stop the helper: its leases end (the agent's attempts get `host_session_unavailable` and are requeued); its next
 /// start cleans every slot.
 pub(super) fn stop_helper(plan: &Plan) {
     let _ = plan.run(&["/bin/launchctl", "bootout", &format!("system/{LABEL}")]);
+}
+
+/// Whether launchd has the helper's job loaded (it keeps a loaded helper running: KeepAlive).
+pub(super) fn helper_loaded() -> bool {
+    Command::new("/bin/launchctl").args(["print", &format!("system/{LABEL}")]).output().is_ok_and(|o| o.status.success())
 }
 
 /// The helper's LaunchDaemon removed (the last pool went).
@@ -281,7 +383,7 @@ fn remove(rest: &[String], plan: Plan) -> Result<i32> {
     // the helper stops first: its leases end; then every process of the pool's accounts is killed here
     stop_helper(&plan);
     for s in &pool.slots {
-        delete_slot(&plan, s)?;
+        delete_slot(&plan, &name, s)?;
     }
     reg.pools.retain(|p| p.name != name);
     if plan.dry {
@@ -295,6 +397,17 @@ fn remove(rest: &[String], plan: Plan) -> Result<i32> {
         install_helper(&plan)?;
     }
     println!("pool {name} removed");
+    Ok(0)
+}
+
+/// `repin`: forget the node id root's reconciler pinned (D72), for an administrator after a legitimate re-join under
+/// a new node id; the next statement it applies pins the node again. `oarbank-node leave` does the same.
+fn repin() -> Result<i32> {
+    let w = super::reconcile::Where::from_args(&[]);
+    match super::reconcile::unpin(&w.journal)? {
+        Some(n) => println!("host-session pools: node {n} unpinned; the next owner-signed statement for this Mac's node id pins it"),
+        None => println!("host-session pools: no node pinned"),
+    }
     Ok(0)
 }
 
@@ -332,6 +445,9 @@ fn list(rest: &[String]) -> Result<i32> {
         for s in &p.slots {
             println!("  {} uid {} home {}", s.name, s.uid, s.home.display());
         }
+    }
+    for p in &reg.pending {
+        println!("unfinished: {:?} of {} (pool {}); root's reconciler finishes it at its next run", p.op, p.slot.name, p.pool);
     }
     // S32 over the helper's journal (D67): no slot leased twice at once, none leased before its cleaning finished
     let journal = super::Paths::from_env().journal;
@@ -416,7 +532,8 @@ mod tests {
     fn a_declared_pool_is_removed_by_the_coordinator_unless_forced() {
         let t = tempfile::Builder::new().prefix("obhs-rm-").tempdir().unwrap();
         let reg = Registry { version: 1, agent_account: "me".into(), agent_uid: 1, agent_gid: 1, agent_home: t.path().into(),
-                             pools: vec![Pool { name: "ci".into(), slots: vec![], home_max_gb: 50.0, modules: vec![], origin: Origin::Declared }] };
+                             pools: vec![Pool { name: "ci".into(), slots: vec![], home_max_gb: 50.0, modules: vec![], origin: Origin::Declared }],
+                             pending: vec![] };
         reg.save(&t.path().join("pools.json")).unwrap();
         // the registry's directory, as the test mode names it
         let _g = super::super::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
