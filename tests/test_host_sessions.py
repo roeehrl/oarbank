@@ -581,3 +581,20 @@ def test_the_cli_runs_every_pool_subcommand_and_lists_declared_next_to_actual(db
     for op in ("hostsessions.pool_set", "hostsessions.pool_remove", "hostsessions.pool_adopt",
                "hostsessions.release_quarantine"):
         assert all(parity.cli_exists(c) for c in operations.REGISTRY[op].cli), op
+
+
+def test_readiness_counts_the_modules_account_pool_as_claim_does(db):
+    """A stage reserves the core pool `host_session`; a node offers it as `host_session:<account pool>`. Readiness said
+    "no host_session pool" on every node, whatever pools it had (jobs placed all the same)."""
+    from oarbank.coordinator import readiness
+    n = node(db, report())
+    run_op(db, "hostsessions.assign", n["node_id"], params={"module": "toy"})
+    n = beat(db, n, report())
+    from oarbank_sdk import manifest as mf
+    man = mf.load(Path(modstore.installed(db, "toy")[-1]["path"]) / "oarbank-module.toml")
+    stage = next(s for s in man.job_stages() if hostsessions.POOL in s.requires.pools)
+    assert readiness._stage_reasons("toy", stage, fresh(db, n), set(), True, man) == []
+    bare = beat(db, n, report(), tokens=0)                  # the node offers no slot of that pool
+    why = readiness._stage_reasons("toy", stage, bare, set(), True, man)
+    assert len(why) == 1 and why[0].startswith("no host-session pool macos-ci assigned to toy on this node")
+    assert "oarbank host-session pool set <node> macos-ci" in why[0] and "host_session pool" not in why[0]
