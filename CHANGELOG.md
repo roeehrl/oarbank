@@ -25,6 +25,10 @@ Module SDK: **oarbank-sdk 1.9.0**, unchanged.
   join` and `update-trust --from-agent` name both fleets and the repair. New: `sudo oarbank-launcher update-trust
   --show [--json]` prints the pinned trust beside the agent's fleet and exits 1 on a mismatch, and `sudo oarbank-node
   doctor` has an `update` row that fails on one.
+- **`oarbank module ready` counts a module's host-session pool.** A stage reserves the core pool `host_session` and a
+  node offers the module's account pool as `host_session:<pool>`; the readiness report looked for the core name, so
+  every node read "no host_session pool" whatever pools it had, while jobs placed all the same. It now looks for the
+  module's own pool, and where that is missing it names the pool and the commands that declare and assign it.
 
 **If you already moved machines between coordinators** on 2.13.0 or earlier, repair each once. Either pin the new
 fleet's keys, which keeps the node's identity: `sudo /Library/Oarbank/bin/oarbank-launcher update-trust --keys K1,K2
