@@ -4,6 +4,18 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## 2.13.3 (2026-12-20)
+
+A fix release for 2.13. Only the node's launcher changes; 2.13.2 was tagged but not published, and its fix is below.
+
+- **Host sessions get their network modes on macOS 27.** The helper proved its per-account pf rule by connecting, as
+  the slot's account, to a TEST-NET address and requiring a reset within a second. macOS 27 drops a blocked connection
+  without a reset, so the proof failed although the rule blocked, every pool offered no network mode, and a stage
+  asking for one waited with `HOST_SESSION_NETWORK_UNENFORCED`. The proof is now by difference: the account connects
+  to a loopback listener of the helper's without a rule (it must connect) and under its own `none` rule (it must not,
+  and the listener must see nothing). The helper's log has one line per proof, with the reason when it fails. The
+  helper proves at start: the package upgrade restarts it.
+
 ## 2.13.2 (2026-12-20)
 
 A fix release for 2.13. Only the coordinator changes; the agent and launcher are rebuilt at the new version.

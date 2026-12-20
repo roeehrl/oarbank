@@ -226,31 +226,30 @@ pub fn wipe_main(rest: &[String]) -> Result<i32> {
     }
 }
 
-/// `host-session-probe --as <uid> --connect ADDR`: at the account's uid, connect to a TEST-NET address nobody answers.
-/// Exit 0 only when the connection is refused at once (a local rule's reset): the uid's network is filtered.
+/// `host-session-probe --as <uid> --connect ADDR`: at the account's uid, connect to ADDR, a listener of the helper's
+/// on loopback. Exit 0 when it connects, 1 when it does not (refused or timed out), 2 when it cannot try. The helper
+/// runs it twice, without and with the account's rule (pf::proved).
 pub fn probe_main(rest: &[String]) -> Result<i32> {
     if let Err(e) = as_account(rest) {
         eprintln!("host-session-probe: {e}");
         return Ok(2);
     }
-    let addr: std::net::SocketAddr = match flag(rest, "--connect").unwrap_or_else(|| super::pf::PROBE_ADDR.into()).parse() {
-        Ok(a) => a,
-        Err(e) => {
+    let addr: std::net::SocketAddr = match flag(rest, "--connect").map(|a| a.parse()) {
+        Some(Ok(a)) => a,
+        Some(Err(e)) => {
             eprintln!("host-session-probe: {e}");
+            return Ok(2);
+        }
+        None => {
+            eprintln!("host-session-probe: --connect <address> is required");
             return Ok(2);
         }
     };
     let t0 = Instant::now();
-    let r = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(1500));
-    let took = t0.elapsed();
-    match r {
-        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused && took < Duration::from_secs(1) => Ok(0),
+    match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(1000)) {
+        Ok(_) => Ok(0),
         Err(e) => {
-            eprintln!("host-session-probe: {addr}: {e} after {} ms (not a local reset)", took.as_millis());
-            Ok(1)
-        }
-        Ok(_) => {
-            eprintln!("host-session-probe: {addr} answered: the network is not filtered");
+            eprintln!("host-session-probe: {addr}: {e} after {} ms", t0.elapsed().as_millis());
             Ok(1)
         }
     }
@@ -270,6 +269,15 @@ mod tests {
         assert_eq!(sweep_main(&s(&["--as", "0"])).unwrap(), 2);
         assert_eq!(wipe_main(&s(&["--as", &(me + 1).to_string(), "--home", "/nonexistent"])).unwrap(), 2);
         assert_eq!(probe_main(&s(&["--as", &(me + 1).to_string()])).unwrap(), 2);
+        if me != 0 {
+            // the probe says whether it connected: to a listener yes, to a closed port no; no address, no try
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap().to_string();
+            assert_eq!(probe_main(&s(&["--as", &me.to_string(), "--connect", &addr])).unwrap(), 0);
+            drop(l);
+            assert_eq!(probe_main(&s(&["--as", &me.to_string(), "--connect", &addr])).unwrap(), 1);
+            assert_eq!(probe_main(&s(&["--as", &me.to_string()])).unwrap(), 2);
+        }
         // the shim never runs a command as root
         assert_eq!(exec_main(&s(&["--uid", "0", "--gid", "0", "--user", "root", "--", "/usr/bin/true"])).unwrap(), 127);
         assert_eq!(exec_main(&s(&["--uid", "601"])).unwrap(), 127);

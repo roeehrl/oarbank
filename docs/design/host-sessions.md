@@ -69,11 +69,15 @@ else is confined.
     `user <uid>` block per slot: `none` blocks every TCP and UDP socket of the account with a reset; `allowlist` passes
     only TCP to `127.0.0.1:<the attempt's proxy port>` and blocks the rest, and the agent's per-attempt egress proxy
     enforces the module's `sandbox.net.allow` exactly as for its runner; `open` blocks loopback and link-local only.
-  - The helper proves enforcement before it offers a mode: at start it loads a test rule for a slot and connects, as
-    that account, to a TEST-NET address (`192.0.2.1:9`), which nobody answers. A reset (`ECONNREFUSED`) within a second
-    can only come from the local rule, so the mode is enforced; anything else (a timeout, `ENETUNREACH`, pf refusing to
-    load) and the node reports that mode unenforced, and a stage asking for it waits with
-    `HOST_SESSION_NETWORK_UNENFORCED` instead of running open. Never silently open.
+  - The helper proves enforcement before it offers a mode, by difference: at start it listens on a loopback port of
+    its own and has a free slot's account connect to it twice, first without a rule (the control: it must connect and
+    the listener must see it) and then under that account's `none` rule (it must not connect and the listener must see
+    nothing). Both hold only when pf matches the account's sockets by uid, so the mode is enforced; anything else (the
+    control failing, the rule not blocking, pf refusing to load) and the node reports the modes unenforced, and a
+    stage asking for one waits with `HOST_SESSION_NETWORK_UNENFORCED` instead of running open. Never silently open.
+    The proof does not ask for a reset: until 2.13.3 it connected to a TEST-NET address and required `ECONNREFUSED`
+    within a second, but macOS 27 drops a blocked connection without one (it times out), so every Mac on it offered
+    no mode at all. The helper's log has one line per proof, with the reason when it fails.
   - `open` is the **open network grant** of [open-network.md](open-network.md) (D70), one family for every surface:
     the approval's request key `network_open` lists `host_session` (beside `containers`, which a module asks for with
     `[sandbox.net] open = ["containers"]`; `modsandbox.open_scopes` reads both), one approval line reads "OPEN NETWORK
