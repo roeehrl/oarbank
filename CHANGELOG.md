@@ -4,6 +4,19 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## 2.13.5 (2026-12-20)
+
+A fix release for 2.13, for the node's launcher. 2.13.2 to 2.13.4 were tagged but not published; their fixes are below
+and in this release.
+
+- **A host-session slot is clean again after a job that used TLS.** Per-user system daemons leave things in the slot
+  account's home and temporary directory that the account itself cannot remove (a keychain, `TemporaryItems`, and
+  `$TMPDIR/com.apple.trustd`, which the system protects from everybody), so the wipe failed and the slot was
+  quarantined after its first job that used git over HTTPS. When the account's own wipe leaves something, root now
+  makes a pass over the home and the account's temporary and cache directories, and an empty directory the system
+  protects may stay. Anything else that stays still quarantines the slot. Slots quarantined for this reason are
+  cleaned when the helper restarts with the upgrade.
+
 ## 2.13.4 (2026-12-20)
 
 A fix release for 2.13, for the node (launcher and agent). 2.13.2 and 2.13.3 were tagged but not published; their fixes

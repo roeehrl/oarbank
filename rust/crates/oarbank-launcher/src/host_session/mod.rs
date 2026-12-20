@@ -240,6 +240,7 @@ pub fn main(cmd: &str, rest: &[String]) -> Result<i32> {
         "host-session-sweep" => exec::sweep_main(rest),
         "host-session-wipe" => exec::wipe_main(rest),
         "host-session-probe" => exec::probe_main(rest),
+        "host-session-dirs" => exec::dirs_main(rest),
         _ => bail!("unknown command {cmd}"),
     }
 }

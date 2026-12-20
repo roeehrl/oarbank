@@ -108,7 +108,9 @@ else is confined.
      symlink, never across a mount: a hard link to someone else's file keeps its owner);
   4. wipe, **as the account** (a child at its uid, so a planted symlink can only lead it where the account could already
      write): the home's contents, the account's `DARWIN_USER_TEMP_DIR` and `DARWIN_USER_CACHE_DIR`, and its entries in
-     `/tmp`, `/private/var/tmp` and `/Users/Shared`; then root recreates the home (0700, the account's);
+     `/tmp`, `/private/var/tmp` and `/Users/Shared`; then root recreates the home (0700, the account's); when the account's wipe
+     left something (per-user daemons' files it cannot remove), root makes a pass over the same directories, and an
+     empty directory the system protects (`$TMPDIR/com.apple.trustd`) may stay (2.13.5);
   5. the pf rules of the slot are removed.
   Any step that fails leaves the slot `quarantined` (reported, never leased) and the helper retries it every 5 minutes;
   `oarbank-node host-session-pool list` shows why. The model test (`host_session::model`) walks random interleavings of
