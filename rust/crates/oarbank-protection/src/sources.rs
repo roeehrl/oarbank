@@ -321,19 +321,33 @@ impl EventFilter {
 pub enum PhaseRule {
     /// Event types that turn it on (`enter`, `enter_soon`) and off (`exit`).
     Events { key: String, enter: Vec<String>, exit: Vec<String> },
-    /// A field of one event type: on while its value is one of `on` or `soon`.
-    Field { filter: EventFilter, field: String, on: Vec<String>, soon: Vec<String> },
+    /// A field of one event type: on while its value is one of `on` or `soon`. `field` is one dotted path or a list
+    /// of them; the first present on a line (with a text value) decides it.
+    Field { filter: EventFilter, field: Vec<String>, on: Vec<String>, soon: Vec<String> },
 }
 
 impl PhaseRule {
     pub fn from_json(j: &Value) -> Option<Self> {
         let j = Some(j);
-        if let Some(f) = str_of(get(j, "field")).filter(|s| !s.is_empty()) {
+        let paths = match get(j, "field") {
+            Some(Value::String(s)) if !s.is_empty() => Some(vec![s.clone()]),
+            // a list: every entry a non-empty path, else the rule is refused
+            Some(Value::Array(a)) => {
+                let p: Vec<String> =
+                    a.iter().filter_map(|x| x.as_str().filter(|s| !s.is_empty()).map(str::to_string)).collect();
+                if p.is_empty() || p.len() != a.len() {
+                    return None;
+                }
+                Some(p)
+            }
+            _ => None,
+        };
+        if let Some(paths) = paths {
             let (on, soon) = (strings_of(get(j, "on")), strings_of(get(j, "soon")));
             if on.is_empty() && soon.is_empty() {
                 return None;
             }
-            return Some(PhaseRule::Field { filter: EventFilter::from_json(j), field: f.to_string(), on, soon });
+            return Some(PhaseRule::Field { filter: EventFilter::from_json(j), field: paths, on, soon });
         }
         let mut enter = strings_of(get(j, "enter"));
         enter.extend(strings_of(get(j, "enter_soon")));
@@ -365,7 +379,7 @@ impl PhaseRule {
                         return None;
                     }
                 }
-                let val = text_of(field(&v, f)?)?;
+                let val = f.iter().find_map(|p| field(&v, p).and_then(text_of))?;
                 Some(on.contains(&val) || soon.contains(&val))
             }
         }
