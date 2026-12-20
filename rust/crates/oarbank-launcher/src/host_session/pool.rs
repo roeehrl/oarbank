@@ -85,7 +85,8 @@ fn xml(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-/// The first `n` ids from FIRST_ID that no account or group uses (the same number for both, so uid = gid).
+/// The first `n` ids from FIRST_ID that no account or group uses (the same number for both, so uid = gid). `used` must
+/// include the registry's ids (`Registry::ids`), retired ones included: a deleted slot's id is never given again.
 pub fn free_ids(used: &[u32], n: usize) -> Vec<u32> {
     (FIRST_ID..60000).filter(|i| !used.contains(i)).take(n).collect()
 }
@@ -201,14 +202,16 @@ fn create(rest: &[String], plan: Plan) -> Result<i32> {
             let (uid, gid) = account(&agent).with_context(|| format!("no account {agent}: is this a system install of the node?"))?;
             Registry { version: 1, agent_account: agent, agent_uid: uid, agent_gid: gid,
                        agent_home: flag(rest, "--agent-home").map(PathBuf::from).unwrap_or_else(|| AGENT_HOME.into()), pools: vec![],
-                       pending: vec![] }
+                       pending: vec![], retired: vec![] }
         }
         Err(e) => return Err(e),
     };
     if reg.pool(&name).is_some() {
         bail!("pool {name} exists (remove it first to change its size)");
     }
-    let ids = if plan.dry { free_ids(&[], slots) } else { free_ids(&used_ids()?, slots) };
+    let mut used = if plan.dry { vec![] } else { used_ids()? };
+    used.extend(reg.ids());
+    let ids = free_ids(&used, slots);
     let mut pool = Pool { name: name.clone(), slots: vec![], home_max_gb, modules, origin: Origin::Local };
     for (i, id) in ids.iter().enumerate() {
         pool.slots.push(make_slot(&plan, &name, i + 1, *id)?);
@@ -372,6 +375,15 @@ pub fn declared_refusal(name: &str) -> String {
              remove <node> {name}`, or pass --force (the coordinator's next node statement makes it again while it declares it)")
 }
 
+/// Take a pool whose accounts were deleted out of the registry, its slots' ids retired: they are never given to another
+/// account (which would own every file the old ones left outside their homes).
+pub(super) fn drop_pool(reg: &mut Registry, name: &str) {
+    for s in reg.pool(name).map(|p| p.slots.clone()).unwrap_or_default() {
+        reg.retire(&s);
+    }
+    reg.pools.retain(|p| p.name != name);
+}
+
 fn remove(rest: &[String], plan: Plan) -> Result<i32> {
     let name = rest.get(1).filter(|n| !n.starts_with("--")).context("host-session-pool remove <pool>")?.clone();
     let reg_path = registry_path();
@@ -385,9 +397,9 @@ fn remove(rest: &[String], plan: Plan) -> Result<i32> {
     for s in &pool.slots {
         delete_slot(&plan, &name, s)?;
     }
-    reg.pools.retain(|p| p.name != name);
+    drop_pool(&mut reg, &name);
     if plan.dry {
-        println!("# write {} without pool {name}", reg_path.display());
+        println!("# write {} without pool {name}, its ids retired", reg_path.display());
     } else {
         reg.save(&reg_path)?;
     }
@@ -533,7 +545,7 @@ mod tests {
         let t = tempfile::Builder::new().prefix("obhs-rm-").tempdir().unwrap();
         let reg = Registry { version: 1, agent_account: "me".into(), agent_uid: 1, agent_gid: 1, agent_home: t.path().into(),
                              pools: vec![Pool { name: "ci".into(), slots: vec![], home_max_gb: 50.0, modules: vec![], origin: Origin::Declared }],
-                             pending: vec![] };
+                             pending: vec![], retired: vec![] };
         reg.save(&t.path().join("pools.json")).unwrap();
         // the registry's directory, as the test mode names it
         let _g = super::super::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
@@ -543,5 +555,22 @@ mod tests {
         assert!(e.contains("oarbank host-session pool remove <node> ci") && e.contains("--force"), "{e}");
         assert_eq!(remove(&s(&["remove", "ci", "--force", "--dry-run"]), Plan { dry: true }).unwrap(), 0);
         std::env::remove_var(super::super::TEST_DIR_ENV);
+    }
+
+    #[test]
+    fn a_removed_pools_ids_are_retired_and_never_given_again() {
+        let slot = |n: usize, id: u32| Slot { name: slot_name("ci", n), uid: id, gid: id, home: format!("/Users/obhs-ci-{n}").into() };
+        let mut reg = Registry { version: 1, agent_account: "me".into(), agent_uid: 1, agent_gid: 1, agent_home: "/a".into(),
+                                 pools: vec![Pool { name: "ci".into(), slots: vec![slot(1, 600), slot(2, 601)], home_max_gb: 50.0,
+                                                    modules: vec![], origin: Origin::Local },
+                                             Pool { name: "vm".into(), slots: vec![slot(1, 602)], home_max_gb: 50.0,
+                                                    modules: vec![], origin: Origin::Local }],
+                                 pending: vec![], retired: vec![] };
+        drop_pool(&mut reg, "ci");
+        assert_eq!(reg.retired, vec![600, 601]);
+        assert_eq!(reg.pools.len(), 1);
+        // the next pool made (the directory service no longer lists 600 and 601) skips them
+        let used: Vec<u32> = reg.ids().collect();
+        assert_eq!(free_ids(&used, 2), vec![603, 604]);
     }
 }

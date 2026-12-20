@@ -126,6 +126,12 @@ adds no power that key did not have.
   leaves alone an account or group of another id than the slot's. Each run starts by finishing what is pending
   (creations rolled back, deletions completed), so a crash or a failure never wedges a pool; a record that still fails
   stays and is reported (`HOST_SESSION_POOL_FAILED` in `error`).
+- **Retired ids.** A slot's uid and gid are recorded in the registry's `retired` list (sorted, absent while empty) when
+  the slot is deleted: with its pending `delete` record, before its account changes (shrink, remove, and a manual
+  `host-session-pool remove`), and when a creation is rolled back, at once or by the next run (something may have run
+  as the id). No new slot of any pool is given a retired id, nor one the registry or the directory service still
+  names; ids run from 600 to 59999, ample for every slot a node will ever make. So no later account owns a file an old
+  one left outside its home (`/private/tmp`, `/Users/Shared`, ...).
 - **Slot homes.** A home is deleted only when the slot's name is `obhs-<pool>-<n>` of its pool, its home is exactly
   `/Users/<slot>` (test mode: `D/homes/<slot>`) and it is a real directory, not a link; otherwise the deletion fails.
 - **Helper guarantees.** The helper is stopped only before a slot is deleted (every lease on the node ends: the agent's
@@ -165,8 +171,7 @@ adds no power that key did not have.
 - **Known limits, accepted for 2.13.** Root learns the owner keys it trusts from the agent's `agent.json` at install or
   join (D57, trust on first use), so on a Mac whose update trust is not pinned yet, a compromised agent account could
   have root pin a key of its own and then sign declarations itself. A Mac whose trust is pinned is not affected. This
-  is the update design's rule and applies to agent updates the same way; 2.13 does not tighten it. And a deleted
-  slot's uid is reused by a later account, which then owns any file the old one left outside its home.
+  is the update design's rule and applies to agent updates the same way; 2.13 does not tighten it.
 
 ## The coordinator
 
