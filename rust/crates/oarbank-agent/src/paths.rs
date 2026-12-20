@@ -47,7 +47,29 @@ impl Layout {
                   self.cache_tmp(), self.state(), self.outbox(), self.logs(), self.run()] {
             crate::fsutil::private_dir(&d)?;
         }
+        self.close_to_others();
         Ok(())
+    }
+
+    /// Owner-only: `cache`, every job's work directory and every module's data directory (macOS). A host session's
+    /// account is given the right to pass through the home, `work` and `modules-data` for its lease
+    /// (docs/design/host-sessions.md, "Reaching the shared directories"), and that right reaches whatever in them is
+    /// open to others; the root helper refuses a lease while something is. Called at start and before each lease.
+    pub fn close_to_others(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut dirs = vec![self.home.join("cache")];
+            for top in [self.work(), self.module_data()] {
+                dirs.extend(std::fs::read_dir(&top).into_iter().flatten().flatten().map(|e| e.path()));
+            }
+            for d in dirs {
+                let Ok(m) = std::fs::symlink_metadata(&d) else { continue };
+                if m.is_dir() && m.permissions().mode() & 0o077 != 0 {
+                    let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(m.permissions().mode() & 0o7700));
+                }
+            }
+        }
     }
 }
 

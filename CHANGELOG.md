@@ -4,6 +4,20 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## 2.13.4 (2026-12-20)
+
+A fix release for 2.13, for the node (launcher and agent). 2.13.2 and 2.13.3 were tagged but not published; their fixes
+are below and in this release.
+
+- **A host session reaches its work directory and its shared data by path.** The agent's home is owner-only, so a
+  session's account, started in the work directory, could not name it (`getcwd` failed and `$PWD` was empty) and could
+  not reach a shared data directory at all. For the lease, the account now may pass through (not list) the home and the
+  directories between it and a share, removed with the share. So that this opens nothing else, the agent keeps `cache`,
+  every job's work directory and every module's data directory owner-only on macOS, and the helper refuses a lease,
+  naming the entry, while anything else in the home, `work` or `modules-data` is open to other accounts.
+- **The package upgrade restarts the host-session helper.** It kept running the old launcher until its next start, so
+  2.13.3's network proof took effect only after a restart (the 2.13.3 note below said otherwise).
+
 ## 2.13.3 (2026-12-20)
 
 A fix release for 2.13. Only the node's launcher changes; 2.13.2 was tagged but not published, and its fix is below.

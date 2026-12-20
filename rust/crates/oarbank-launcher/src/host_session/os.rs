@@ -119,6 +119,51 @@ pub fn share_targets(entries: &[(PathBuf, std::fs::Metadata)], owners: &[u32]) -
 pub const DIR_ACE: &str = "list,add_file,search,delete,add_subdirectory,delete_child,readattr,writeattr,readextattr,writeextattr,readsecurity,file_inherit,directory_inherit";
 pub const FILE_ACE: &str = "read,write,append,delete,execute,readattr,writeattr,readextattr,writeextattr,readsecurity";
 
+/// The right to pass through a directory by name, and nothing else: no listing, not inherited.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const PASS_ACE: &str = "search";
+
+/// The directories a slot's account must pass through to reach `root` by its absolute path: the agent's home and
+/// everything between it and `root` (`root` itself left out). The home is 0700 the agent's, so without this the
+/// account, started in its work directory, cannot name it (`getcwd` fails) and cannot reach a shared data directory
+/// at all. Both paths are resolved already (helper.rs inside_agent).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn pass_through(home: &Path, root: &Path) -> Result<Vec<PathBuf>, String> {
+    let rel = root.strip_prefix(home).map_err(|_| format!("{} is not inside the agent's home", root.display()))?;
+    let mut out = vec![home.to_path_buf()];
+    let mut p = home.to_path_buf();
+    let parts: Vec<_> = rel.components().collect();
+    for c in &parts[..parts.len().saturating_sub(1)] {
+        p.push(c);
+        out.push(p.clone());
+    }
+    Ok(out)
+}
+
+/// What passing through the agent's home, its `work` and its `modules-data` would open to a session's account: any
+/// entry of theirs that is not a symlink and has a group or other permission bit (another module's data, another
+/// job's work directory, the dataset cache). `versions` in the home is left out: the installed agent's binaries, the
+/// same for everybody. The agent keeps the rest owner-only (paths.rs close_to_others); a lease is refused while
+/// something is not, naming it. A module's own data directory is not looked into: its session may read what the
+/// module left open there.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn open_to_others(home: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    for (dir, skip) in [(home.to_path_buf(), Some("versions")), (home.join("work"), None), (home.join("modules-data"), None)] {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if skip.is_some_and(|s| e.file_name() == s) {
+                continue;
+            }
+            let Ok(m) = std::fs::symlink_metadata(e.path()) else { continue };
+            if !m.file_type().is_symlink() && m.mode() & 0o077 != 0 {
+                return Some(e.path());
+            }
+        }
+    }
+    None
+}
+
 /// `chmod -h +a "user:<name> allow <perms>"` on many paths at once (500 a call).
 pub fn chmod_add(name: &str, perms: &str, paths: &[PathBuf]) -> Result<(), String> {
     for chunk in paths.chunks(500) {
@@ -382,6 +427,14 @@ impl HostOs for MacOs {
     }
 
     fn share(&self, slot: &Slot, root: &Path, skip_grants: bool, reg: &Registry) -> Result<(), String> {
+        // the way to it first: nothing else in the home, work/ or modules-data/ may be open to the account
+        let home = std::fs::canonicalize(&reg.agent_home).map_err(|e| format!("{}: {e}", reg.agent_home.display()))?;
+        let through = pass_through(&home, root)?;
+        if let Some(p) = open_to_others(&home) {
+            return Err(format!("{} is open to other accounts: the session's account would reach it", p.display()));
+        }
+        let need: Vec<PathBuf> = through.into_iter().filter(|p| !acl::has(p, slot.uid)).collect();
+        chmod_add(&slot.name, PASS_ACE, &need)?;
         let entries = walk(root, skip_grants);
         let (dirs, files) = share_targets(&entries, &[reg.agent_uid, slot.uid]);
         chmod_add(&slot.name, DIR_ACE, &dirs)?;
@@ -396,6 +449,14 @@ impl HostOs for MacOs {
     fn unshare(&self, slot: &Slot, root: &Path, reg: &Registry) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
         let mut errs = vec![];
+        // the way to it: a lease's shares all end together, so its account passes through nothing afterwards
+        if let Ok(home) = std::fs::canonicalize(&reg.agent_home) {
+            for p in pass_through(&home, root).unwrap_or_default() {
+                if let Err(e) = acl::remove(&p, slot.uid) {
+                    errs.push(format!("acl {}: {e}", p.display()));
+                }
+            }
+        }
         for (p, m) in walk(root, false) {
             if m.uid() == slot.uid {
                 if let Err(e) = std::os::unix::fs::lchown(&p, Some(reg.agent_uid), Some(reg.agent_gid)) {
@@ -608,6 +669,43 @@ impl HostOs for TestOs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_way_to_a_share_is_the_home_and_what_lies_between() {
+        let home = Path::new("/h/agent");
+        assert_eq!(pass_through(home, Path::new("/h/agent/work/17")).unwrap(), [PathBuf::from("/h/agent"), PathBuf::from("/h/agent/work")]);
+        assert_eq!(pass_through(home, Path::new("/h/agent/modules-data/ci/cache")).unwrap(),
+                   [PathBuf::from("/h/agent"), PathBuf::from("/h/agent/modules-data"), PathBuf::from("/h/agent/modules-data/ci")]);
+        assert!(pass_through(home, Path::new("/h/other/work/17")).is_err());
+        assert!(!PASS_ACE.contains("list") && !PASS_ACE.contains("inherit"), "passing through lists nothing and is not inherited");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lease_is_refused_while_something_beside_the_way_is_open_to_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::Builder::new().prefix("obhs-pass-").tempdir().unwrap();
+        let home = t.path();
+        let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        for d in ["work/17", "work/18", "modules-data/a", "modules-data/b/cache", "versions", "keys", "cache"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        for d in ["work", "work/17", "work/18", "modules-data", "modules-data/a", "modules-data/b", "keys", "cache"] {
+            mode(&home.join(d), 0o700);
+        }
+        mode(&home.join("versions"), 0o755);                       // the installed binaries: everybody's
+        mode(&home.join("modules-data/b/cache"), 0o755);           // inside a module's own data: not looked into
+        std::os::unix::fs::symlink("versions", home.join("current")).unwrap();
+        assert_eq!(open_to_others(home), None);
+        for open in ["work/18", "modules-data/a", "cache"] {
+            mode(&home.join(open), 0o755);
+            assert_eq!(open_to_others(home), Some(home.join(open)), "{open}");
+            mode(&home.join(open), 0o700);
+        }
+        std::fs::write(home.join("agent.json"), b"{}").unwrap();
+        mode(&home.join("agent.json"), 0o644);
+        assert_eq!(open_to_others(home), Some(home.join("agent.json")));
+    }
 
     #[test]
     fn a_share_covers_the_work_directory_but_its_grants_and_linked_files() {

@@ -41,7 +41,8 @@ The <a href="https://github.com/roeehrl/oarbank-sdk">module SDK</a> is open sour
   <sub>The console with a made-up demo fleet. <a href="https://codonic.dev/apps/oarbank#inside">Watch the 20-second clip on codonic.dev</a>.</sub>
 </p>
 
-> **Release 2.13.3**, a fix release for 2.13, is out: host sessions get their network modes on macOS 27, a job that
+> **Release 2.13.4**, a fix release for 2.13, is out: a host session reaches its work and shared data directories by
+> path and gets its network modes on macOS 27 (2.13.3), a job that
 > sets its own cpu and memory keeps the pools its stage reserves (2.13.2), and `oarbank-node leave` (2.13.1) clears root's update trust, so a
 > machine moved to another coordinator trusts the new fleet's owner keys ([changelog](CHANGELOG.md) if you already moved
 > one). In 2.13 you declare a Mac's host-session pools (the pooled local accounts a module runs Xcode,
@@ -51,7 +52,7 @@ The <a href="https://github.com/roeehrl/oarbank-sdk">module SDK</a> is open sour
 > first clean in 2.12. **Read the [changelog](CHANGELOG.md) before you upgrade:** the `containers` default changed, and
 > since 2.12 containers of modules without the open network grant get no network.
 > Installers (macOS pkg for Apple silicon and Intel, deb and rpm, Windows MSI), one-line installers and native
-> coordinator installers are on the [release page](https://github.com/roeehrl/oarbank/releases/tag/v2.13.3). [Get
+> coordinator installers are on the [release page](https://github.com/roeehrl/oarbank/releases/tag/v2.13.4). [Get
 > started](https://docs.codonic.dev/oarbank/get-started) walks through the setup.
 
 ## What it does
@@ -120,7 +121,7 @@ the reference module above, sums integers and checks each answer.
 
 ## Install
 
-Download the packages for your computers from the [2.13.3 release](https://github.com/roeehrl/oarbank/releases/tag/v2.13.3), check the
+Download the packages for your computers from the [2.13.4 release](https://github.com/roeehrl/oarbank/releases/tag/v2.13.4), check the
 [Requirements](https://docs.codonic.dev/oarbank/operate/requirements), and follow
 [Get started](https://docs.codonic.dev/oarbank/get-started) or [docs/install.md](docs/install.md). To build the
 packages yourself: `scripts/package-macos.sh`, `scripts/package-linux.sh`, `scripts/package-windows.ps1` for agents;
@@ -194,7 +195,7 @@ jobs. If you already run a cluster scheduler on dedicated servers, keep it.
 
 ## FAQ
 
-**Can I install it today?** Yes: the [2.13.3 release](https://github.com/roeehrl/oarbank/releases/tag/v2.13.3) has the installers for macOS, Linux and Windows.
+**Can I install it today?** Yes: the [2.13.4 release](https://github.com/roeehrl/oarbank/releases/tag/v2.13.4) has the installers for macOS, Linux and Windows.
 [Get started](https://docs.codonic.dev/oarbank/get-started) has the requirements and the steps.
 
 **What do I need?** Two or more computers that can reach one another: a Mac, a Linux machine or a Windows PC for the

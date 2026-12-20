@@ -449,6 +449,7 @@ async fn execute(ctx: &Ctx, grant: &Value, ws: &Path, hard_deadline: Option<Inst
         }
         let want = crate::hostsession::Want { pool: &pool, module, attempt: aid, network: &network,
                                               proxy_port: proxy.as_ref().map(|p| p.port), work: ws, data: &data };
+        ctx.layout.close_to_others();   // the session's account passes through work/ and modules-data/ for the lease
         match crate::hostsession::Lease::acquire(want).await {
             Ok(lease) => {
                 if let Some(j) = ctx.table.lock().unwrap().get_mut(&aid) {

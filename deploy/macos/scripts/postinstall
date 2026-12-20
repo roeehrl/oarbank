@@ -132,6 +132,11 @@ if [ -f "/Library/LaunchDaemons/$LABEL.plist" ]; then
     /bin/chmod 755 "$SUPPORT/run"
     "$BIN/oarbank-launcher" service refresh --system >/dev/null 2>&1 \
         || /bin/launchctl kickstart -k "system/$LABEL" 2>/dev/null
+    # the host-session helper restarts on the new launcher binary (the agent just restarted, so no lease is held): a
+    # helper left on old code keeps its old network proof and shares. Only when one is loaded; pools start their own
+    if /bin/launchctl print "system/$LABEL.hostsession" >/dev/null 2>&1; then
+        /bin/launchctl kickstart -k "system/$LABEL.hostsession" 2>/dev/null || true
+    fi
     # every person's session helper restarts on the new agent binary: the console's, and every one running now (fast
     # user switching, screen sharing). A helper left on old code would describe processes for host protection with
     # it. One its job no longer names is ended, and launchd starts the installed one again (KeepAlive)
