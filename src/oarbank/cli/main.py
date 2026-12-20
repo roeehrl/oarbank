@@ -368,11 +368,17 @@ def cmd_coordinator(a):
         res = run_op("coordinator.move", None, params, **{**ask, "confirm": a.confirm or "move"})
         st = (res.get("result") or {}).get("state")
         if st == "awaiting_owner" and a.owner_key:
-            res = _sign_move(a, ask)
+            print(json.dumps(res, indent=1, default=str))
+            res = _sign_move(a, yes=False)      # --yes answered the move; the signature is the owner's own answer
+            if res is None:
+                return
         elif st == "awaiting_owner":
-            print("this fleet requires the owner's signature: oarbank coordinator sign --owner-key <key>")
+            print("this fleet requires the owner's signature: oarbank coordinator sign --owner-key <key> (it shows the move "
+                  "and asks)")
     elif a.action == "sign":
-        res = _sign_move(a, ask)
+        res = _sign_move(a, yes=a.yes)
+        if res is None:
+            return
     else:
         res = run_op(f"coordinator.{a.action}", None, {}, **ask)
     print(json.dumps(res, indent=1, default=str))
@@ -417,15 +423,28 @@ def _migrate(a) -> int:
         return 1
 
 
-def _sign_move(a, ask):
+def _sign_move(a, yes):
+    """Checked, summarised and confirmed on the owner's side (cli/movesign.py); None: --show, nothing signed."""
     from .. import signing
-    s = api("GET", "/api/v1/coordinator")
-    if not s.get("move") or s["move"]["state"] != "awaiting_owner":
-        sys.exit("no move is waiting for the owner's signature")
-    stmt = api("GET", "/api/v1/coordinator/statement")["statement"]
-    print(json.dumps(json.loads(stmt), indent=1))
-    sig = signing.sign(stmt, Path(a.owner_key) if a.owner_key else signing.DEFAULT_KEY)
-    return run_op("coordinator.sign_move", None, {"owner_sig": sig}, **ask)
+    from . import movesign
+    try:
+        return movesign.sign_move(Path(a.owner_key) if a.owner_key else signing.DEFAULT_KEY, api=api, run_op=run_op,
+                                  show=a.show or a.dry_run, yes=yes, expect_sha256=a.expect_sha256, reason=a.reason)
+    except movesign.SignRefused as e:
+        sys.exit(f"oarbank coordinator sign: {e}")
+
+
+def _owner_fleet(key: Path, fleet_id: str) -> None:
+    """The coordinator's fleet must be the one keys in this directory sign for (node-statements.json, cli/nodesign.py)."""
+    from . import nodesign
+    try:
+        pinned = nodesign.pinned_fleet(key)
+    except nodesign.SignRefused as e:
+        sys.exit(str(e))
+    if pinned and pinned != fleet_id:
+        sys.exit(f"this coordinator runs fleet {fleet_id}; the keys in {key.parent} sign for fleet {pinned} "
+                 f"({nodesign.record_path(key)}). Use that fleet's coordinator, or remove the record if these keys now "
+                 "sign for another fleet")
 
 
 def cmd_owner(a):
@@ -436,10 +455,15 @@ def cmd_owner(a):
         # where the owner keys are, offline: the new coordinator's request names everything the move needs
         if not a.request or not a.out:
             sys.exit("oarbank owner rescue-move --request rescue-request.json --out move.json [--key KEY] [--to-stable-id ID]")
-        stmt = signing.rescue_move_statement(json.loads(Path(a.request).read_text(encoding="utf-8")), a.to_stable_id)
-        f = Path(a.key) if a.key else signing.DEFAULT_KEY
-        Path(a.out).write_text(json.dumps({"coordinator_move": {"statement": stmt, "signatures": {"owner": signing.sign(stmt, f)}}},
-                                          indent=1) + "\n", encoding="utf-8", newline="\n")
+        from . import movesign
+        try:                                     # checked, summarised and confirmed like any move (cli/movesign.py)
+            done = movesign.sign_rescue(Path(a.request), Path(a.out), Path(a.key) if a.key else signing.DEFAULT_KEY,
+                                        stable_id=a.to_stable_id, show=a.show or a.dry_run, yes=a.yes,
+                                        expect_sha256=a.expect_sha256)
+        except movesign.SignRefused as e:
+            sys.exit(f"oarbank owner rescue-move: {e}")
+        if done is None:
+            return
         print(f"wrote {a.out}: on the new coordinator, python -m oarbank.coordinator.rescue sign {a.out}; then publish it at"
               f" a rescue location of the owner key set")
         return
@@ -453,6 +477,7 @@ def cmd_owner(a):
         if not a.key or not a.backup_key:
             sys.exit("oarbank owner set --key <primary key file> --backup-key <backup key file> [--old-key <current key file>] [--rescue URL ...]")
         files = [Path(a.key), Path(a.backup_key)]
+        _owner_fleet(files[0], s["fleet_id"])
         for f in files:
             if not f.exists():
                 print(f"creating {f}"); signing.keygen(f)
@@ -466,8 +491,9 @@ def cmd_owner(a):
         nodesign.pin_fleet(files[0], s["fleet_id"])     # node statements of another fleet are refused from now on
         print("keep the backup key offline (another device, or printed); it recovers a lost primary with no node touched")
     else:
-        stmt = signing.owner_disable_statement(s["fleet_id"], version)
         f = Path(a.key) if a.key else signing.DEFAULT_KEY
+        _owner_fleet(f, s["fleet_id"])
+        stmt = signing.owner_disable_statement(s["fleet_id"], version)
         res = run_op("owner.disable_signing", None, {"statement": stmt, "signatures": [{"key": signing.public_key_of(f),
                                                                                        "sig": signing.sign(stmt, f)}]},
                      **ask, confirm="disable-signing")
@@ -532,9 +558,14 @@ def cmd_agent(a):
             sys.exit(f"{a.what!r} names {len(hit)} agent builds")
         b = hit[0]
         seq = a.seq or 1 + max([x.get("seq") or 0 for x in v["builds"]] + [0])
+        if not _confirm_build(a, [f"agent build {b['version']} for {', '.join(b['platforms'])}, seq {seq}",
+                                  f"  sha256 {b['sha256']} (the binary's, as the coordinator reports it)",
+                                  "SIGNING THIS LETS EVERY NODE ON THOSE PLATFORMS RUN THIS BINARY AS ITS AGENT"],
+                              b["sha256"], f"oarbank agent sign {b['sha256']}", "agent build"):
+            return
         stmt = signing.agent_statement(b["sha256"], b["version"], seq, b["platforms"])
         sig = signing.sign(stmt, Path(a.key) if a.key else signing.DEFAULT_KEY)
-        res = run_op("agent.sign", b["sha256"], {"statement": stmt, "signature": sig}, **ask)
+        res = run_op("agent.sign", b["sha256"], {"statement": stmt, "signature": sig}, **{**ask, "yes": True})
     else:
         res = run_op(f"agent.{a.action}", a.what, {"platform": a.platform} if a.platform else None, **ask)
     print(json.dumps(res, indent=1, default=str))
@@ -651,9 +682,15 @@ def cmd_update(a):
         rel = next((r for r in api("GET", "/api/v1/updates")["releases"] if r["version"] == a.what), None)
         if rel is None:
             sys.exit(f"no fleet release {a.what} is imported")
+        if not _confirm_build(a, [f"fleet release {rel['version']}, seq {rel['seq']}",
+                                  f"  manifest sha256 {rel['manifest_sha256']} (oarbank-fleet-{rel['version']}.json, as the "
+                                  "coordinator reports it)",
+                                  "SIGNING THIS LETS THE COORDINATOR AND EVERY NODE INSTALL THE PACKAGES THAT MANIFEST NAMES"],
+                              rel["manifest_sha256"], f"oarbank update sign {rel['version']}", "fleet release"):
+            return
         stmt = signing.fleet_release_statement(rel["version"], rel["seq"], rel["manifest_sha256"])
         sig = signing.sign(stmt, Path(a.key) if a.key else signing.DEFAULT_KEY)
-        res = run_op("updates.sign", rel["version"], {"statement": stmt, "signature": sig}, **ask_)
+        res = run_op("updates.sign", rel["version"], {"statement": stmt, "signature": sig}, **{**ask_, "yes": True})
     elif act in ("plan", "start", "coordinator"):
         if not a.what:
             sys.exit(f"oarbank update {act} <version>")
@@ -770,9 +807,14 @@ def cmd_coordinator_build(a):
             sys.exit(f"{a.what!r} names {len(hit)} coordinator builds")
         b = hit[0]
         seq = a.seq or 1 + max([x.get("seq") or 0 for x in v["builds"]] + [0])
+        if not _confirm_build(a, [f"coordinator build {b['version']} for {b['platform']}, seq {seq}",
+                                  f"  sha256 {b['sha256']} (the archive's, as the coordinator reports it)",
+                                  "SIGNING THIS LETS A COORDINATOR MOVE INSTALL THIS BUILD AS THE FLEET'S COORDINATOR"],
+                              b["sha256"], f"oarbank coordinator-build sign {b['sha256']}", "coordinator build"):
+            return
         stmt = signing.coordinator_statement(b["sha256"], b["version"], b["platform"], seq)
         sig = signing.sign(stmt, Path(a.key) if a.key else signing.DEFAULT_KEY)
-        res = run_op("coordinator.builds.sign", b["sha256"], {"statement": stmt, "signature": sig}, **ask)
+        res = run_op("coordinator.builds.sign", b["sha256"], {"statement": stmt, "signature": sig}, **{**ask, "yes": True})
     print(json.dumps(res, indent=1, default=str))
 
 
@@ -1846,11 +1888,28 @@ def _sign_release(a, key, ask):
     seq = max([x["seq"] or 0 for x in rels.values() if x["signed"]] + [0]) + 1
     if r["signed"] and r["seq"]:
         seq = max(seq, r["seq"] + 1)
+    if not _confirm_build(a, [f"release {r['release_id']} for {r.get('platform') or 'its node'}, seq {seq}: "
+                              + (", ".join(r.get("modules") or []) or "no module"),
+                              f"  bundle sha256 {r['sha256']} (as the coordinator built it)",
+                              "SIGNING THIS LETS ITS NODES RUN THE MODULE CODE IT HOLDS"],
+                          r["sha256"], f"oarbank release sign {r['release_id']}", "release"):
+        return
     stmt = signing.statement(r["release_id"], r["sha256"], seq)
     print(json.dumps(run_op("releases.attach_signature", r["release_id"],
-                            {"statement": stmt, "signature": signing.sign(stmt, key)}, **ask), indent=1, default=str))
+                            {"statement": stmt, "signature": signing.sign(stmt, key)}, **{**ask, "yes": True}),
+                     indent=1, default=str))
     if a.promote:
         print(json.dumps(run_op("releases.promote", r["release_id"], **ask), indent=1, default=str))
+
+
+def _confirm_build(a, lines: list[str], sha: str, command: str, what: str) -> bool:
+    """Show what an owner signature over a coordinator-reported hash vouches for and confirm it (cli/ownersign.py)."""
+    from . import ownersign
+    try:
+        return ownersign.sign_build(lines, sha, command, show=getattr(a, "show", False) or getattr(a, "dry_run", False),
+                                    yes=a.yes, expect_sha256=getattr(a, "expect_sha256", None), what=what)
+    except ownersign.SignRefused as e:
+        sys.exit(f"{command}: {e}")
 
 
 def _print_awaiting(items: list, key) -> None:
@@ -2454,6 +2513,8 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--rotate", action="store_true", help="keygen: replace an existing key (agents must be re-keyed)")
     r.add_argument("--reason")
     r.add_argument("--yes", action="store_true")
+    r.add_argument("--show", action="store_true", help="sign: print what the signature vouches for and its sha256; sign nothing")
+    r.add_argument("--expect-sha256", metavar="HEX", help="sign: sign only if the release bundle's sha256 is this one (from --show)")
     r.set_defaults(fn=cmd_release)
     cp = sub.add_parser("campaign", help="campaigns: every module's grouped work (list, show, pause, resume, cancel, download, ...)")
     cp.add_argument("action", choices=["list", "show", "pause", "resume", "cancel", "retry-failed", "weight", "priority",
@@ -2648,8 +2709,12 @@ def parser() -> argparse.ArgumentParser:
     co.add_argument("--reason")
     co.add_argument("--force", action="store_true", help="move: do not let module blockers or failed module checks stop the move")
     co.add_argument("--confirm", help="the T3 confirmation (defaults to the target, or 'move')")
-    co.add_argument("--yes", action="store_true")
-    co.add_argument("--dry-run", action="store_true")
+    co.add_argument("--yes", action="store_true", help="the move's own questions; never signs a move (--expect-sha256)")
+    co.add_argument("--dry-run", action="store_true", help="sign: like --show")
+    co.add_argument("--show", action="store_true", help="sign: print where the move takes the fleet, what changed since the "
+                                                        "move you last signed and its sha256; sign nothing")
+    co.add_argument("--expect-sha256", metavar="HEX", help="sign: sign only a move statement with this sha256 (from --show); "
+                                                           "needed without a terminal, where --yes alone is refused")
     co.set_defaults(fn=cmd_coordinator)
     ow = sub.add_parser("owner", help="the owner key set (signing mode): show, set, disable, rescue-move")
     ow.add_argument("action", choices=["show", "set", "disable", "rescue-move"])
@@ -2661,6 +2726,10 @@ def parser() -> argparse.ArgumentParser:
     ow.add_argument("--to-stable-id", help="rescue-move: the new coordinator's Tailscale stable node id (agents check it)")
     ow.add_argument("--out", help="rescue-move: the file to write")
     ow.add_argument("--reason"); ow.add_argument("--yes", action="store_true"); ow.add_argument("--dry-run", action="store_true")
+    ow.add_argument("--show", action="store_true", help="rescue-move: print where the move takes the fleet and the request's "
+                                                        "sha256; sign nothing (also --dry-run)")
+    ow.add_argument("--expect-sha256", metavar="HEX", help="rescue-move: sign only if the request file has this sha256 "
+                                                           "(from --show); needed without a terminal")
     ow.set_defaults(fn=cmd_owner)
     vm = sub.add_parser("vendor-metadata", help="mirror the vendor's TUF metadata for agents: upload <dir>")
     vm.add_argument("action", choices=["upload"])
@@ -2676,6 +2745,8 @@ def parser() -> argparse.ArgumentParser:
     cb.add_argument("--reason")
     cb.add_argument("--yes", action="store_true")
     cb.add_argument("--dry-run", action="store_true")
+    cb.add_argument("--show", action="store_true", help="sign: print what the signature vouches for and its sha256; sign nothing")
+    cb.add_argument("--expect-sha256", metavar="HEX", help="sign: sign only if the build's sha256 is this one (the archive you built: shasum -a 256)")
     cb.set_defaults(fn=cmd_coordinator_build)
     ac = sub.add_parser("account", help="console accounts: list, create, disable, enable, role, reset-totp, password")
     ac.add_argument("action", choices=["list", "create", "disable", "enable", "role", "reset-totp", "password"])
@@ -2714,6 +2785,8 @@ def parser() -> argparse.ArgumentParser:
     ag.add_argument("--reason")
     ag.add_argument("--yes", action="store_true")
     ag.add_argument("--dry-run", action="store_true")
+    ag.add_argument("--show", action="store_true", help="sign: print what the signature vouches for and its sha256; sign nothing")
+    ag.add_argument("--expect-sha256", metavar="HEX", help="sign: sign only if the build's sha256 is this one (the binary you built: shasum -a 256)")
     ag.set_defaults(fn=cmd_agent)
     up = sub.add_parser("update", help="fleet updates: import, sign and roll out a release to the coordinator and every node")
     up.add_argument("action", choices=["status", "releases", "import", "fetch", "sign", "plan", "start", "pause", "resume", "halt",
@@ -2729,6 +2802,8 @@ def parser() -> argparse.ArgumentParser:
     up.add_argument("--reason", help="hold, pin: why (also the audit record's reason)")
     up.add_argument("--yes", action="store_true")
     up.add_argument("--dry-run", action="store_true")
+    up.add_argument("--show", action="store_true", help="sign: print what the signature vouches for and its sha256; sign nothing")
+    up.add_argument("--expect-sha256", metavar="HEX", help="sign: sign only if the manifest's sha256 is this one (oarbank-fleet-<v>.json from the release: shasum -a 256)")
     up.set_defaults(fn=cmd_update)
     sub.add_parser("modules").set_defaults(fn=lambda a: [print(f"{m['name']:<12} v{m['version']} requires={m['requires']} "
                                                                f"{'enabled' if m['enabled'] else 'disabled'}") for m in api("GET", "/api/v1/modules")])

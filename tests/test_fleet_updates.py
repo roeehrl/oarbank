@@ -1187,9 +1187,18 @@ def test_oarbank_update_sign_signs_the_manifest_with_the_owner_key(served, tmp_p
     key = tmp_path / "keys" / "owner.key"
     db.set_state("release_pubkey", signing.keygen(key))
     monkeypatch.setattr(signing, "DEFAULT_KEY", key)
-    F.import_dir(db, write_release(tmp_path / "rel"), "test")
+    rel = write_release(tmp_path / "rel")
+    F.import_dir(db, rel, "test")
     assert F.release(db, NEW)["state"] == "incomplete"
+    # the owner sees the manifest hash it vouches for; with nobody at a terminal it signs only that hash (or --yes)
+    sha = hashlib.sha256((rel / f"oarbank-fleet-{NEW}.json").read_bytes()).hexdigest()
+    code, out = oarbank(capsys, "update", "sign", NEW, "--show")
+    assert code == 0 and f"manifest sha256 {sha}" in out and "nothing signed" in out
     code, out = oarbank(capsys, "update", "sign", NEW)
+    assert code == 1 and "nobody at a terminal" in out and F.release(db, NEW)["state"] == "incomplete", out
+    code, out = oarbank(capsys, "update", "sign", NEW, "--expect-sha256", "0" * 64)
+    assert code == 1 and "names another fleet release" in out and F.release(db, NEW)["state"] == "incomplete", out
+    code, out = oarbank(capsys, "update", "sign", NEW, "--expect-sha256", sha)
     assert code == 0 and F.release(db, NEW)["state"] == "ready", out
 
 

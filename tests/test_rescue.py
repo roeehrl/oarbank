@@ -55,9 +55,15 @@ def test_a_rescued_fleet_follows_to_the_new_coordinator(lost, tmp_path, monkeypa
     with pytest.raises(rescue.RescueError, match="owner key set"):
         rescue.sign(owner_signed(req, rogue, tmp_path / "rogue.json"), home=new)
     move = tmp_path / "move.json"                  # the owner signs where the owner key is: the CLI, offline
-    monkeypatch.setattr("sys.argv", ["oarbank", "owner", "rescue-move", "--request", str(new / rescue.REQUEST), "--out", str(move),
-                                     "--key", str(lost["owner_key"])])
+    argv = ["oarbank", "owner", "rescue-move", "--request", str(new / rescue.REQUEST), "--out", str(move),
+            "--key", str(lost["owner_key"])]
     from oarbank.cli import main as cli
+    monkeypatch.setattr("sys.argv", argv)        # checked and shown first; nobody at a terminal: only the request's hash signs
+    with pytest.raises(SystemExit, match="nobody at a terminal"):
+        cli.main()
+    assert not move.exists()
+    import hashlib
+    monkeypatch.setattr("sys.argv", argv + ["--expect-sha256", hashlib.sha256((new / rescue.REQUEST).read_bytes()).hexdigest()])
     cli.main()
     rescue.sign(move, home=new)
 
