@@ -193,45 +193,65 @@ pub fn dirs_main(rest: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-/// macOS file flags of a directory the system protects (`restricted`, `sunlnk`): nobody, root included, removes it.
+/// Whether what stayed after root's pass is nothing of the account's: a directory that holds nothing (or only
+/// directories that stay the same way) and that the system refuses to remove even for root, with the account's own
+/// file flags cleared. Per-user daemons make them and macOS guards them by path or by a system flag
+/// (`~/Library/Preferences`, `$TMPDIR/TemporaryItems`, `$TMPDIR/com.apple.trustd`). The account cannot make a
+/// directory root is refused, so nothing but these fixed names passes through to the next session.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub const PROTECTED_FLAGS: u32 = 0x0008_0000 | 0x0010_0000;
-
-/// Whether what stayed after root's pass is nothing of the account's: a directory, empty now, that the system
-/// protects (per-user daemons make them: `$TMPDIR/com.apple.trustd` on the first TLS connection). It holds nothing
-/// and the next session cannot be handed anything through it.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn stays_harmlessly(is_dir: bool, empty: bool, flags: u32) -> bool {
-    is_dir && empty && flags & PROTECTED_FLAGS != 0
+pub fn stays_harmlessly(is_dir: bool, holds_nothing: bool, refused_to_root: bool) -> bool {
+    is_dir && holds_nothing && refused_to_root
 }
 
-/// Root's pass over `dir` after the account's own wipe left something (macOS): remove every entry; where a directory
-/// will not go, empty it and let it stay only if `stays_harmlessly`. Never through a symlink (remove_dir_all does not
-/// follow them). What still stayed, named.
+/// Clear the flags an account can set on its own entries (`uchg`, `uappnd`, ...), which would refuse root's removal.
+#[cfg(target_os = "macos")]
+fn clear_user_flags(p: &Path, flags: u32) {
+    use std::os::unix::ffi::OsStrExt;
+    if flags & 0xffff != 0 {
+        if let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) {
+            unsafe { libc::lchflags(c.as_ptr(), flags & !0xffff) };
+        }
+    }
+}
+
+/// Root's pass over `dir` after the account's own wipe left something (macOS): remove every entry, depth first and
+/// never through a symlink; a directory that will not go stays only if `stays_harmlessly`. What still stayed, named.
 #[cfg(target_os = "macos")]
 pub fn root_empty(dir: &Path) -> Vec<String> {
     use std::os::macos::fs::MetadataExt;
     let mut left = vec![];
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return left,
+        // a directory root may not read could hold anything: it never stays
+        Err(err) => return vec![format!("{}: {err}", dir.display())],
+    };
+    for e in rd.flatten() {
         let p = e.path();
         let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
-        let r = if m.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
-        let Err(err) = r else { continue };
-        if err.kind() == std::io::ErrorKind::NotFound {
+        clear_user_flags(&p, m.st_flags());
+        if !m.is_dir() {
+            match std::fs::remove_file(&p) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => left.push(format!("{}: {err}", p.display())),
+                _ => {}
+            }
             continue;
         }
-        if m.is_dir() {
-            let inner = root_empty(&p);
-            let empty = inner.is_empty() && std::fs::read_dir(&p).map(|mut d| d.next().is_none()).unwrap_or(false);
-            if stays_harmlessly(true, empty, m.st_flags()) {
-                continue;
-            }
-            if !inner.is_empty() {
-                left.extend(inner);
-                continue;
-            }
+        let inner = root_empty(&p);
+        if !inner.is_empty() {
+            left.extend(inner);
+            continue;
         }
-        left.push(format!("{}: {err}", p.display()));
+        match std::fs::remove_dir(&p) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                // everything in it is gone or stays harmlessly itself (then it is "not empty"); refused is EPERM
+                let refused = matches!(err.raw_os_error(), Some(libc::EPERM) | Some(libc::ENOTEMPTY));
+                if !stays_harmlessly(true, true, refused) {
+                    left.push(format!("{}: {err}", p.display()));
+                }
+            }
+            _ => {}
+        }
     }
     left
 }
@@ -326,11 +346,27 @@ mod tests {
         assert_eq!(wipe_main(&s(&["--as", &(me + 1).to_string(), "--home", "/nonexistent"])).unwrap(), 2);
         assert_eq!(probe_main(&s(&["--as", &(me + 1).to_string()])).unwrap(), 2);
         assert_eq!(dirs_main(&s(&["--as", &(me + 1).to_string()])).unwrap(), 2);
-        // what may stay after a wipe: only an empty directory the system protects
-        assert!(stays_harmlessly(true, true, 0x0008_0000) && stays_harmlessly(true, true, 0x0010_0000));
-        assert!(!stays_harmlessly(true, false, 0x0008_0000), "not while it holds anything");
-        assert!(!stays_harmlessly(true, true, 0), "not a directory the account could have removed");
-        assert!(!stays_harmlessly(false, true, 0x0008_0000));
+        // what may stay after a wipe: only a directory that holds nothing and that root itself is refused
+        assert!(stays_harmlessly(true, true, true));
+        assert!(!stays_harmlessly(true, false, true), "not while it holds anything");
+        assert!(!stays_harmlessly(true, true, false), "not when the removal failed for another reason");
+        assert!(!stays_harmlessly(false, true, true));
+        #[cfg(target_os = "macos")]
+        {
+            // root's pass removes what it can, the account's own locked entries included, and names nothing
+            use std::os::unix::ffi::OsStrExt;
+            let t = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(t.path().join("a/b")).unwrap();
+            std::fs::write(t.path().join("a/b/f"), b"x").unwrap();
+            let locked = t.path().join("a/locked");
+            std::fs::write(&locked, b"x").unwrap();
+            let c = std::ffi::CString::new(locked.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::lchflags(c.as_ptr(), 0x2) }, 0, "uchg");
+            std::os::unix::fs::symlink("/usr", t.path().join("link")).unwrap();
+            assert_eq!(root_empty(t.path()), Vec::<String>::new());
+            assert!(std::fs::read_dir(t.path()).unwrap().next().is_none());
+            assert!(std::path::Path::new("/usr/bin").exists());
+        }
         if me != 0 {
             // the probe says whether it connected: to a listener yes, to a closed port no; no address, no try
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

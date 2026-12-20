@@ -4,18 +4,23 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
-## 2.13.5 (2026-12-20)
+## 2.13.6 (2026-12-21)
 
-A fix release for 2.13, for the node's launcher. 2.13.2 to 2.13.4 were tagged but not published; their fixes are below
+A fix release for 2.13, for the node's launcher. 2.13.2 to 2.13.5 were tagged but not published; their fixes are below
 and in this release.
 
 - **A host-session slot is clean again after a job that used TLS.** Per-user system daemons leave things in the slot
-  account's home and temporary directory that the account itself cannot remove (a keychain, `TemporaryItems`, and
-  `$TMPDIR/com.apple.trustd`, which the system protects from everybody), so the wipe failed and the slot was
-  quarantined after its first job that used git over HTTPS. When the account's own wipe leaves something, root now
-  makes a pass over the home and the account's temporary and cache directories, and an empty directory the system
-  protects may stay. Anything else that stays still quarantines the slot. Slots quarantined for this reason are
-  cleaned when the helper restarts with the upgrade.
+  account's home and temporary directory that the account itself cannot remove (a keychain, `~/Library/Preferences`,
+  `$TMPDIR/TemporaryItems`, `$TMPDIR/com.apple.trustd`), so the wipe failed and the slot was quarantined after its
+  first job that used git over HTTPS. When the account's own wipe leaves something, root now makes a pass over the
+  home and the account's temporary and cache directories: it removes everything it can, the account's own locked
+  entries included. macOS refuses to remove a few of these directories even for root running as a service; such a
+  directory may stay once it holds nothing. Anything else that stays, and any directory root cannot read, still
+  quarantines the slot. Slots quarantined for this reason are cleaned when the helper restarts with the upgrade.
+  (2.13.5 had root's pass but let only flagged directories stay, so a slot could remain quarantined.)
+- **A slot is not quarantined because its job's work directory was deleted during cleanup.** The agent deletes an
+  attempt's work directory when the attempt ends, while the helper is still handing the directory's entries back to
+  the agent's account. An entry that is already gone is no longer counted as a failure.
 
 ## 2.13.4 (2026-12-20)
 
