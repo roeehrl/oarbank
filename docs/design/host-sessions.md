@@ -186,14 +186,20 @@ this attempt holds a slot it can run in, `accounts` the pool's size on this node
 
 ## The node side
 
-**Provisioning** (an administrator, once per pool, on the node; 2.13 proposes declaring pools from the coordinator
-in the owner-signed statement instead: [host-session-pools.md](host-session-pools.md), D72):
+**Provisioning** (an administrator, once per pool, on the node; from 2.13 the owner can declare pools in the signed
+node statement instead, applied by root's `dev.codonic.oarbank.agent.pools` job: [host-session-pools.md](host-session-pools.md),
+D72):
 
 ```sh
 sudo oarbank-node host-session-pool create macos-ci --slots 2 [--home-max-gb 50] [--modules ci] [--dry-run]
 oarbank-node host-session-pool list
-sudo oarbank-node host-session-pool remove macos-ci
+sudo oarbank-node host-session-pool remove macos-ci [--force]
 ```
+
+The registry records each pool's `origin`: `local` (made here, the default for a registry from before 2.13) or
+`declared` (made by the reconciler from the statement). The reconciler never touches a `local` pool unless the statement
+declares it at its exact size, which adopts it; a manual `remove` of a `declared` pool is refused without `--force`
+(the coordinator removes it: `oarbank host-session pool remove`).
 
 `create` makes `--slots` accounts `obhs-<pool>-<n>` with `dscl` (uids from 600 up, a group of their own, shell
 `/usr/bin/false`, `IsHidden 1`, no password, `AuthenticationAuthority ;DisabledTags;SecureToken;` so no account takes a
