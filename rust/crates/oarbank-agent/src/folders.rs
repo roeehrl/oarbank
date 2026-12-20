@@ -34,6 +34,10 @@ pub struct Folders {
     /// The owner's host-session assignments on this node: {"<module>": {"pool"}} (hostsession.rs;
     /// docs/design/host-sessions.md). A statement without the key has none.
     pub host_sessions: Map<String, Value>,
+    /// The statement exactly as received and its signature (absent when unsigned): the root job that applies declared
+    /// host-session pools checks them itself (hostsession.rs `sync_request`; docs/design/host-session-pools.md).
+    pub statement: Option<String>,
+    pub signature: Option<String>,
 }
 
 /// Directories no folder may be, contain or lie in (besides roots, homes and the Oarbank data root): what the sandbox
@@ -53,14 +57,25 @@ impl Folders {
             .map(|v| Folders { seq: v["seq"].as_i64().unwrap_or(0), folders: v["folders"].as_object().cloned().unwrap_or_default(),
                                tools: v["tools"].as_array().cloned().unwrap_or_default(),
                                listeners: v["listeners"].as_object().cloned().unwrap_or_default(),
-                               host_sessions: v["host_sessions"].as_object().cloned().unwrap_or_default() })
+                               host_sessions: v["host_sessions"].as_object().cloned().unwrap_or_default(),
+                               statement: v["statement"].as_str().map(str::to_string),
+                               signature: v["signature"].as_str().map(str::to_string) })
             .unwrap_or_default()
     }
 
     pub fn save(&self, p: &Path) -> std::io::Result<()> {
         crate::fsutil::write_private(p, &serde_json::to_vec(&json!({"seq": self.seq, "folders": self.folders, "tools": self.tools,
                                                                          "listeners": self.listeners,
-                                                                         "host_sessions": self.host_sessions}))?)
+                                                                         "host_sessions": self.host_sessions,
+                                                                         "statement": self.statement,
+                                                                         "signature": self.signature}))?)
+    }
+
+    /// Whether the applied statement declares host-session pools or a quarantine release (D72): either field present
+    /// and not null. A statement with neither leaves the pools to the node.
+    pub fn declares_pools(&self) -> bool {
+        let Some(s) = self.statement.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()) else { return false };
+        ["host_session_pools", "host_session_release"].iter().any(|k| s.get(*k).is_some_and(|v| !v.is_null()))
     }
 
     /// The heartbeat's `folders`: {id: {access, status}}.
@@ -108,7 +123,8 @@ pub fn apply(cur: &Folders, d: &Value, node_id: &str, fleet_id: Option<&str>, pi
         .filter(|t| t["id"].is_string() && t["path"].is_string()).collect();
     let listeners = s["listeners"].as_object().cloned().unwrap_or_default();
     let host_sessions = s["host_sessions"].as_object().cloned().unwrap_or_default();
-    let mut out = Folders { seq, folders: Map::new(), tools, listeners, host_sessions };
+    let mut out = Folders { seq, folders: Map::new(), tools, listeners, host_sessions, statement: Some(stmt.to_string()),
+                            signature: d["signature"].as_str().map(str::to_string) };
     let wanted = s["folders"].as_object().cloned().unwrap_or_default();
     let mut canon: Vec<(String, Option<PathBuf>)> = vec![];
     for (id, f) in &wanted {
