@@ -1,23 +1,31 @@
 //! `oarbank-launcher host-session-reconcile --once` (docs/design/host-session-pools.md, D72): root applies the pools
 //! the owner declared in the signed node statement. The agent (`_oarbank`) only copies the statement and its signature
-//! to `<agent home>/host-sessions/request.json` (`{format: 1, statement, signature}`); launchd runs this job
-//! (`dev.codonic.oarbank.agent.pools`, `WatchPaths` on that file, and at load) as root.
+//! to `<agent home>/host-sessions/request.json` (`{format: 1, statement, signature}`), a directory it makes itself;
+//! launchd runs this job (`dev.codonic.oarbank.agent.pools`: `WatchPaths` on that file, every 5 minutes, and at load)
+//! as root. Root never creates, chowns or chmods anything in the agent's home, and reads the agent's files there
+//! without following links, without blocking, as regular files only and at most 256 KiB (`read_untrusted`).
 //!
 //! The job trusts nothing in the request: it verifies the signature against the owner keys pinned in the update
-//! runner's root-owned trust (`/Library/Application Support/Oarbank/update/trust.json`, D57), checks the statement's
-//! type, node and fleet, and refuses a seq below the last it applied (its own root-owned journal, `declared.json`
-//! beside the registry). Then it reconciles the registry to `host_session_pools` with the account code of
+//! runner's root-owned trust (`/Library/Application Support/Oarbank/update/trust.json`, D57; it must carry the fleet's
+//! id), checks the statement's type, fleet and node: the node id is pinned in root's own journal (`declared.json`
+//! beside the registry) at the first statement applied, and a statement for another node is refused until root unpins
+//! it (`oarbank-node leave`, `sudo oarbank-node host-session-pool repin`). It refuses a seq below the last it applied;
+//! the same seq again is a no-op, or, when a pool failed, tried again only when the request changed or after a delay
+//! that grows with each failure. Then it reconciles the registry to `host_session_pools` with the account code of
 //! `host-session-pool` (pool.rs): missing pools made, grown, shrunk (highest-numbered slots first), undeclared
-//! `declared` pools removed; an administrator's `local` pools are never touched, except that a declared pool of the same
-//! name and exactly the same number of slots adopts one (it becomes `declared`, no account changes). `host_session_release`
-//! asks the helper to clean a pool's quarantined slots now, once per rising number. Every run writes `result.json`
-//! (0644) beside the registry, which the agent reports.
+//! `declared` pools removed; an administrator's `local` pools are never touched, except that a declared pool entry
+//! with `"adopt": true` (the coordinator's `pool_adopt`) and exactly the same number of slots adopts one (it becomes
+//! `declared`, no account changes). Every slot is recorded as pending in the registry before its account changes, so
+//! a crash or a failure halfway is finished by the next run. `host_session_release` asks the helper to clean a pool's
+//! quarantined slots now, once per rising number. At the end of every run the helper is loaded while pools exist.
+//! Every run writes `result.json` (0644) beside the registry, which the agent reports.
 //!
 //! Bounds root enforces whatever the statement says: at most 8 slots per pool and 4 declared pools, pool names by
-//! `valid_pool_name`, `home_max_gb` above 0 and at most the volume's free space.
+//! `valid_pool_name`, module names of at most 64 characters, `home_max_gb` above 0, at most 4096 and at most the
+//! volume's free space.
 
 use super::pool::{self, Plan};
-use super::{valid_pool_name, Origin, Paths, Pool, Registry, Slot, HOME_MAX_GB};
+use super::{valid_pool_name, Origin, Paths, Pending, PendingOp, Pool, Registry, Slot, HOME_MAX_GB};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -31,8 +39,19 @@ pub const MAX_SLOTS: usize = 8;
 pub const MAX_POOLS: usize = 4;
 /// The statement type (the agent's folders.rs reads the same).
 pub const STATEMENT_TYPE: &str = "oarbank.node/v1";
-/// The request, under the agent's home.
+/// The request, under the agent's home: its directory and its file.
 pub const REQUEST: &str = "host-sessions/request.json";
+const REQUEST_DIR: &str = "host-sessions";
+const REQUEST_FILE: &str = "request.json";
+/// The most root reads of a file in the agent's home.
+pub const MAX_REQUEST: u64 = 256 * 1024;
+/// The most a slot's home may be bounded to, in GB (the coordinator's bound too).
+pub const MAX_HOME_GB: f64 = 4096.0;
+/// The longest module name (the coordinator's bound too).
+pub const MAX_MODULE: usize = 64;
+/// The first delay before a failed statement is tried again, and the longest (it doubles with each failure).
+pub const RETRY_FIRST_S: f64 = 300.0;
+pub const RETRY_MAX_S: f64 = 6.0 * 3600.0;
 /// The journal and the result, beside the registry.
 pub const JOURNAL: &str = "declared.json";
 pub const RESULT: &str = "result.json";
@@ -105,11 +124,14 @@ pub struct Want {
     pub slots: usize,
     pub modules: Vec<String>,
     pub home_max_gb: f64,
+    /// The owner adopts the administrator's pool of this name (`"adopt": true`, set by the coordinator's `pool_adopt`
+    /// and kept in the entry): without it a local pool of the same name is never taken over.
+    pub adopt: bool,
 }
 
 fn valid_module(m: &str) -> bool {
     let b = m.as_bytes();
-    !b.is_empty() && b.len() <= 200 && b[0].is_ascii_alphanumeric()
+    !b.is_empty() && b.len() <= MAX_MODULE && b[0].is_ascii_alphanumeric()
         && b.iter().all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(c))
 }
 
@@ -119,7 +141,7 @@ fn parse_want(name: &str, v: &Value) -> Result<Want, String> {
     if !valid_pool_name(name) {
         return bad(format!("{name:?} is not a pool name (^[a-z][a-z0-9-]{{0,31}}$)"));
     }
-    let Some(o) = v.as_object() else { return bad("a pool is {slots, modules, home_max_gb}".into()) };
+    let Some(o) = v.as_object() else { return bad("a pool is {slots, modules, home_max_gb, adopt}".into()) };
     let slots = match o.get("slots").and_then(Value::as_u64) {
         Some(n) if (1..=MAX_SLOTS as u64).contains(&n) => n as usize,
         _ => return bad(format!("slots must be a whole number from 1 to {MAX_SLOTS}, not {}", o.get("slots").unwrap_or(&Value::Null))),
@@ -142,11 +164,16 @@ fn parse_want(name: &str, v: &Value) -> Result<Want, String> {
     let home_max_gb = match o.get("home_max_gb") {
         None | Some(Value::Null) => HOME_MAX_GB,
         Some(g) => match g.as_f64() {
-            Some(g) if g.is_finite() && g > 0.0 && g <= 1_000_000.0 => g,
-            _ => return bad(format!("home_max_gb must be a number of GB above 0, not {g}")),
+            Some(g) if g.is_finite() && g > 0.0 && g <= MAX_HOME_GB => g,
+            _ => return bad(format!("home_max_gb must be a number of GB above 0 and at most {MAX_HOME_GB}, not {g}")),
         },
     };
-    Ok(Want { slots, modules, home_max_gb })
+    let adopt = match o.get("adopt") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(a) => return bad(format!("adopt must be true or false, not {a}")),
+    };
+    Ok(Want { slots, modules, home_max_gb, adopt })
 }
 
 /// `host_session_pools`: each pool's entry checked (a refused one is left as it is on the node), or the whole set
@@ -167,7 +194,7 @@ pub enum Step {
     Shrink { pool: String, from: usize, to: usize },
     /// A declared pool's modules or home bound, in place.
     Update { pool: String, modules: Vec<String>, home_max_gb: f64 },
-    /// An administrator's pool of the declared size becomes declared (no account changes).
+    /// An administrator's pool the owner adopts explicitly, of the declared size, becomes declared (no account changes).
     Adopt { pool: String, modules: Vec<String>, home_max_gb: f64 },
     Remove { pool: String },
 }
@@ -201,7 +228,7 @@ impl std::fmt::Display for Step {
             Step::Grow { pool, from, to } => write!(f, "grow pool {pool} from {from} to {to} slots"),
             Step::Shrink { pool, from, to } => write!(f, "shrink pool {pool} from {from} to {to} slots (its highest-numbered slots drained and deleted)"),
             Step::Update { pool, modules, home_max_gb } => write!(f, "update pool {pool}: modules {}, home at most {home_max_gb} GB", mods(modules)),
-            Step::Adopt { pool, modules, home_max_gb } => write!(f, "adopt pool {pool} (made on this node, the declared size): origin declared, \
+            Step::Adopt { pool, modules, home_max_gb } => write!(f, "adopt pool {pool} (made on this node, adopted by the owner, the declared size): origin declared, \
                                                                      modules {}, home at most {home_max_gb} GB", mods(modules)),
             Step::Remove { pool } => write!(f, "remove pool {pool} (no longer declared): its slots drained, its accounts deleted"),
         }
@@ -252,12 +279,18 @@ pub fn plan(reg: Option<&Registry>, wants: &BTreeMap<String, Result<Want, String
                     out.steps.push(Step::Update { pool: name.clone(), modules: w.modules.clone(), home_max_gb: w.home_max_gb });
                 }
             }
-            Some(p) if p.slots.len() == w.slots => {
+            // an administrator's pool: taken over only when the owner adopts it explicitly, at its exact size
+            Some(p) if w.adopt && p.slots.len() == w.slots => {
                 out.steps.push(Step::Adopt { pool: name.clone(), modules: w.modules.clone(), home_max_gb: w.home_max_gb });
             }
-            Some(p) => {
+            Some(p) if w.adopt => {
                 out.errors.insert(name.clone(), format!("{POOL_LOCAL}: pool {name} was made on this node (origin local) with {} slots; \
-                    declare it with exactly {} slots to adopt it, then resize it, or remove it on the node first", p.slots.len(), p.slots.len()));
+                    adopt it with exactly {} slots, then resize it, or remove it on the node first", p.slots.len(), p.slots.len()));
+            }
+            Some(p) => {
+                out.errors.insert(name.clone(), format!("{POOL_LOCAL}: pool {name} was made on this node (origin local, {} slots) and is \
+                    never taken over by a declaration: adopt it (oarbank host-session pool adopt <node> {name}) with exactly {} slots, or remove it on \
+                    the node first", p.slots.len(), p.slots.len()));
             }
         }
     }
@@ -276,15 +309,22 @@ pub trait Ops {
     fn new_registry(&self) -> Result<Registry>;
     /// The uids and gids in use on the machine.
     fn used_ids(&self) -> Result<Vec<u32>>;
+    /// Whether an account or group of this name exists (a slot is never made over one).
+    fn taken(&self, name: &str) -> bool;
+    /// Where a slot's home is.
+    fn home_of(&self, name: &str) -> PathBuf;
     /// Make slot `i` of `pool` (uid and gid `id`): its account, group and home.
     fn make_slot(&mut self, pool: &str, i: usize, id: u32) -> Result<Slot>;
-    /// Delete a slot: its processes killed, its account, group and home deleted.
-    fn delete_slot(&mut self, slot: &Slot) -> Result<()>;
+    /// Delete a slot of `pool`: its processes killed, its account, group and home deleted; a part already gone is
+    /// skipped (a retry finishes the job).
+    fn delete_slot(&mut self, pool: &str, slot: &Slot) -> Result<()>;
     fn save(&mut self, reg: &Registry) -> Result<()>;
-    /// Stop the helper before the registry changes (its leases end; its next start cleans every slot).
+    /// Stop the helper before slots are deleted (its leases end; its next start cleans every slot).
     fn stop_helper(&mut self);
-    /// Start the helper on the new registry, or remove its job when no pool is left.
+    /// Start the helper on the registry, or remove its job when no pool is left.
     fn start_helper(&mut self, pools: usize) -> Result<()>;
+    /// Whether the helper's job is loaded (launchd keeps it running).
+    fn helper_up(&self) -> bool;
     /// Ask the helper to clean a pool's quarantined slots now: its answer.
     fn retry_quarantine(&mut self, pool: &str) -> Result<Value, String>;
     /// GB free for the slots' homes (None: unknown).
@@ -296,28 +336,106 @@ fn slot_number(pool: &str, s: &Slot) -> usize {
     s.name.strip_prefix(&format!("obhs-{pool}-")).and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
-/// Apply the plan's steps, pool by pool: (pool -> error) for those that failed. The registry is saved after every
-/// account change, so a failure leaves it describing exactly the accounts that exist.
-pub fn execute(reg: &mut Option<Registry>, planned: &Planned, ops: &mut dyn Ops) -> BTreeMap<String, String> {
-    let mut errors = BTreeMap::new();
+/// What `execute` did: (pool -> error) for the pools that failed, and the helper's (re)start when it had to be
+/// (None: the registry did not change and the helper was not stopped).
+#[derive(Debug, Default)]
+pub struct Executed {
+    pub errors: BTreeMap<String, String>,
+    pub helper: Option<Result<(), String>>,
+}
+
+/// Apply the plan's steps, pool by pool. The registry is saved after every account change, and every slot is recorded
+/// as pending before its account changes, so a failure or a crash leaves it describing exactly the accounts that
+/// exist or a pending record the next run finishes. The helper is stopped only before a slot is deleted (its leases
+/// end), and (re)started once at the end when it was stopped or the registry changed: a step that fails before it
+/// changes anything leaves it serving.
+pub fn execute(reg: &mut Option<Registry>, planned: &Planned, ops: &mut dyn Ops) -> Executed {
+    let mut out = Executed::default();
     if planned.steps.is_empty() {
-        return errors;
+        return out;
     }
-    ops.stop_helper();
+    let before = reg.clone();
+    let mut stopped = false;
     let mut used: Option<Vec<u32>> = None;
     for step in &planned.steps {
         let name = step.pool().to_string();
-        if errors.contains_key(&name) {
+        if out.errors.contains_key(&name) {
             continue;
         }
+        if !stopped && matches!(step, Step::Shrink { .. } | Step::Remove { .. }) {
+            ops.stop_helper();
+            stopped = true;
+        }
         if let Err(e) = apply_step(reg, step, ops, &mut used) {
-            errors.insert(name, format!("{POOL_FAILED}: {e:#}"));
+            out.errors.insert(name, format!("{POOL_FAILED}: {e:#}"));
         }
     }
-    let pools = reg.as_ref().map(|r| r.pools.len()).unwrap_or(0);
-    if let Err(e) = ops.start_helper(pools) {
-        // the registry is right; the helper starts at the next restart or change
-        eprintln!("host-session-reconcile: the helper could not be (re)started: {e:#}");
+    if stopped || *reg != before {
+        let pools = reg.as_ref().map(|r| r.pools.len()).unwrap_or(0);
+        out.helper = Some(ops.start_helper(pools).map_err(|e| format!("{e:#}")));
+    }
+    out
+}
+
+/// Make slot `i` of `pool` with uid and gid `id`: refused over an account or group this node did not make; recorded as
+/// pending first; on a failure, what was made is deleted again (the record stays while that fails).
+fn create_slot(r: &mut Registry, pool: &str, i: usize, id: u32, ops: &mut dyn Ops) -> Result<Slot> {
+    let name = pool::slot_name(pool, i);
+    if ops.taken(&name) {
+        bail!("an account or group {name} exists already and this node did not make it: it is never taken over \
+               (delete it on the node, or declare another pool name)");
+    }
+    let pending = Pending { pool: pool.into(), op: PendingOp::Create, slot: Slot { name: name.clone(), uid: id, gid: id, home: ops.home_of(&name) } };
+    r.pending.push(pending.clone());
+    ops.save(r)?;
+    match ops.make_slot(pool, i, id) {
+        Ok(s) => {
+            r.pending.retain(|p| p != &pending);
+            Ok(s)
+        }
+        Err(e) => {
+            let undo = ops.delete_slot(pool, &pending.slot);
+            if undo.is_ok() {
+                r.pending.retain(|p| p != &pending);
+            }
+            ops.save(r)?;
+            match undo {
+                Ok(()) => Err(e),
+                Err(u) => Err(e.context(format!("and what was made of {name} could not be deleted again ({u:#}); the next run tries again"))),
+            }
+        }
+    }
+}
+
+/// Delete a pool's slot: out of the pool and recorded as pending first, then its account; the record goes once the
+/// account, group and home are gone.
+fn remove_slot(r: &mut Registry, pool: &str, slot: Slot, ops: &mut dyn Ops) -> Result<()> {
+    if let Some(p) = r.pools.iter_mut().find(|p| p.name == pool) {
+        p.slots.retain(|s| s != &slot);
+    }
+    let pending = Pending { pool: pool.into(), op: PendingOp::Delete, slot };
+    r.pending.push(pending.clone());
+    ops.save(r)?;
+    ops.delete_slot(pool, &pending.slot)?;
+    r.pending.retain(|p| p != &pending);
+    ops.save(r)
+}
+
+/// Finish the account changes a run left pending (a crash, or a failure halfway): each slot's account, group and home
+/// deleted (a creation is rolled back, never completed: the plan makes the slot again). The errors, one per slot.
+pub fn recover_pending(r: &mut Registry, ops: &mut dyn Ops) -> Vec<String> {
+    let mut errors = vec![];
+    for p in r.pending.clone() {
+        match ops.delete_slot(&p.pool, &p.slot) {
+            Ok(()) => {
+                r.pending.retain(|x| x != &p);
+                if let Err(e) = ops.save(r) {
+                    errors.push(format!("{e:#}"));
+                    break;
+                }
+            }
+            Err(e) => errors.push(format!("unfinished slot {} of pool {}: {e:#}", p.slot.name, p.pool)),
+        }
     }
     errors
 }
@@ -332,7 +450,7 @@ fn apply_step(reg: &mut Option<Registry>, step: &Step, ops: &mut dyn Ops, used: 
             *used = Some(ops.used_ids()?);
         }
         let u = used.as_mut().expect("ids");
-        u.extend(r.slots().flat_map(|(_, s)| [s.uid, s.gid]));
+        u.extend(r.ids());
         let got = pool::free_ids(u, n);
         u.extend(&got);
         Ok(got)
@@ -340,20 +458,24 @@ fn apply_step(reg: &mut Option<Registry>, step: &Step, ops: &mut dyn Ops, used: 
     match step {
         Step::Create { pool: name, want } => {
             let got = ids(r, used, ops, want.slots)?;
-            let mut made = vec![];
+            r.pools.push(Pool { name: name.clone(), slots: vec![], home_max_gb: want.home_max_gb, modules: want.modules.clone(),
+                                origin: Origin::Declared });
             let mut failed = None;
             for (i, id) in got.iter().enumerate() {
-                match ops.make_slot(name, i + 1, *id) {
-                    Ok(s) => made.push(s),
+                match create_slot(r, name, i + 1, *id, ops) {
+                    Ok(s) => {
+                        r.pools.iter_mut().find(|p| &p.name == name).expect("the pool").slots.push(s);
+                        ops.save(r)?;
+                    }
                     Err(e) => {
                         failed = Some(e);
                         break;
                     }
                 }
             }
-            if !made.is_empty() {
-                r.pools.push(Pool { name: name.clone(), slots: made, home_max_gb: want.home_max_gb, modules: want.modules.clone(),
-                                    origin: Origin::Declared });
+            // a pool none of whose slots could be made is not recorded
+            if r.pool(name).is_some_and(|p| p.slots.is_empty()) {
+                r.pools.retain(|p| &p.name != name);
                 ops.save(r)?;
             }
             if let Some(e) = failed {
@@ -366,7 +488,7 @@ fn apply_step(reg: &mut Option<Registry>, step: &Step, ops: &mut dyn Ops, used: 
             let need = to - p.slots.len();
             let got = ids(r, used, ops, need)?;
             for (k, id) in got.iter().enumerate() {
-                let s = ops.make_slot(name, next + k + 1, *id)?;
+                let s = create_slot(r, name, next + k + 1, *id, ops)?;
                 r.pools.iter_mut().find(|p| &p.name == name).expect("the pool").slots.push(s);
                 ops.save(r)?;
             }
@@ -378,9 +500,7 @@ fn apply_step(reg: &mut Option<Registry>, step: &Step, ops: &mut dyn Ops, used: 
             }
             p.slots.sort_by_key(|s| slot_number(name, s));
             let last = p.slots.last().cloned().expect("a slot");
-            ops.delete_slot(&last)?;
-            p.slots.pop();
-            ops.save(r)?;
+            remove_slot(r, name, last, ops)?;
         },
         Step::Update { pool: name, modules, home_max_gb } | Step::Adopt { pool: name, modules, home_max_gb } => {
             let p = r.pools.iter_mut().find(|p| &p.name == name).context("the pool went")?;
@@ -394,9 +514,7 @@ fn apply_step(reg: &mut Option<Registry>, step: &Step, ops: &mut dyn Ops, used: 
                 let p = r.pools.iter_mut().find(|p| &p.name == name).context("the pool went")?;
                 p.slots.sort_by_key(|s| slot_number(name, s));
                 let Some(last) = p.slots.last().cloned() else { break };
-                ops.delete_slot(&last)?;
-                p.slots.pop();
-                ops.save(r)?;
+                remove_slot(r, name, last, ops)?;
             }
             r.pools.retain(|p| &p.name != name);
             ops.save(r)?;
@@ -405,22 +523,41 @@ fn apply_step(reg: &mut Option<Registry>, step: &Step, ops: &mut dyn Ops, used: 
     Ok(())
 }
 
-/// The job's journal: per node id (a re-join brings a new one; switching back never replays an old seq), the last
-/// statement seq applied, the last release number per pool, and that run's result.
+/// The job's journal, root's alone: the node id it pinned (at the first statement applied; cleared only by root:
+/// `oarbank-node leave`, `host-session-pool repin`), the last statement seq applied for it, the last release number
+/// per pool, that run's result, the backoff of a statement that failed, and the node ids pinned before with their last
+/// seq (so an old statement of theirs never applies again).
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Journal {
     pub format: u32,
     #[serde(default)]
-    pub nodes: BTreeMap<String, NodeJournal>,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
-pub struct NodeJournal {
+    pub node_id: Option<String>,
+    #[serde(default)]
     pub seq: i64,
     #[serde(default)]
     pub release: BTreeMap<String, i64>,
     #[serde(default)]
     pub result: Option<Value>,
+    #[serde(default)]
+    pub retry: Retry,
+    #[serde(default)]
+    pub retired: BTreeMap<String, i64>,
+}
+
+/// A failed statement's backoff: how many runs of it failed, when the next may run, and the request they read (a
+/// changed request runs at once).
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Retry {
+    pub failures: u32,
+    pub after: f64,
+    pub request_sha256: String,
+}
+
+pub const JOURNAL_FORMAT: u32 = 2;
+
+/// The delay before a statement that failed `failures` times runs again: 5 minutes, doubled each time, at most 6 h.
+pub fn retry_delay(failures: u32) -> f64 {
+    (RETRY_FIRST_S * 2f64.powi(failures.saturating_sub(1).min(16) as i32)).min(RETRY_MAX_S)
 }
 
 /// One pool in the result.
@@ -449,10 +586,84 @@ impl Outcome {
     fn failed(&self) -> bool {
         self.error.is_some() || self.pools.values().any(|p| !p.ok)
     }
+
+    /// Another whole-run error, after any the run has.
+    fn add_error(&mut self, e: String) {
+        self.error = Some(match self.error.take() {
+            Some(prev) => format!("{prev}; {e}"),
+            None => e,
+        });
+    }
 }
 
 fn read_json(p: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(p).ok()?).ok()
+}
+
+/// Read a file root does not trust (in the agent's home): each directory below `base` opened without following a
+/// link, the file itself without following one and without blocking (a FIFO or a device never holds the job up), and
+/// only a regular file with one link (never another file linked in), at most `cap` bytes. Ok(None): it, or a
+/// directory on the way, does not exist.
+#[cfg(unix)]
+pub fn read_untrusted(base: &Path, rel: &[&str], cap: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::{Error, ErrorKind, Read};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    fn open(dir: Option<&OwnedFd>, name: &[u8], flags: libc::c_int) -> std::io::Result<OwnedFd> {
+        let c = std::ffi::CString::new(name).map_err(|_| Error::new(ErrorKind::InvalidInput, "a NUL in a path"))?;
+        // SAFETY: a NUL-terminated path; the descriptor returned is owned below
+        let fd = unsafe {
+            match dir {
+                Some(d) => libc::openat(d.as_raw_fd(), c.as_ptr(), flags | libc::O_CLOEXEC),
+                None => libc::open(c.as_ptr(), flags | libc::O_CLOEXEC),
+            }
+        };
+        if fd < 0 {
+            let e = Error::last_os_error();
+            return Err(match e.raw_os_error() {
+                Some(libc::ELOOP) => Error::new(ErrorKind::InvalidData, format!("{} is a symbolic link", String::from_utf8_lossy(name))),
+                Some(libc::ENOTDIR) => Error::new(ErrorKind::InvalidData, format!("{} is not a directory", String::from_utf8_lossy(name))),
+                _ => e,
+            });
+        }
+        // SAFETY: a descriptor just opened, owned by nothing else
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+    let found = |r: std::io::Result<OwnedFd>| match r {
+        Ok(fd) => Ok(Some(fd)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let Some((file, dirs)) = rel.split_last() else { return Err(Error::new(ErrorKind::InvalidInput, "no file named")) };
+    let Some(mut dir) = found(open(None, base.as_os_str().as_bytes(), libc::O_RDONLY | libc::O_DIRECTORY))? else { return Ok(None) };
+    for d in dirs {
+        let Some(next) = found(open(Some(&dir), d.as_bytes(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW))? else { return Ok(None) };
+        dir = next;
+    }
+    let Some(fd) = found(open(Some(&dir), file.as_bytes(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK))? else { return Ok(None) };
+    let f = std::fs::File::from(fd);
+    let m = f.metadata()?;
+    if !m.file_type().is_file() {
+        return Err(Error::new(ErrorKind::InvalidData, format!("{file} is not a regular file")));
+    }
+    if m.nlink() != 1 {
+        return Err(Error::new(ErrorKind::InvalidData, format!("{file} has {} links (another file linked in)", m.nlink())));
+    }
+    if m.len() > cap {
+        return Err(Error::new(ErrorKind::InvalidData, format!("{file} is larger than {cap} bytes")));
+    }
+    let mut buf = vec![];
+    f.take(cap + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > cap {
+        return Err(Error::new(ErrorKind::InvalidData, format!("{file} is larger than {cap} bytes")));
+    }
+    Ok(Some(buf))
+}
+
+#[cfg(not(unix))]
+pub fn read_untrusted(_base: &Path, _rel: &[&str], _cap: u64) -> std::io::Result<Option<Vec<u8>>> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "host sessions are not built for this platform"))
 }
 
 /// Whether the managed policy keeps pools on the machine (`host_session_pools = "local"`, at the top of the
@@ -481,117 +692,233 @@ fn managed_preferences() -> Option<Value> {
     None
 }
 
-/// The owner keys root pinned (the update runner's trust): a signed trust with keys, root's and written by root only
-/// (outside test mode), else why not.
-fn owner_keys(w: &Where) -> Result<(Vec<String>, Option<String>), String> {
-    let raw = std::fs::read(&w.trust).map_err(|e| format!("no update trust pinned ({}: {e}); declared pools need the fleet's owner \
-                                                           keys pinned: {}", w.trust.display(), oarbank_core::fleet::TRUST_REMEDY))?;
-    #[cfg(unix)]
-    if !w.test {
-        use std::os::unix::fs::MetadataExt;
-        let m = std::fs::metadata(&w.trust).map_err(|e| e.to_string())?;
-        if m.uid() != 0 || m.mode() & 0o022 != 0 {
-            return Err(format!("{} is not root's alone", w.trust.display()));
+/// The uid that must own root's own files: root, or in test mode the test's own account.
+fn owner_uid(w: &Where) -> u32 {
+    if w.test { me().0 } else { 0 }
+}
+
+/// The owner keys root pinned (the update runner's trust) and the fleet's id: a signed trust with keys and a fleet id,
+/// in a directory and a file only root may write (the test's own account in test mode), else why not.
+fn owner_keys(w: &Where) -> Result<(Vec<String>, String), String> {
+    let missing = |e: &dyn std::fmt::Display| format!("no update trust pinned ({}: {e}); declared pools need the fleet's owner keys pinned: {}",
+                                                       w.trust.display(), oarbank_core::fleet::TRUST_REMEDY);
+    let raw = {
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let want = owner_uid(w);
+            let root_alone = |m: &std::fs::Metadata| m.uid() == want && m.mode() & 0o022 == 0;
+            let dir = w.trust.parent().unwrap_or(Path::new("/"));
+            match std::fs::symlink_metadata(dir) {
+                Ok(m) if m.is_dir() && root_alone(&m) => {}
+                Ok(_) => return Err(format!("{} is not a directory only root may write", dir.display())),
+                Err(e) => return Err(missing(&e)),
+            }
+            let mut f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&w.trust)
+                .map_err(|e| missing(&e))?;
+            let m = f.metadata().map_err(|e| e.to_string())?;
+            if !m.is_file() || !root_alone(&m) {
+                return Err(format!("{} is not a file only root may write", w.trust.display()));
+            }
+            let mut raw = vec![];
+            f.by_ref().take(MAX_REQUEST + 1).read_to_end(&mut raw).map_err(|e| e.to_string())?;
+            if raw.len() as u64 > MAX_REQUEST {
+                return Err(format!("{} is larger than {MAX_REQUEST} bytes", w.trust.display()));
+            }
+            raw
         }
-    }
+        #[cfg(not(unix))]
+        std::fs::read(&w.trust).map_err(|e| missing(&e))?
+    };
     let t: oarbank_core::fleet::Trust = serde_json::from_slice(&raw).map_err(|e| format!("{}: {e}", w.trust.display()))?;
     if t.mode != oarbank_core::fleet::Mode::Signed || t.owner_keys.is_empty() {
         return Err("the update trust is unsigned: a fleet without owner signing cannot declare pools; they stay managed on the node".into());
     }
-    Ok((t.owner_keys, t.fleet_id))
+    let Some(fleet) = t.fleet_id.filter(|f| !f.is_empty()) else {
+        return Err(format!("the update trust in {} carries no fleet id, so a statement cannot be bound to this fleet: declared pools \
+                            need a trust pinned with the fleet's id ({})", w.trust.display(), oarbank_core::fleet::TRUST_REMEDY));
+    };
+    Ok((t.owner_keys, fleet))
 }
 
-/// The node's id: the agent's `agent.json`.
+/// The node's id as the agent's `agent.json` says (trusted only until root pinned one).
 fn node_id(w: &Where) -> Option<String> {
-    read_json(&w.agent_home.join("agent.json"))?["node_id"].as_str().map(str::to_string)
+    let raw = read_untrusted(&w.agent_home, &["agent.json"], MAX_REQUEST).ok()??;
+    serde_json::from_slice::<Value>(&raw).ok()?["node_id"].as_str().map(str::to_string)
 }
 
-/// The result of a run with no request: the last one this node's journal holds, else nothing applied.
-fn idle(w: &Where, journal: &Journal, now: f64) -> Outcome {
-    node_id(w).and_then(|n| journal.nodes.get(&n)?.result.clone()).and_then(|r| serde_json::from_value(r).ok())
+/// The last result the journal holds, else nothing applied.
+fn last(journal: &Journal, now: f64) -> Outcome {
+    journal.result.clone().and_then(|r| serde_json::from_value(r).ok())
         .unwrap_or(Outcome { format: 1, seq: None, applied_at: now, error: None, pools: BTreeMap::new() })
 }
 
-/// One run: the request verified and applied (`dry`: the plan printed, nothing changed). The outcome, and the journal
-/// to write (None: unchanged).
+/// The journal as root wrote it (another format, or none: empty).
+pub fn load_journal(p: &Path) -> Journal {
+    let mut j: Journal = read_json(p).and_then(|v| serde_json::from_value(v).ok())
+        .filter(|j: &Journal| j.format == JOURNAL_FORMAT).unwrap_or_default();
+    j.format = JOURNAL_FORMAT;
+    j
+}
+
+/// Forget the pinned node id (root: `oarbank-node leave`, `host-session-pool repin`): its last seq is kept among the
+/// retired ones, the seq, releases, result and backoff start over. The id that was pinned, if any.
+pub fn unpin(journal: &Path) -> Result<Option<String>> {
+    if !journal.exists() {
+        return Ok(None);
+    }
+    let mut j = load_journal(journal);
+    let Some(node) = j.node_id.take() else { return Ok(None) };
+    let prev = j.retired.get(&node).copied().unwrap_or(0);
+    j.retired.insert(node.clone(), prev.max(j.seq));
+    j = Journal { format: JOURNAL_FORMAT, retired: j.retired, ..Default::default() };
+    write_atomic(journal, &serde_json::to_vec_pretty(&j)?, 0o600)?;
+    Ok(Some(node))
+}
+
+/// One run: root's unfinished account changes finished, the request verified and applied (`dry`: the plan printed,
+/// nothing changed), and the helper loaded while pools exist. The outcome, and the journal to write (None: unchanged).
 pub fn run(w: &Where, ops: &mut dyn Ops, dry: bool, now: f64) -> (Outcome, Option<Journal>) {
-    let mut journal: Journal = read_json(&w.journal).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
-    journal.format = 1;
-    let req = match std::fs::read(w.request()) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (idle(w, &journal, now), None),
-        Err(e) => return (Outcome::refused(None, now, BAD_REQUEST, format!("{}: {e}", w.request().display())), None),
+    let journal = load_journal(&w.journal);
+    let mut reg = match Registry::load(&w.registry) {
+        Ok(r) => Ok(Some(r)),
+        Err(_) if !w.registry.exists() => Ok(None),
+        Err(e) => Err(format!("{e:#}")),
     };
-    let req: Value = match serde_json::from_slice(&req) {
+    let mut pending_errors = vec![];
+    if !dry {
+        if let Ok(Some(r)) = &mut reg {
+            pending_errors = recover_pending(r, ops);
+        }
+    }
+    let (mut out, journal, helper) = statement(w, ops, dry, now, journal, &mut reg);
+    if dry {
+        return (out, journal);
+    }
+    for e in pending_errors {
+        out.add_error(format!("{POOL_FAILED}: {e}"));
+    }
+    if let Some(e) = ensure_helper(ops, reg.as_ref().ok().and_then(Option::as_ref), helper) {
+        out.add_error(format!("{POOL_FAILED}: helper did not start: {e}"));
+    }
+    (out, journal)
+}
+
+/// The helper at the end of a run: when this run (re)started it, how that went; else, while pools exist and its job
+/// is not loaded (a crash between its stop and its start, a failed start), started now. The error, if it did not start.
+fn ensure_helper(ops: &mut dyn Ops, reg: Option<&Registry>, started: Option<Result<(), String>>) -> Option<String> {
+    if let Some(r) = started {
+        return r.err();
+    }
+    let pools = reg.map(|r| r.pools.len()).unwrap_or(0);
+    if pools == 0 || ops.helper_up() {
+        return None;
+    }
+    ops.start_helper(pools).err().map(|e| format!("{e:#}"))
+}
+
+/// The statement's part of a run: its outcome, the journal to write and the helper's (re)start if it had one.
+fn statement(w: &Where, ops: &mut dyn Ops, dry: bool, now: f64, mut journal: Journal, reg: &mut Result<Option<Registry>, String>)
+             -> (Outcome, Option<Journal>, Option<Result<(), String>>) {
+    let refuse = |seq: Option<i64>, code: &str, msg: String| (Outcome::refused(seq, now, code, msg), None, None);
+    let req = match read_untrusted(&w.agent_home, &[REQUEST_DIR, REQUEST_FILE], MAX_REQUEST) {
+        Ok(Some(b)) => b,
+        Ok(None) => return (last(&journal, now), None, None),
+        Err(e) => return refuse(None, BAD_REQUEST, format!("{}: {e}", w.request().display())),
+    };
+    let req_v: Value = match serde_json::from_slice(&req) {
         Ok(v) => v,
-        Err(e) => return (Outcome::refused(None, now, BAD_REQUEST, format!("the request is not JSON: {e}")), None),
+        Err(e) => return refuse(None, BAD_REQUEST, format!("the request is not JSON: {e}")),
     };
-    let (Some(1), Some(text)) = (req["format"].as_i64(), req["statement"].as_str()) else {
-        return (Outcome::refused(None, now, BAD_REQUEST, "the request is not {format: 1, statement, signature}"), None);
+    let (Some(1), Some(text)) = (req_v["format"].as_i64(), req_v["statement"].as_str()) else {
+        return refuse(None, BAD_REQUEST, "the request is not {format: 1, statement, signature}".into());
     };
     let st: Value = match serde_json::from_str(text) {
         Ok(v @ Value::Object(_)) => v,
-        _ => return (Outcome::refused(None, now, BAD_REQUEST, "the statement is not a JSON object"), None),
+        _ => return refuse(None, BAD_REQUEST, "the statement is not a JSON object".into()),
     };
-    let seq = st["seq"].as_i64();
+    // nothing of the statement (its seq included) reaches the world-readable result before its signature verified
     if policy_local(w) {
-        return (Outcome::refused(seq, now, FORBIDDEN, "the managed policy keeps host-session pools on this Mac (host_session_pools = local)"), None);
+        return refuse(None, FORBIDDEN, "the managed policy keeps host-session pools on this Mac (host_session_pools = local)".into());
     }
     let (keys, fleet) = match owner_keys(w) {
         Ok(k) => k,
-        Err(e) => return (Outcome::refused(seq, now, UNSIGNED, e), None),
+        Err(e) => return refuse(None, UNSIGNED, e),
     };
-    let Some(sig) = req["signature"].as_str().filter(|s| !s.is_empty()) else {
-        return (Outcome::refused(seq, now, UNSIGNED, "the statement is not signed yet (oarbank node sign)"), None);
+    let Some(sig) = req_v["signature"].as_str().filter(|s| !s.is_empty()) else {
+        return refuse(None, UNSIGNED, "the statement is not signed yet (oarbank node sign)".into());
     };
     if !oarbank_core::owner::any_key_verifies(&keys, text.as_bytes(), sig) {
-        return (Outcome::refused(seq, now, BAD_SIGNATURE, "no owner key pinned in the update trust signed this statement"), None);
+        return refuse(None, BAD_SIGNATURE, "no owner key pinned in the update trust signed this statement".into());
     }
+    let seq = st["seq"].as_i64();
     if st["type"].as_str() != Some(STATEMENT_TYPE) {
-        return (Outcome::refused(seq, now, BAD_REQUEST, format!("a statement of type {}, not {STATEMENT_TYPE}", st["type"])), None);
+        return refuse(seq, BAD_REQUEST, format!("a statement of type {}, not {STATEMENT_TYPE}", st["type"]));
     }
-    let Some(node) = node_id(w) else {
-        return (Outcome::refused(seq, now, WRONG_NODE, "this node has no node id yet (it has not joined)"), None);
+    if st["fleet_id"].as_str() != Some(fleet.as_str()) {
+        return refuse(seq, WRONG_FLEET, format!("a statement of fleet {}, this node's is {fleet}", st["fleet_id"]));
+    }
+    let Some(node) = st["node_id"].as_str().filter(|n| !n.is_empty()).map(str::to_string) else {
+        return refuse(seq, WRONG_NODE, "the statement names no node".into());
     };
-    if st["node_id"].as_str() != Some(node.as_str()) {
-        return (Outcome::refused(seq, now, WRONG_NODE, format!("a statement for node {}, this is {node}", st["node_id"])), None);
-    }
-    if let Some(f) = &fleet {
-        if st["fleet_id"].as_str() != Some(f.as_str()) {
-            return (Outcome::refused(seq, now, WRONG_FLEET, format!("a statement of fleet {}, this node's is {f}", st["fleet_id"])), None);
+    // the node id: root's pin once there is one (the agent's agent.json is not trusted for it then); before, the
+    // agent's, and the first statement applied pins it
+    match &journal.node_id {
+        Some(pin) if *pin != node => {
+            return refuse(seq, WRONG_NODE, format!("a statement for node {node}; root pinned this Mac to node {pin} at the first statement it \
+                                                    applied (after a legitimate re-join under a new node id: sudo oarbank-node host-session-pool repin)"));
         }
+        Some(_) => {}
+        None => match node_id(w) {
+            None => return refuse(seq, WRONG_NODE, "this node has no node id yet (it has not joined)".into()),
+            Some(n) if n != node => return refuse(seq, WRONG_NODE, format!("a statement for node {node}, this is {n}")),
+            Some(_) => {}
+        },
     }
     let Some(seq) = seq.filter(|s| *s >= 1) else {
-        return (Outcome::refused(None, now, BAD_REQUEST, "the statement has no seq"), None);
+        return refuse(None, BAD_REQUEST, "the statement has no seq".into());
     };
-    let mut nj = journal.nodes.get(&node).cloned().unwrap_or_default();
-    if seq < nj.seq {
-        return (Outcome::refused(Some(seq), now, REPLAY, format!("seq {seq} is below the last applied, {}", nj.seq)), None);
+    let pinned = journal.node_id.is_some();
+    if pinned && seq < journal.seq {
+        return refuse(Some(seq), REPLAY, format!("seq {seq} is below the last applied, {}", journal.seq));
     }
-    // the same statement again (the agent wrote it again, a restart's RunAtLoad): nothing to do, unless a pool failed
-    // last time, which this tries again (a reconcile that converged plans nothing)
-    let last: Option<Outcome> = nj.result.clone().and_then(|r| serde_json::from_value(r).ok());
-    if seq == nj.seq {
-        if let Some(l) = last.as_ref().filter(|l| !l.failed()) {
-            if dry {
-                println!("statement seq {seq} is applied already: nothing to do");
+    if let Some(old) = journal.retired.get(&node).filter(|old| !pinned && seq <= **old) {
+        return refuse(Some(seq), REPLAY, format!("seq {seq} is at or below {old}, the last applied for node {node} before it was unpinned"));
+    }
+    let sha = oarbank_core::fleet::sha256_hex(&req);
+    // the same statement again (the agent wrote it again, a restart's RunAtLoad, the 5-minute poll): nothing to do,
+    // unless a pool failed last time, which this tries again when the request changed or once its delay is over
+    let prev: Option<Outcome> = journal.result.clone().and_then(|r| serde_json::from_value(r).ok());
+    if pinned && seq == journal.seq {
+        if let Some(l) = &prev {
+            if !l.failed() {
+                if dry {
+                    println!("statement seq {seq} is applied already: nothing to do");
+                }
+                return (l.clone(), None, None);
             }
-            return (l.clone(), None);
+            if journal.retry.request_sha256 == sha && now < journal.retry.after {
+                if dry {
+                    println!("statement seq {seq} failed {} time(s); it is tried again from {:.0}", journal.retry.failures, journal.retry.after);
+                }
+                return (l.clone(), None, None);
+            }
         }
     }
     let mut out = Outcome { format: 1, seq: Some(seq), applied_at: now, error: None, pools: BTreeMap::new() };
+    let mut helper = None;
     // the pools, when the statement declares them (absent: managed on the node, nothing to do)
     if let Some(decl) = st.get("host_session_pools").filter(|v| !v.is_null()) {
         let wants = match parse_wants(decl) {
             Ok(w) => w,
-            Err(e) => return (Outcome::refused(Some(seq), now, BOUNDS, e), None),
+            Err(e) => return refuse(Some(seq), BOUNDS, e),
         };
-        let mut reg = match Registry::load(&w.registry) {
-            Ok(r) => Some(r),
-            Err(_) if !w.registry.exists() => None,
-            Err(e) => return (Outcome::refused(Some(seq), now, POOL_FAILED, format!("{e:#}")), None),
+        let r = match reg {
+            Ok(r) => r,
+            Err(e) => return refuse(Some(seq), POOL_FAILED, e.clone()),
         };
-        let planned = plan(reg.as_ref(), &wants, ops.free_gb());
+        let planned = plan(r.as_ref(), &wants, ops.free_gb());
         let errors = if dry {
             if planned.steps.is_empty() {
                 println!("pools: as declared, nothing to change");
@@ -601,7 +928,9 @@ pub fn run(w: &Where, ops: &mut dyn Ops, dry: bool, now: f64) -> (Outcome, Optio
             }
             BTreeMap::new()
         } else {
-            execute(&mut reg, &planned, ops)
+            let done = execute(r, &planned, ops);
+            helper = done.helper;
+            done.errors
         };
         let mut errors: BTreeMap<String, String> = planned.errors.clone().into_iter().chain(errors).collect();
         if dry {
@@ -609,7 +938,7 @@ pub fn run(w: &Where, ops: &mut dyn Ops, dry: bool, now: f64) -> (Outcome, Optio
                 println!("pool {p}: {e}");
             }
         }
-        let actual = |n: &str| reg.as_ref().and_then(|r| r.pool(n)).map(|p| p.slots.len()).unwrap_or(0);
+        let actual = |n: &str| r.as_ref().and_then(|r| r.pool(n)).map(|p| p.slots.len()).unwrap_or(0);
         let mut names: Vec<String> = wants.keys().cloned().collect();
         names.extend(planned.steps.iter().filter(|s| matches!(s, Step::Remove { .. })).map(|s| s.pool().to_string()));
         for n in names {
@@ -617,31 +946,53 @@ pub fn run(w: &Where, ops: &mut dyn Ops, dry: bool, now: f64) -> (Outcome, Optio
             out.pools.insert(n.clone(), PoolResult { ok: e.is_none(), error: e, slots: actual(&n) });
         }
     }
-    // releases: once per rising number per pool
+    // releases: once per rising number per pool. One the helper could not take is not recorded (the next run asks
+    // again) and fails its pool in the result; a helper (re)started by this run cleans every slot at its start
+    let mut release = if pinned { journal.release.clone() } else { BTreeMap::new() };
     if let Some(rel) = st.get("host_session_release").and_then(Value::as_object) {
         for (pool, n) in rel {
             let Some(n) = n.as_i64() else { continue };
-            if n <= nj.release.get(pool).copied().unwrap_or(0) {
+            if n <= release.get(pool).copied().unwrap_or(0) {
                 continue;
             }
             if dry {
                 println!("release pool {pool}'s quarantined slots (release {n})");
                 continue;
             }
-            match ops.retry_quarantine(pool) {
-                Ok(v) => eprintln!("host-session-reconcile: release {pool} ({n}): {v}"),
-                Err(e) => eprintln!("host-session-reconcile: release {pool} ({n}): {e}"),
+            let asked = if matches!(helper, Some(Ok(()))) { Ok(json!({"helper": "restarted: it cleans every slot at its start"})) }
+                        else { ops.retry_quarantine(pool) };
+            match asked {
+                Ok(v) => {
+                    eprintln!("host-session-reconcile: release {pool} ({n}): {v}");
+                    release.insert(pool.clone(), n);
+                }
+                Err(e) => {
+                    let msg = format!("{POOL_FAILED}: release {n} of pool {pool}: the helper did not take it: {e}");
+                    let slots = reg.as_ref().ok().and_then(|r| r.as_ref()?.pool(pool)).map(|p| p.slots.len()).unwrap_or(0);
+                    let p = out.pools.entry(pool.clone()).or_insert(PoolResult { ok: true, error: None, slots });
+                    p.ok = false;
+                    p.error = Some(match p.error.take() {
+                        Some(prev) => format!("{prev}; {msg}"),
+                        None => msg,
+                    });
+                }
             }
-            nj.release.insert(pool.clone(), n);
         }
     }
     if dry {
-        return (out, None);
+        return (out, None, None);
     }
-    nj.seq = seq;
-    nj.result = serde_json::to_value(&out).ok();
-    journal.nodes.insert(node, nj);
-    (out, Some(journal))
+    journal.retry = if !out.failed() {
+        Retry::default()
+    } else {
+        let failures = if pinned && seq == journal.seq { journal.retry.failures + 1 } else { 1 };
+        Retry { failures, after: now + retry_delay(failures), request_sha256: sha }
+    };
+    journal.node_id = Some(node);
+    journal.seq = seq;
+    journal.release = release;
+    journal.result = serde_json::to_value(&out).ok();
+    (out, Some(journal), helper)
 }
 
 /// Write a file whole: (owner-only or world-readable) from the first byte, then renamed into place.
@@ -687,16 +1038,22 @@ impl Ops for MacOps {
         let (uid, gid) = pool::account(pool::AGENT_ACCOUNT).with_context(|| format!("no account {}: is this a system install of the node?",
                                                                                    pool::AGENT_ACCOUNT))?;
         Ok(Registry { version: 1, agent_account: pool::AGENT_ACCOUNT.into(), agent_uid: uid, agent_gid: gid,
-                      agent_home: self.w.agent_home.clone(), pools: vec![] })
+                      agent_home: self.w.agent_home.clone(), pools: vec![], pending: vec![] })
     }
     fn used_ids(&self) -> Result<Vec<u32>> {
         pool::used_ids()
     }
+    fn taken(&self, name: &str) -> bool {
+        pool::taken(name)
+    }
+    fn home_of(&self, name: &str) -> PathBuf {
+        PathBuf::from(format!("/Users/{name}"))
+    }
     fn make_slot(&mut self, pool: &str, i: usize, id: u32) -> Result<Slot> {
         pool::make_slot(&self.plan, pool, i, id)
     }
-    fn delete_slot(&mut self, slot: &Slot) -> Result<()> {
-        pool::delete_slot(&self.plan, slot)
+    fn delete_slot(&mut self, pool: &str, slot: &Slot) -> Result<()> {
+        pool::delete_slot(&self.plan, pool, slot)
     }
     fn save(&mut self, reg: &Registry) -> Result<()> {
         reg.save(&self.w.registry)
@@ -706,6 +1063,9 @@ impl Ops for MacOps {
     }
     fn start_helper(&mut self, pools: usize) -> Result<()> {
         if pools == 0 { pool::remove_helper(&self.plan) } else { pool::install_helper(&self.plan) }
+    }
+    fn helper_up(&self) -> bool {
+        self.plan.dry || pool::helper_loaded()
     }
     fn retry_quarantine(&mut self, pool: &str) -> Result<Value, String> {
         ask_helper(&self.w.socket, pool)
@@ -741,10 +1101,16 @@ impl Ops for TestOps {
     fn new_registry(&self) -> Result<Registry> {
         let (uid, gid) = me();
         Ok(Registry { version: 1, agent_account: "test".into(), agent_uid: uid, agent_gid: gid, agent_home: self.w.agent_home.clone(),
-                      pools: vec![] })
+                      pools: vec![], pending: vec![] })
     }
     fn used_ids(&self) -> Result<Vec<u32>> {
         Ok(vec![])
+    }
+    fn taken(&self, _name: &str) -> bool {
+        false
+    }
+    fn home_of(&self, name: &str) -> PathBuf {
+        self.homes().join(name)
     }
     fn make_slot(&mut self, pool: &str, i: usize, _id: u32) -> Result<Slot> {
         let name = pool::slot_name(pool, i);
@@ -753,9 +1119,10 @@ impl Ops for TestOps {
         let (uid, gid) = me();
         Ok(Slot { name, uid, gid, home })
     }
-    fn delete_slot(&mut self, slot: &Slot) -> Result<()> {
-        if slot.home.starts_with(self.homes()) {
-            let _ = std::fs::remove_dir_all(&slot.home);
+    /// The slot's home deleted, with the checks root makes before deleting one (pool::check_home).
+    fn delete_slot(&mut self, pool: &str, slot: &Slot) -> Result<()> {
+        if pool::check_home(pool, slot, &self.homes())? {
+            std::fs::remove_dir_all(&slot.home)?;
         }
         Ok(())
     }
@@ -765,6 +1132,9 @@ impl Ops for TestOps {
     fn stop_helper(&mut self) {}
     fn start_helper(&mut self, _pools: usize) -> Result<()> {
         Ok(())
+    }
+    fn helper_up(&self) -> bool {
+        true
     }
     fn retry_quarantine(&mut self, pool: &str) -> Result<Value, String> {
         ask_helper(&self.w.socket, pool)

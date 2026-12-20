@@ -197,9 +197,11 @@ sudo oarbank-node host-session-pool remove macos-ci [--force]
 ```
 
 The registry records each pool's `origin`: `local` (made here, the default for a registry from before 2.13) or
-`declared` (made by the reconciler from the statement). The reconciler never touches a `local` pool unless the statement
-declares it at its exact size, which adopts it; a manual `remove` of a `declared` pool is refused without `--force`
-(the coordinator removes it: `oarbank host-session pool remove`).
+`declared` (made by the reconciler from the statement). The reconciler never touches a `local` pool unless the owner
+adopts it explicitly (`"adopt": true` in its declared entry, from `oarbank host-session pool adopt`) at its exact size;
+a manual `remove` of a `declared` pool is refused without `--force` (the coordinator removes it: `oarbank host-session
+pool remove`). Root's reconciler pins the node id it applies statements for; `sudo oarbank-node host-session-pool
+repin` clears it after a legitimate re-join (`oarbank-node leave` as root does too).
 
 `create` makes `--slots` accounts `obhs-<pool>-<n>` with `dscl` (uids from 600 up, a group of their own, shell
 `/usr/bin/false`, `IsHidden 1`, no password, `AuthenticationAuthority ;DisabledTags;SecureToken;` so no account takes a

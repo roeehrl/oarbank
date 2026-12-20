@@ -62,7 +62,8 @@ pub struct Slot {
 
 /// Who made a pool (docs/design/host-session-pools.md, D72): an administrator on the node (`local`, the default for a
 /// registry written before 2.13), or root's reconciler from the owner-signed node statement (`declared`). The
-/// reconciler never touches a `local` pool, except to adopt one the statement declares with its exact size.
+/// reconciler never touches a `local` pool, except to adopt one the owner adopts explicitly (`"adopt": true`) at its
+/// exact size.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Origin {
@@ -109,6 +110,26 @@ pub struct Registry {
     pub agent_home: PathBuf,
     #[serde(default)]
     pub pools: Vec<Pool>,
+    /// Slots root's reconciler is making or deleting (D72), recorded before any account changes, so a crash or a
+    /// failure halfway leaves a record that the next run finishes (rolls back or deletes). Never a pool's slot: the
+    /// helper never serves them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<Pending>,
+}
+
+/// An account change root's reconciler has begun: the slot it is making (`create`) or deleting (`delete`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Pending {
+    pub pool: String,
+    pub op: PendingOp,
+    pub slot: Slot,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PendingOp {
+    Create,
+    Delete,
 }
 
 impl Registry {
@@ -142,6 +163,11 @@ impl Registry {
 
     pub fn pool(&self, name: &str) -> Option<&Pool> {
         self.pools.iter().find(|p| p.name == name)
+    }
+
+    /// Every uid and gid the registry names: its pools' slots and the pending ones.
+    pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.slots().map(|(_, s)| s).chain(self.pending.iter().map(|p| &p.slot)).flat_map(|s| [s.uid, s.gid])
     }
 
     /// Every slot of every pool, with its pool's name.
@@ -223,7 +249,8 @@ mod tests {
         let r = Registry { version: 1, agent_account: "_oarbank".into(), agent_uid: 499, agent_gid: 499,
                            agent_home: "/Library/Application Support/Oarbank/agent".into(),
                            pools: vec![Pool { name: "ci".into(), home_max_gb: 20.0, modules: vec!["ci".into()], origin: Origin::Declared,
-                                              slots: vec![Slot { name: "obhs-ci-1".into(), uid: 601, gid: 601, home: "/Users/obhs-ci-1".into() }] }] };
+                                              slots: vec![Slot { name: "obhs-ci-1".into(), uid: 601, gid: 601, home: "/Users/obhs-ci-1".into() }] }],
+                           pending: vec![] };
         r.save(&p).unwrap();
         assert_eq!(Registry::load(&p).unwrap(), r);
         #[cfg(unix)]

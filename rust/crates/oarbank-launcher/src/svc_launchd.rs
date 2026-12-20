@@ -90,29 +90,6 @@ fn session_dir(account: &str, dry: bool) -> Result<()> {
     Ok(())
 }
 
-/// The directory of the agent's host-session pool request (D72), the account's alone, and root's reconciler job loaded
-/// again: launchd watches a request file only once its directory exists, and the pkg loads the job before a first
-/// install made the agent's home.
-fn pools_request_dir(home: &Path, account: &str, dry: bool) -> Result<()> {
-    let dir = home.join("host-sessions");
-    let job = format!("/Library/LaunchDaemons/{}.plist", crate::host_session::reconcile::JOB);
-    if dry {
-        println!("mkdir -m 700 {} && chown {account} {}", dir.display(), dir.display());
-        return Ok(());
-    }
-    use std::os::unix::fs::PermissionsExt;
-    let (uid, gid) = account_ids(account)?;
-    let fresh = !dir.is_dir();
-    std::fs::create_dir_all(&dir)?;
-    std::os::unix::fs::chown(&dir, Some(uid), Some(gid))?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    if fresh && Path::new(&job).is_file() {
-        let _ = launchctl(&["bootout", &format!("system/{}", crate::host_session::reconcile::JOB)], false);
-        let _ = launchctl(&["bootstrap", "system", &job], false);
-    }
-    Ok(())
-}
-
 /// Start (`plist`) or stop (None) the session helper in every GUI session logged in now; later logins load it
 /// from /Library/LaunchAgents themselves.
 fn helpers_in_gui_sessions(label: &str, plist: Option<&Path>, dry: bool) -> Result<()> {
@@ -270,10 +247,9 @@ pub fn service(home: &Home, rest: &[String]) -> Result<()> {
                 std::fs::rename(&tmp, &t.plist)?;
             }
             if let Some(a) = &account {
+                // nothing under the agent's home is made here as root (D72: the agent makes its own host-session
+                // request directory; root's pools job polls until it can watch it)
                 session_dir(a, dry)?;
-                if let Err(e) = pools_request_dir(&home.0, a, dry) {
-                    eprintln!("the host-session pool request's directory: {e:#}");
-                }
             }
             let out = launchctl(&["bootstrap", &t.domain, &t.plist.display().to_string()], dry)?;
             if !out.status.success() {

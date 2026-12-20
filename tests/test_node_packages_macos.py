@@ -410,6 +410,8 @@ def test_the_pools_job_reconciles_once_on_the_agents_request():
     assert job["Label"] == "dev.codonic.oarbank.agent.pools" and POOLS_JOB.name == job["Label"] + ".plist"
     assert job["ProgramArguments"] == ["/Library/Oarbank/bin/oarbank-launcher", "host-session-reconcile", "--once"]
     assert job["WatchPaths"] == ["/Library/Application Support/Oarbank/agent/host-sessions/request.json"]
+    # launchd may not watch a file whose directory the agent has not made yet: a modest poll picks a first request up
+    assert job["StartInterval"] == 300
     assert job["RunAtLoad"] is True and "KeepAlive" not in job
     assert "UserName" not in job and "GroupName" not in job                 # root's
     assert job["StandardOutPath"] == job["StandardErrorPath"] == "/Library/Application Support/Oarbank/host-sessions/reconcile.log"
@@ -426,11 +428,12 @@ def test_the_pools_job_is_loaded_with_its_directories(tmp_path):
     assert out.returncode == 0
     job = f"{mac.root}/Library/LaunchDaemons/dev.codonic.oarbank.agent.pools.plist"
     assert calls.index("bootout system/dev.codonic.oarbank.agent.pools") < calls.index(f"bootstrap system {job}")
-    # the result's directory traversable, the request's the agent account's alone, made before the job loads
+    # the result's directory traversable, root's
     assert (mac.support / "host-sessions").stat().st_mode & 0o777 == 0o711
-    assert (mac.support / "agent/host-sessions").stat().st_mode & 0o777 == 0o700
-    assert f"chown _oarbank:_oarbank {mac.support}/agent/host-sessions" in calls
-    assert calls.index("agent/host-sessions") < calls.index(f"bootstrap system {job}")
+    # nothing made, chowned or chmodded as root in the agent's home (the agent's account could swap any path there for
+    # a link): the agent makes its request's directory itself
+    assert not (mac.support / "agent/host-sessions").exists()
+    assert not any("agent/host-sessions" in c for c in calls), calls
 
 
 def test_every_node_job_belongs_to_oarbank_node_in_login_items():

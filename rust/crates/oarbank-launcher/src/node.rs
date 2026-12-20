@@ -20,7 +20,7 @@ pub const USAGE: &str = "usage: oarbank-node join [--code-stdin | --code-file PA
        oarbank-node leave
        oarbank-node doctor [--json]
        oarbank-node host-session-pool create <pool> --slots N [--home-max-gb G] [--modules m1,m2] [--dry-run]
-       oarbank-node host-session-pool list [--json] | remove <pool> [--force] [--dry-run]
+       oarbank-node host-session-pool list [--json] | remove <pool> [--force] [--dry-run] | repin
        (pools the coordinator declares, origin declared, are applied by root's job: oarbank-launcher host-session-reconcile --once [--dry-run])";
 
 /// A directory removed when this is dropped: on every way out of its scope, an error or a panic included.
@@ -589,6 +589,16 @@ fn leave_scope(explicit_home: Option<&Path>, scope: &str) -> Result<()> {
     let home = setup::scope_home(scope, explicit_home)?;
     let status = setup::status_file(&home);
     let _ = setup::remove(explicit_home, &["remove".into(), "--scope".into(), scope.into(), "--purge".into()]);
+    // root's host-session pools job (D72) pinned the node id it applies statements for: the node is leaving, so the
+    // next join's id is pinned afresh (root only: the pin is in root's own journal)
+    if cfg!(target_os = "macos") && scope == "system" && setup::privileged() {
+        let journal = crate::host_session::reconcile::Where::from_args(&[]).journal;
+        match crate::host_session::reconcile::unpin(&journal) {
+            Ok(Some(n)) => eprintln!("host-session pools: node {n} unpinned"),
+            Ok(None) => {}
+            Err(e) => eprintln!("host-session pools: the pinned node id could not be cleared ({e:#}): sudo oarbank-node host-session-pool repin"),
+        }
+    }
     if let Some(d) = status.parent() {
         let _ = std::fs::remove_file(d.join("joined"));
     }

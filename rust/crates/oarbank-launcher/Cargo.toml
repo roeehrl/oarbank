@@ -18,6 +18,8 @@ sha2.workspace = true
 tar = "0.4.46"
 
 [dev-dependencies]
+# owner::sign_ed25519, to sign test statements (the node never signs)
+oarbank-core = { path = "../oarbank-core", features = ["test-util"] }
 # tests' scratch directories: a fresh name each, removed when dropped
 tempfile = "3.27.0"
 

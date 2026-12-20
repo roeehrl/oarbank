@@ -29,7 +29,9 @@ pub fn any_key_verifies(keys: &[String], msg: &[u8], sig: &str) -> bool {
 }
 
 /// Sign `msg` with the Ed25519 key of a 32-byte seed: (its public key, the signature), base64 as `verify_ed25519`
-/// reads them. What an owner's tool does to a statement; the node side uses it only in tests.
+/// reads them. What an owner's tool does to a statement; the node side never signs, so this exists only for tests
+/// (this crate's, and the launcher's through the `test-util` feature of its dev-dependency).
+#[cfg(any(test, feature = "test-util"))]
 pub fn sign_ed25519(seed: &[u8; 32], msg: &[u8]) -> (String, String) {
     use ed25519_dalek::{Signer, SigningKey};
     let sk = SigningKey::from_bytes(seed);
