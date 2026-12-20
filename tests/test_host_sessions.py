@@ -598,3 +598,18 @@ def test_readiness_counts_the_modules_account_pool_as_claim_does(db):
     why = readiness._stage_reasons("toy", stage, bare, set(), True, man)
     assert len(why) == 1 and why[0].startswith("no host-session pool macos-ci assigned to toy on this node")
     assert "oarbank host-session pool set <node> macos-ci" in why[0] and "host_session pool" not in why[0]
+
+
+def test_a_job_that_sizes_itself_keeps_the_pool_its_stage_reserves(db):
+    """jobs.enqueue took an item's resources in place of the stage's: a module that set cpu and mem_gb lost the stage's
+    pools, so its runner got no host session (and no way to name the pool itself: only the stage's is renamed)."""
+    from oarbank.coordinator import effects, modcalls
+    stage = next(s.name for s in modcalls.info("toy").manifest.stages if hostsessions.POOL in s.requires.pools)
+    base = effects.job_resources("toy", stage, None)
+    assert base["pools"] == {POOL: 1}
+    sized = effects.job_resources("toy", stage, {"cpu": 2.0, "mem_gb": 0.5})
+    assert sized == {"cpu": 2.0, "mem_gb": 0.5, "pools": {POOL: 1}}
+    # an item that names pools replaces the stage's, the core pool renamed like the stage's
+    assert effects.job_resources("toy", stage, {"cpu": 1, "mem_gb": 1, "pools": {hostsessions.POOL: 1, "gpu": 1}})["pools"] \
+        == {POOL: 1, "gpu": 1}
+    assert effects.job_resources("toy", stage, {"cpu": 1, "mem_gb": 1, "pools": {}})["pools"] == {}

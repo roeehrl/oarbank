@@ -4,6 +4,18 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## 2.13.2 (2026-12-20)
+
+A fix release for 2.13. Only the coordinator changes; the agent and launcher are rebuilt at the new version.
+
+- **A job that sizes itself keeps the pools its stage reserves.** `jobs.enqueue` took an item's `resources` in place of
+  the stage's, so a module that passed only `cpu` and `mem_gb` lost the stage's pools: the job was granted without them
+  and its runner got no container broker and no host session (it ended at once and was retried). A module could not
+  name a host-session pool itself either, since only the stage's reservation was renamed to the module's account pool.
+  An item's values are now laid over the stage's: the stage's `pools`, `needs_pools` and `network` stay unless the item
+  names its own, and an item's `host_session` is renamed like the stage's. Jobs enqueued before the upgrade keep what
+  they stored: cancel and enqueue them again.
+
 ## 2.13.1 (2026-12-20)
 
 Module SDK: **oarbank-sdk 1.9.0**, unchanged.

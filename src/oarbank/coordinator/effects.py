@@ -47,6 +47,27 @@ def _campaign_settings(db: DB, module: str, cid: str, values, actor: str) -> lis
     return sorted(values)
 
 
+def job_resources(module: str, stage: str | None, item: dict | None) -> dict:
+    """What a job reserves: the manifest's for its stage (none named: the default stage), with the item's own values
+    laid over. An item that sizes a job (cpu, mem_gb) keeps the pools its stage reserves and needs, and its network
+    class: they are the stage's, not the job's to drop, and a runner whose stage reserves a pool gets nothing of it
+    otherwise (no container broker, no host session). An item that names pools itself replaces the stage's; its
+    `host_session` is renamed to the module's account pool like the stage's is. The stage's per-platform sizes apply
+    only where the item gives no size."""
+    from . import hostsessions
+    info = modcalls.info(module)
+    base = info.stage_resources(stage)
+    if not item:
+        return base
+    out = dict(item)
+    for k in ("pools", "needs_pools", "network"):
+        if k not in out and k in base:
+            out[k] = base[k]
+    if "by_platform" in base and "by_platform" not in out and not ({"cpu", "mem_gb"} & set(item)):
+        out["by_platform"] = base["by_platform"]
+    return hostsessions.translate(out, info.manifest)
+
+
 def module_settings(db, module: str) -> dict:
     """The module's own settings as its coordinator side reads them: every key its settings schema declares, at fleet
     scope, the owner's value else its default (docs/design/settings.md, "Module settings")."""
@@ -69,8 +90,7 @@ def enqueue(db: DB, module: str, campaign: dict, jobs: list[dict]) -> dict:
                 spec[k] = j[k]
         datasets = j.get("datasets") or spec.get("datasets") or []
         stage = placement.check_stage(module, j)
-        # what the job reserves: the item's, else the manifest's for its stage (none named: the default stage)
-        resources = j.get("resources") or spec.get("resources") or modcalls.info(module).stage_resources(stage)
+        resources = job_resources(module, stage, j.get("resources") or spec.get("resources"))
         labels = json.dumps(j.get("labels") or {}, sort_keys=True)
         if db.one("SELECT 1 FROM jobs WHERE campaign_id=? AND job_key=? AND labels_json=? AND state!='cancelled'",
                   (campaign["campaign_id"], key, labels)):
