@@ -462,6 +462,8 @@ def cmd_owner(a):
         if a.old_key and signing.public_key_of(Path(a.old_key)) not in pubs:
             sigs.append({"key": signing.public_key_of(Path(a.old_key)), "sig": signing.sign(stmt, Path(a.old_key))})
         res = run_op("owner.set_anchors", None, {"statement": stmt, "signatures": sigs}, **ask, confirm="owner-keys")
+        from . import nodesign
+        nodesign.pin_fleet(files[0], s["fleet_id"])     # node statements of another fleet are refused from now on
         print("keep the backup key offline (another device, or printed); it recovers a lost primary with no node touched")
     else:
         stmt = signing.owner_disable_statement(s["fleet_id"], version)
@@ -1122,11 +1124,14 @@ def cmd_node(a):
         res = run_op("nodes.confirm_identity", a.target, {}, yes=True)
     elif a.action == "sign":
         from .. import signing
-        stmt = (api("GET", "/api/v1/statements")["statements"].get(a.target) or {}).get("statement")
-        if not stmt:
-            sys.exit(f"{a.target} has no statement (it gets one once a folder or an added tool path is set for it)")
-        sig = signing.sign(stmt, Path(a.key) if a.key else signing.DEFAULT_KEY)
-        res = run_op("nodes.sign_statement", a.target, {"statement": stmt, "signature": sig}, a.reason, True)
+        from . import nodesign
+        try:                                     # checked, summarised and confirmed on the owner's side (cli/nodesign.py)
+            res = nodesign.sign_node(a.target, Path(a.key) if a.key else signing.DEFAULT_KEY, api=api, run_op=run_op,
+                                     show=a.show, yes=a.yes, expect_sha256=a.expect_sha256, reason=a.reason)
+        except nodesign.SignRefused as e:
+            sys.exit(f"oarbank node sign {a.target}: {e}")
+        if res is None:
+            return
     elif a.action == "approve":
         res = run_op("nodes.admit", a.target, admission_params(a), a.reason, a.yes, a.confirm)
     elif a.action == "approve-code":
@@ -1939,7 +1944,8 @@ def cmd_folders(a):
 def _pool_line(r: dict) -> str:
     """One pool as `oarbank host-session pool list` shows it: declared next to actual, and its state."""
     d, x = r.get("declared"), r.get("actual")
-    parts = [f"declared {d['slots']}" if d else "not declared", f"actual {x['slots']}" if x else "actual none"]
+    parts = [(f"declared {d['slots']}" + (" (adopt)" if d.get("adopt") else "")) if d else "not declared",
+             f"actual {x['slots']}" if x else "actual none"]
     if x and x.get("quarantined"):
         parts.append(f"{x['quarantined']} quarantined")
     state = r["state"] + (f": {r['error']}" if r.get("error") else "")
@@ -1988,6 +1994,9 @@ def _host_session_pool(a, words):
     res = run_op(f"hostsessions.{op}", target, params, a.reason, a.yes)
     r = res.get("result") or {}
     print(json.dumps(r, indent=1, default=str))
+    if verb == "adopt" and r.get("adopt"):
+        print(f"pool {pool} is declared with adopt: once you sign, root on the node takes over its accounts as they are "
+              f"(at {r.get('slots')} slots only); a later remove deletes them")
     if r.get("pending_signature") and not a.json:       # declared pools exist only in signing mode
         print("pending signature: " + "; ".join(f"oarbank node sign {n}" for n in r["pending_signature"]))
 
@@ -2324,6 +2333,12 @@ def parser() -> argparse.ArgumentParser:
     n.add_argument("--confirm", help="approve --adopt-settings-from: the old node's name, typed")
     n.add_argument("--json", action="store_true", help="show: the node's detail document as JSON")
     n.add_argument("--key", help="sign: the owner's release key (default: the configured one)")
+    n.add_argument("--show", "--dry-run", dest="show", action="store_true",
+                   help="sign: print what the statement grants, what changed since the one you last signed and its sha256; "
+                        "sign nothing")
+    n.add_argument("--expect-sha256", metavar="HEX",
+                   help="sign: sign only a statement with this sha256 (from --show); needed to sign a change to "
+                        "host-session pools without a terminal, where --yes alone is refused")
     n.add_argument("--reason")
     n.add_argument("--yes", action="store_true")
     n.set_defaults(fn=cmd_node)

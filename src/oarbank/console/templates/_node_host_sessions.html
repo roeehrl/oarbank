@@ -34,7 +34,7 @@
       {% elif p.state == 'forbidden' %}<span class="chip bad">forbidden</span> <span>this Mac's policy allows only pools made on the Mac{% if p.error %}: {{ p.error }}{% endif %}</span>
       {% else %}<span class="mut">made on the Mac, managed there</span>{% endif %}</td>
     <td class="actions">
-      {% if can_pools and p.origin == 'local' and 'hostsessions.pool_adopt' in OPS %}{{ m.op_form("hostsessions.pool_adopt", n.node_id, "Manage from here", params={"pool": p.name}, return_to=back) }}{% endif %}
+      {% if can_pools and p.origin == 'local' and not p.declared and 'hostsessions.pool_adopt' in OPS %}{{ m.op_form("hostsessions.pool_adopt", n.node_id, "Manage from here", params={"pool": p.name}, return_to=back) }}{% endif %}
       {% if can_pools and p.origin == 'declared' %}
       <details class="small"><summary>Resize…</summary>
       {% call m.op_form("hostsessions.pool_set", n.node_id, "Review…", cls="pri", inline=False, return_to=back) %}

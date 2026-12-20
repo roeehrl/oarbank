@@ -31,7 +31,8 @@ This design keeps that guarantee and moves the decision to one place.
 **D72, pools are declared in the owner-signed node statement and applied by root.**
 
 - The node statement (`oarbank.node/v1`, `statements.py`) gains a signed field `host_session_pools`:
-  `{"<pool>": {"slots": N, "modules": [..] | null, "home_max_gb": G | null}}`, plus `host_session_release`:
+  `{"<pool>": {"slots": N, "modules": [..] | null, "home_max_gb": G | null[, "adopt": true]}}` (`adopt`: the pool an
+  administrator made on the node is taken over, see "The coordinator"), plus `host_session_release`:
   `{"<pool>": seq}` (a request to clean every quarantined slot of the pool once, identified by a rising number so a
   replayed statement cannot repeat it). A statement without these fields stands for "pools are managed on the node",
   so today's pools keep working and nothing is removed by an upgrade.
@@ -130,25 +131,43 @@ adds no power that key did not have.
 ## The coordinator
 
 - **Storage.** `hostsessions.py` keeps the owner's declarations per node (state `host_session_pools`: `{node_id: {pool:
-  {slots, modules, home_max_gb}}}`) and the release counters (`host_session_release`: `{node_id: {pool: n}}`, kept
+  {slots, modules, home_max_gb[, adopt]}}}`) and the release counters (`host_session_release`: `{node_id: {pool: n}}`, kept
   after a pool goes so a re-made pool never reuses a number). `statements.content` puts `host_session_pools` in the
   node statement once the node has any declaration (`{}` after the last pool is removed: the node removes the pools it
   made) and `host_session_release` once a release was asked; both are optional signed fields (`SIGNED_FIELDS`).
+- **Bounds**, as root checks them (`check_pool_entry`; every refusal names the offending value): pool names
+  `^[a-z][a-z0-9-]{0,31}$`, `slots` a whole number 1–8, module names `[A-Za-z0-9][A-Za-z0-9._+-]*` of at most 64
+  characters, `home_max_gb` above 0 and at most 4096; at most 4 declared pools a node.
 - **Operations** (registry `contracts/operations.py`, handlers `ops.py`; each rebuilds the statement with a rising seq,
   which the owner signs with `oarbank node sign <node>` / `nodes.sign_statement`; the result's `pending_signature`
   lists the nodes whose statement waits):
-  - `hostsessions.pool_set` (T2): target a node or a group (every member; statements stay per node), params `pool`
-    (the manifest's pool-name rule, `^[a-z][a-z0-9-]{0,31}$`), `slots` (1–8), `modules` (list or null: any assigned
-    module), `home_max_gb` (number or null: the node's default). At most 4 declared pools a node. A pool made on the
-    node with another slot count is refused (`pool_is_local`: adopt it first); one with the same count is adopted by
-    the node.
+  - `hostsessions.pool_set` (T2): target a node or a group (every member; statements stay per node), params `pool`,
+    `slots`, `modules` (list or null: any assigned module), `home_max_gb` (number or null: the node's default). A
+    name the node reports as a pool made there (`origin: "local"`) is always refused (`pool_is_local`, naming `oarbank
+    host-session pool adopt`): a declaration never takes over an administrator's accounts silently. A pool adopted
+    before keeps its `adopt` flag when resized or changed.
   - `hostsessions.pool_remove` (T2): node or group, param `pool`; refused (`unknown_pool`) where nothing declares it.
-    The preview names leased slots (their jobs are killed and requeued).
+    On a group it removes the pool from the members that declare it (the result's `not_declared` names the others).
+    The preview names leased slots (their jobs are killed and requeued) and adopted pools (the accounts an
+    administrator made are deleted too).
   - `hostsessions.pool_adopt` (T2): node, param `pool`; a pool the node reports with `origin: "local"` becomes declared
-    with its current slots, modules and home limit (`pool_not_local` for a declared one, `unknown_pool` for none).
+    with its current slots, modules and home limit and `"adopt": true` in its entry. The flag stays in the entry for
+    the life of the declaration: root adopts a local pool only with it and an equal slot count, and ignores it on a
+    pool it already manages. Refused: `pool_not_local` (the node reports it declared, or it is adopted already and
+    waits for the signature), `unknown_pool` (the node reports none), and the bound the node's pool breaks (`bad_slots`,
+    `bad_modules`, `bad_home_max_gb`, `bad_pool_name`, naming the node's value: change it on the node first).
   - `hostsessions.release_quarantine` (T1): node, param `pool` (reported or declared); bumps that pool's number.
   - Every one refuses `HOST_SESSION_POOLS_UNSIGNED` in a fleet without owner signing and
     `HOST_SESSION_POOLS_FORBIDDEN` on a node that keeps pools local.
+  - **Group targets** change every member or none: each member is checked before anything is declared, and a refusal
+    names every member that refused and why (`nothing declared on any member: 1 of 3 refused: mini2: ...`).
+- **Signing.** `oarbank node sign <node>` checks the statement on the owner's machine (type, node id, fleet, a seq
+  above the last one signed there, no unknown field), prints what it grants and what changed since the statement last
+  signed for the node, with pools and releases spelled out, and its sha256, and keeps a local record beside the key
+  (docs/release-signing.md, "Signing node statements"). A change to `host_session_pools` or `host_session_release` is
+  never signed by `--yes` alone: a terminal answers, or `--expect-sha256 <hex>`; `--show` signs nothing. A pool is
+  `applied` only once `statements.sign` verified the owner's signature on the statement that declares it and the
+  node's root job reported that seq.
 - **Setting** `host_session_pools` (Network section, advanced): `declared` (default) or `local`, wire `policy`, managed
   and tighten-only towards `local`, so a machine's managed policy (MDM profile, ADMX) can keep its pools local.
 - **States.** The agent reports `host_session.pools[].origin` (`local` | `declared`; missing: local) and, once the root
@@ -164,8 +183,9 @@ adds no power that key did not have.
   `hostsessions.node_doc`.
 - **CLI.** `oarbank host-session pool set <node|group> <pool> --slots N [--modules m1,m2] [--home-max-gb G]`,
   `pool remove <node|group> <pool>`, `pool adopt <node> <pool>`, `pool release <node> <pool>`, `pool list [<node>]`
-  (`declared 2, actual 1` and the state per pool; `--json` for the document). `--reason`, `--yes`, `--json` as
-  elsewhere; T2 previews and asks.
+  (`declared 2, actual 1` and the state per pool, `declared 2 (adopt)` for an adopted one; `--json` for the
+  document). `--reason`, `--yes`, `--json` as elsewhere; T2 previews and asks. Then `oarbank node sign <node>
+  [--show] [--yes] [--expect-sha256 <hex>]`.
 - **Explain.** When a job needs `host_session:<pool>` on a node that lacks the pool and the owner declared it, placement
   says why instead of `HOST_SESSION_POOL_MISSING`: `HOST_SESSION_POOL_APPLYING` (pending signature or applying),
   `HOST_SESSION_POOL_FAILED` (with the error), `HOST_SESSION_POOLS_FORBIDDEN` or `HOST_SESSION_POOLS_UNSIGNED`.
@@ -193,8 +213,9 @@ Linux or Windows reconciler comes with host sessions on those platforms.
 ## Rollout
 
 1. 2.13 agents and coordinator; nothing changes until an owner declares a pool.
-2. Existing pools (gurus-mm's `oarbank-ci`) stay `local`. Adopting one (`pool adopt <node> <pool>`, T2, signed) marks
-   it declared with its current size, so the coordinator manages it from then on.
+2. Existing pools stay `local`. Adopting one (`pool adopt <node> <pool>`, T2, signed) declares it with its current
+   size and `adopt: true`, so the coordinator manages it from then on; declaring a pool of that name with `pool set`
+   is refused.
 
 ## Out of scope
 
