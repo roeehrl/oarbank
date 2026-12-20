@@ -353,6 +353,22 @@ impl MacOs {
     }
 
     /// One of the launcher's own jobs at the account's uid (sweep, wipe, probe): its exit code and stderr.
+    /// The account's per-user temporary and cache directories, as it reports them, kept only when each is what the
+    /// system makes: resolved, under /private/var/folders, a directory of the account's own. What a process of the
+    /// account prints is not trusted further than that.
+    fn user_dirs(&self, slot: &Slot) -> Vec<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::process::CommandExt;
+        let Ok(o) = Command::new(&self.exe).args(["host-session-dirs", "--as", &slot.uid.to_string()]).env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").env("HOME", &slot.home)
+            .uid(slot.uid).gid(slot.gid).current_dir("/").stdin(Stdio::null()).output() else { return vec![] };
+        String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| {
+            let p = std::fs::canonicalize(l.trim()).ok()?;
+            let m = std::fs::symlink_metadata(&p).ok()?;
+            (p.starts_with("/private/var/folders") && m.is_dir() && m.uid() == slot.uid).then_some(p)
+        }).collect()
+    }
+
     fn as_account(&self, slot: &Slot, args: &[&str]) -> Result<(i32, String), String> {
         use std::os::unix::process::CommandExt;
         let o = Command::new(&self.exe).args(args).args(["--as", &slot.uid.to_string()]).env_clear()
@@ -475,11 +491,21 @@ impl HostOs for MacOs {
     fn wipe(&self, slot: &Slot) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         let home = slot.home.display().to_string();
-        let r = match self.as_account(slot, &["host-session-wipe", "--home", &home, "--shared", "yes"]) {
+        let mut r = match self.as_account(slot, &["host-session-wipe", "--home", &home, "--shared", "yes"]) {
             Ok((0, _)) => Ok(()),
             Ok((_, e)) => Err(e),
             Err(e) => Err(e),
         };
+        if r.is_err() {
+            // what the account could not remove itself (per-user daemons' protected directories, a keychain): root's
+            // pass over the home and the account's temporary and cache directories. Every process of the account is
+            // dead by now (clean), so nothing races it.
+            let mut left = vec![];
+            for d in std::iter::once(slot.home.clone()).chain(self.user_dirs(slot)) {
+                left.extend(super::exec::root_empty(&d));
+            }
+            r = if left.is_empty() { Ok(()) } else { Err(format!("wipe: left {}", left.join("; "))) };
+        }
         std::fs::create_dir_all(&slot.home).map_err(|e| format!("{home}: {e}"))?;
         std::os::unix::fs::chown(&slot.home, Some(slot.uid), Some(slot.gid)).map_err(|e| format!("{home}: {e}"))?;
         std::fs::set_permissions(&slot.home, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("{home}: {e}"))?;

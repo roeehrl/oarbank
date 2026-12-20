@@ -180,6 +180,62 @@ pub fn darwin_user_dirs() -> Vec<PathBuf> {
     vec![]
 }
 
+/// `host-session-dirs --as <uid>`: at the account's uid, print its per-user temporary and cache directories, one a
+/// line (only the account can ask the system for them). Root checks each before it touches it (os.rs wipe).
+pub fn dirs_main(rest: &[String]) -> Result<i32> {
+    if let Err(e) = as_account(rest) {
+        eprintln!("host-session-dirs: {e}");
+        return Ok(2);
+    }
+    for d in darwin_user_dirs() {
+        println!("{}", d.display());
+    }
+    Ok(0)
+}
+
+/// macOS file flags of a directory the system protects (`restricted`, `sunlnk`): nobody, root included, removes it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const PROTECTED_FLAGS: u32 = 0x0008_0000 | 0x0010_0000;
+
+/// Whether what stayed after root's pass is nothing of the account's: a directory, empty now, that the system
+/// protects (per-user daemons make them: `$TMPDIR/com.apple.trustd` on the first TLS connection). It holds nothing
+/// and the next session cannot be handed anything through it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn stays_harmlessly(is_dir: bool, empty: bool, flags: u32) -> bool {
+    is_dir && empty && flags & PROTECTED_FLAGS != 0
+}
+
+/// Root's pass over `dir` after the account's own wipe left something (macOS): remove every entry; where a directory
+/// will not go, empty it and let it stay only if `stays_harmlessly`. Never through a symlink (remove_dir_all does not
+/// follow them). What still stayed, named.
+#[cfg(target_os = "macos")]
+pub fn root_empty(dir: &Path) -> Vec<String> {
+    use std::os::macos::fs::MetadataExt;
+    let mut left = vec![];
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+        let r = if m.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        let Err(err) = r else { continue };
+        if err.kind() == std::io::ErrorKind::NotFound {
+            continue;
+        }
+        if m.is_dir() {
+            let inner = root_empty(&p);
+            let empty = inner.is_empty() && std::fs::read_dir(&p).map(|mut d| d.next().is_none()).unwrap_or(false);
+            if stays_harmlessly(true, empty, m.st_flags()) {
+                continue;
+            }
+            if !inner.is_empty() {
+                left.extend(inner);
+                continue;
+            }
+        }
+        left.push(format!("{}: {err}", p.display()));
+    }
+    left
+}
+
 /// The shared world-writable places an account may have left entries in.
 pub const SHARED_DIRS: &[&str] = &["/tmp", "/private/var/tmp", "/Users/Shared"];
 
@@ -269,6 +325,12 @@ mod tests {
         assert_eq!(sweep_main(&s(&["--as", "0"])).unwrap(), 2);
         assert_eq!(wipe_main(&s(&["--as", &(me + 1).to_string(), "--home", "/nonexistent"])).unwrap(), 2);
         assert_eq!(probe_main(&s(&["--as", &(me + 1).to_string()])).unwrap(), 2);
+        assert_eq!(dirs_main(&s(&["--as", &(me + 1).to_string()])).unwrap(), 2);
+        // what may stay after a wipe: only an empty directory the system protects
+        assert!(stays_harmlessly(true, true, 0x0008_0000) && stays_harmlessly(true, true, 0x0010_0000));
+        assert!(!stays_harmlessly(true, false, 0x0008_0000), "not while it holds anything");
+        assert!(!stays_harmlessly(true, true, 0), "not a directory the account could have removed");
+        assert!(!stays_harmlessly(false, true, 0x0008_0000));
         if me != 0 {
             // the probe says whether it connected: to a listener yes, to a closed port no; no address, no try
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
