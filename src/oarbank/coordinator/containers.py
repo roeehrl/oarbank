@@ -3,13 +3,13 @@
 The owner's `containers` setting decides when a node's agent runs its container runtime (the Colima VM on macOS, the WSL
 containers session on Windows, the host's engine on Linux):
 
-- `always` (the default): from the first release that needs containers on; the agent reports its `containers` pool
-  while the runtime is ready.
-- `on_demand`: stopped until container work waits for the node. While stopped the agent reports the pool it would offer
+- `on_demand` (the default): stopped until container work waits for the node. While stopped the agent reports the pool it would offer
   as *startable* (`container_runtime.startable` in its heartbeat's capacity): placement counts the node as able to run
   the work (readiness, goldens, retries and replicas), claim does not grant it there yet, and the heartbeat reply's
   `containers_wanted` tells the agent to start (`wanted`, below). The agent stops the runtime again after
   `containers_idle_stop_s` without container work or a `containers_wanted` hint, so a stopped VM holds no memory.
+- `always`: from the first release that needs containers on; the agent reports its `containers` pool
+  while the runtime is ready.
 - `off`: never. The node offers no `containers` (or container `gpu`) pool whatever its agent reports, its jobs explain
   CONTAINERS_DISABLED with the fix, and it certifies only its stages that need no containers.
 
@@ -29,10 +29,10 @@ CANDIDATES = 200                         # waiting container jobs looked at per 
 
 
 def mode(node: dict) -> str:
-    """The node's effective `containers` setting, as the coordinator last computed it (always for an unknown value)."""
+    """The node's effective `containers` setting, as the coordinator last computed it (on_demand for an unknown value)."""
     from .settings.apply import flat_values
     m = flat_values(node).get("containers")
-    return m if m in MODES else "always"
+    return m if m in MODES else "on_demand"
 
 
 def runtime(node: dict) -> dict:
@@ -157,7 +157,7 @@ def shown(node: dict) -> bool:
     """Whether the node's container line says anything: the owner set the mode, or its agent reports a runtime a
     release needs."""
     rt = runtime(node)
-    return mode(node) != "always" or bool(rt and rt.get("state") != "absent")
+    return mode(node) != "on_demand" or bool(rt and rt.get("state") != "absent")
 
 
 def line(node: dict) -> str:

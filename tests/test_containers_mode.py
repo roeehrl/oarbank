@@ -58,12 +58,19 @@ STOPPED = {"mode": "on_demand", "state": "stopped", "startable": {"containers": 
            "vm": {"mem_gb": 6.5, "cpus": 6}}
 
 
+def test_a_node_with_no_mode_set_is_on_demand(db):
+    n = node(db)
+    assert containers.mode(fresh(db, n)) == "on_demand"
+    heartbeat(db, n, runtime=STOPPED)
+    assert containers.mode(fresh(db, n)) == "on_demand" and containers.startable(fresh(db, n)) == {"containers": 2}
+
+
 def test_the_settings_are_declared_sent_to_agents_and_off_is_the_strictest(db):
     d = R.REGISTRY["containers"]
-    assert d.default == "always" and d.schema["enum"] == ["always", "on_demand", "off"] and d.wire == "policy"
+    assert d.default == "on_demand" and d.schema["enum"] == ["always", "on_demand", "off"] and d.wire == "policy"
     assert d.managed and d.tighten_dir == "higher" and R.tighter(d, "always", "off") == "off"
     assert R.tighter(d, "on_demand", "always") == "on_demand"
-    assert "on_demand (recommended)" in d.help
+    assert "on_demand (the default)" in d.help
     i = R.REGISTRY["containers_idle_stop_s"]
     assert (i.default, i.schema["minimum"], i.unit, i.section) == (600, 60, "s", "containers")
     assert "containers" in R.NODE_SECTIONS
@@ -156,6 +163,7 @@ def test_one_waiting_job_wakes_one_stopped_runtime_not_every_one(db):
 
 def test_a_running_runtime_with_room_keeps_stopped_ones_stopped(db):
     a, b = node(db, "mini-a"), node(db, "mini-b")
+    set_node(db, a, "containers", "always")
     heartbeat(db, a, pools={"containers": 2}, runtime={"mode": "always", "state": "running", "startable": {}})
     set_node(db, b, "containers", "on_demand")
     heartbeat(db, b, runtime=STOPPED)
@@ -169,6 +177,7 @@ def test_a_running_runtime_with_room_keeps_stopped_ones_stopped(db):
 
 def test_the_node_line_shows_the_mode_and_the_vm_size_configured_and_running(db):
     n = node(db)
+    set_node(db, n, "containers", "always")
     heartbeat(db, n, runtime={"mode": "always", "state": "running", "startable": {},
                               "vm": {"mem_gb": 2.0, "cpus": 6, "actual_mem_gb": 8.0, "actual_cpus": 6}})
     line = containers.line(fresh(db, n))

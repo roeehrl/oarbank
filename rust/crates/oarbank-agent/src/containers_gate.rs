@@ -1,7 +1,7 @@
 //! When the agent runs its container runtime (docs/design/macos-containers.md, "When the runtime runs"): the owner's
-//! `containers` setting, `always` (from the first release that needs containers, as before), `on_demand` (only while
-//! container work is live here or the coordinator says some waits for this node: `containers_wanted` in its heartbeat
-//! reply; stopped again after `containers_idle_stop_s` without either) or `off` (never: the node reports its runtime
+//! `containers` setting, `on_demand` (the default: only while container work is live here or the coordinator says some
+//! waits for this node: `containers_wanted` in its heartbeat reply; stopped again after `containers_idle_stop_s`
+//! without either), `always` (from the first release that needs containers) or `off` (never: the node reports its runtime
 //! `disabled` and offers no container pool). A runtime whose VM size no longer matches the owner's `vm_mem_gb` and
 //! `vm_cpus` is restarted at the new size once no container job is live.
 //!
@@ -14,19 +14,20 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
-    #[default]
     Always,
+    #[default]
     OnDemand,
     Off,
 }
 
 impl Mode {
-    /// The policy's `containers` (always for anything else: the settings table refuses other values).
+    /// The policy's `containers` (on_demand for anything else: the settings table refuses other values).
     pub fn of(policy: &Value) -> Mode {
         match policy["containers"].as_str() {
             Some("on_demand") => Mode::OnDemand,
             Some("off") => Mode::Off,
-            _ => Mode::Always,
+            Some("always") => Mode::Always,
+            _ => Mode::OnDemand,
         }
     }
 
@@ -66,8 +67,8 @@ pub enum Do {
 pub struct Gate {
     pub mode: Mode,
     /// Whether the mode is the owner's: the last run's (its state file), the coordinator's (its first answer) or a
-    /// machine's managed policy. Until then the agent makes no runtime: `always`, the table's default, is only a guess,
-    /// and a node set to `off` or `on_demand` would start its VM at startup.
+    /// machine's managed policy. Until then the agent makes no runtime: `on_demand`, the table's default, is only a guess,
+    /// and a node set to `always` would not start its VM at startup (and one set to `off` must not start it).
     pub known: bool,
     pub idle_stop: Duration,
     /// The coordinator's last `containers_wanted`.
@@ -298,15 +299,16 @@ mod tests {
         let mut fresh = Gate::default();
         fresh.load(&tmp.path().join("none"));
         fresh.configure(&json!({}));
-        assert_eq!((fresh.mode, fresh.idle_stop, fresh.known), (Mode::Always, Duration::from_secs(600), false));
+        assert_eq!((fresh.mode, fresh.idle_stop, fresh.known), (Mode::OnDemand, Duration::from_secs(600), false));
     }
 
     #[test]
     fn the_policy_names_the_mode_and_the_idle_time() {
-        assert_eq!(Mode::of(&json!({})), Mode::Always);
+        assert_eq!(Mode::of(&json!({})), Mode::OnDemand);
+        assert_eq!(Mode::of(&json!({"containers": "always"})), Mode::Always);
         assert_eq!(Mode::of(&json!({"containers": "on_demand"})), Mode::OnDemand);
         assert_eq!(Mode::of(&json!({"containers": "off"})), Mode::Off);
-        assert_eq!(Mode::of(&json!({"containers": "bogus"})), Mode::Always);
+        assert_eq!(Mode::of(&json!({"containers": "bogus"})), Mode::OnDemand);
         assert_eq!(idle_stop(&json!({})), Duration::from_secs(600));
         assert_eq!(idle_stop(&json!({"containers_idle_stop_s": 5})), Duration::from_secs(60), "at least a minute");
     }
