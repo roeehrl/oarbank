@@ -4,6 +4,7 @@ from this machine with host-session pools spelled out, confirmed (`--yes` never 
 does), and recorded beside the key only after the coordinator took the signature."""
 import base64
 import json
+import os
 import stat
 
 import pytest
@@ -77,7 +78,8 @@ def test_a_first_signature_shows_everything_as_new_and_records_it_only_after_the
     pub = signing.public_key_of(key)
     Ed25519PublicKey.from_public_bytes(base64.b64decode(pub)).verify(base64.b64decode(params["signature"]), text.encode())
     p = nodesign.record_path(key)
-    assert p == key.parent / "node-statements.json" and stat.S_IMODE(p.stat().st_mode) == 0o600
+    assert p == key.parent / "node-statements.json"
+    assert os.name == "nt" or stat.S_IMODE(p.stat().st_mode) == 0o600      # Windows has no such mode
     rec = json.loads(p.read_text())
     assert rec["fleet_id"] == FLEET and rec["nodes"][NID]["seq"] == 1 and rec["nodes"][NID]["statement"] == text
 

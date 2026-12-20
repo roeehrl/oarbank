@@ -1256,5 +1256,6 @@ pub fn main(rest: &[String]) -> Result<i32> {
     Ok(if out.failed() { 1 } else { 0 })
 }
 
-#[cfg(test)]
+// the reconciler acts on unix accounts, modes and links: its tests are unix's
+#[cfg(all(test, unix))]
 pub(crate) mod tests;

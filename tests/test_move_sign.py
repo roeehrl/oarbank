@@ -7,6 +7,7 @@ sign a hash the coordinator reports (agent and coordinator builds, module and fl
 import base64
 import hashlib
 import json
+import os
 import stat
 import time
 
@@ -97,7 +98,8 @@ def test_the_summary_says_where_the_fleet_goes_and_the_record_is_written_after_t
     Ed25519PublicKey.from_public_bytes(base64.b64decode(signing.public_key_of(key))).verify(
         base64.b64decode(params["owner_sig"]), c.text.encode())
     p = movesign.record_path(key)
-    assert p == key.parent / "coordinator-moves.json" and stat.S_IMODE(p.stat().st_mode) == 0o600
+    assert p == key.parent / "coordinator-moves.json"
+    assert os.name == "nt" or stat.S_IMODE(p.stat().st_mode) == 0o600      # Windows has no such mode
     last = json.loads(p.read_text())["last"]
     assert (last["move_id"], last["epoch"], last["statement"]) == ("mv_1", 2, c.text)
     assert nodesign.pinned_fleet(key) == FLEET, "the first statement signed here pins the fleet"
