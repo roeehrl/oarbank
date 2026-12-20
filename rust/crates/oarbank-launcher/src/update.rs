@@ -29,8 +29,8 @@ pub const USAGE_RUN: &str = "usage: oarbank-launcher update-run [--agent-home P]
 /// How long a runner started with a pin pending waits for the agent's owner keys: a join the owner approves by hand
 /// can take minutes. It holds nothing up: without a trust no update can come.
 const PIN_WAIT: Duration = Duration::from_secs(15 * 60);
-pub const USAGE_TRUST: &str = "usage: oarbank-launcher update-trust (--from-agent | --unsigned | --keys K1,K2 [--fleet F] [--owner-version N]) \
-                               [--agent-home P] [--state P]";
+pub const USAGE_TRUST: &str = "usage: oarbank-launcher update-trust (--from-agent | --unsigned | --keys K1,K2 [--fleet F] [--owner-version N] \
+                               | --show [--json]) [--agent-home P] [--state P]";
 
 fn flag(opts: &[String], name: &str) -> Option<String> {
     opts.iter().position(|o| o == name).and_then(|i| opts.get(i + 1)).cloned()
@@ -316,6 +316,10 @@ impl Installer for OsInstaller {
     fn point_back(&mut self, previous: &str) -> Result<(), String> {
         self.home.point(previous).map_err(|e| e.to_string())
     }
+
+    fn agent_fleet(&self) -> Option<String> {
+        agent_fleet(&self.home.0)
+    }
 }
 
 /// The runner's spool: the agent's account owns it and could put a link anywhere in it, so on Unix root changes its
@@ -528,6 +532,23 @@ fn agent_trust(agent_home: &Path, how: &str) -> Option<Trust> {
                                              keys, now(), &pinned_by(how)))
 }
 
+/// The fleet the agent's own pin names (`agent.json`'s `coordinator_trust.fleet_id`), printable: for root's messages
+/// only (the pinned trust is never taken from it once pinned). Read as root does any file of the agent's account: no
+/// link followed, never blocking, bounded (Unix).
+pub fn agent_fleet(agent_home: &Path) -> Option<String> {
+    #[cfg(unix)]
+    let raw = crate::host_session::reconcile::read_untrusted(agent_home, &["agent.json"], crate::host_session::reconcile::MAX_REQUEST).ok()??;
+    #[cfg(not(unix))]
+    let raw = std::fs::read(agent_home.join("agent.json")).ok()?;
+    let cfg: Value = serde_json::from_slice(&raw).ok()?;
+    cfg["coordinator_trust"]["fleet_id"].as_str().and_then(fleet::printable_fleet)
+}
+
+/// Whether the agent has pinned owner keys (it has joined a fleet in signing mode).
+pub fn agent_has_keys(agent_home: &Path) -> bool {
+    agent_trust(agent_home, "").is_some()
+}
+
 /// Pin the owner keys the agent pinned, unless a trust is pinned already; a pin, or one found, settles a pending pin.
 pub fn pin_from_agent(agent_home: &Path, state: &Path, how: &str) -> Result<FromAgent> {
     let r = if let Some(t) = Spool::new(agent_home, state).read_trust() {
@@ -562,6 +583,74 @@ pub fn arm(agent_home: &Path, state: &Path, how: &str) -> Result<()> {
 
 pub fn pending(state: &Path) -> bool {
     state.join(PENDING).is_file()
+}
+
+/// Forget root's update trust (`oarbank-node leave` at system scope, as root, once the node's identity is gone): the
+/// trust, a pending pin and the marker the agent reads, in that order, so a failure halfway never leaves the old trust
+/// in place behind a missing marker. The next administrator's join or install then pins the new fleet's keys as a first
+/// pin. The journal and the kept packages stay: a release's seq is the vendor's, not a fleet's, and the kept package
+/// is what a rollback reinstalls. The trust that was pinned, if any.
+pub fn forget(state: &Path) -> Result<Option<Trust>> {
+    let spool = Spool::new(Path::new("."), state);
+    let was = spool.read_trust();
+    for p in [spool.trust(), state.join(PENDING), state.join("available")] {
+        match std::fs::remove_file(&p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).with_context(|| format!("removing {}", p.display())),
+            _ => {}
+        }
+    }
+    Ok(was)
+}
+
+/// What `update-trust --show` and `oarbank-node doctor` report: the trust root pinned (or none), a pending pin, the
+/// fleet the agent's own pin names, and their mismatch with the repair. Reading the trust needs root (it is 0600).
+pub fn trust_report(agent_home: &Path, state: &Path) -> Result<Value> {
+    let spool = Spool::new(agent_home, state);
+    let trust: Option<Trust> = match std::fs::read(spool.trust()) {
+        Ok(b) => Some(serde_json::from_slice(&b).with_context(|| format!("{} is unreadable", spool.trust().display()))?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            bail!("{} is root's: run it as root (sudo), or as an administrator on Windows", spool.trust().display())
+        }
+        Err(e) => return Err(e).with_context(|| spool.trust().display().to_string()),
+    };
+    let agent = agent_fleet(agent_home);
+    let mut r = json!({"pinned": trust.is_some(), "pending": pending(state), "agent_fleet": agent, "trust": state.join("trust.json")});
+    if let Some(t) = &trust {
+        r["mode"] = json!(if t.mode == fleet::Mode::Signed { "signed" } else { "unsigned" });
+        r["fleet_id"] = json!(t.fleet_id.as_deref().and_then(fleet::printable_fleet));
+        r["owner_version"] = json!(t.owner_version);
+        r["owner_keys"] = json!(t.owner_keys.iter().map(|k| fingerprint(k)).collect::<Vec<_>>());
+        r["pinned_at"] = json!(t.pinned_at);
+        r["pinned_by"] = json!(t.pinned_by);
+        if t.mode == fleet::Mode::Signed {
+            r["mismatch"] = json!(fleet::fleet_mismatch(t.fleet_id.as_deref(), agent.as_deref(), "this node's agent belongs to"));
+        }
+    }
+    Ok(r)
+}
+
+/// The report as lines for a person.
+pub fn describe_trust(r: &Value) -> Vec<String> {
+    let fleet = |k: &str| r[k].as_str().map(|f| format!("fleet {f}")).unwrap_or_else(|| "no fleet id".into());
+    let mut out = vec![];
+    match r["mode"].as_str() {
+        None => out.push(format!("update trust: none pinned{}", if r["pending"] == true { " (a pin is pending: the update runner pins \
+                                                                                         the agent's owner keys once it has them)" } else { "" })),
+        Some("unsigned") => out.push("update trust: unsigned (any release the coordinator offers installs here)".into()),
+        Some(_) => {
+            out.push(format!("update trust: owner key set version {} of {}", r["owner_version"], fleet("fleet_id")));
+            out.push(format!("  pinned by {}", r["pinned_by"].as_str().unwrap_or("?")));
+            for k in r["owner_keys"].as_array().into_iter().flatten() {
+                out.push(format!("  {}", k.as_str().unwrap_or("")));
+            }
+        }
+    }
+    out.push(format!("agent: {}", if r["agent_fleet"].is_string() { fleet("agent_fleet") } else { "no fleet pinned (not joined yet)".into() }));
+    if let Some(m) = r["mismatch"].as_str() {
+        out.push(format!("MISMATCH: {m}"));
+    }
+    out
 }
 
 /// A pending pin, settled: the agent's owner keys pinned as soon as it has them, polled for up to `wait`. Nothing
@@ -605,15 +694,34 @@ const RUNNER: &str = "dev.codonic.oarbank.agent.update";
 /// `update-trust`: pin the owner keys the runner verifies releases against (first pin from the agent's own TOFU pin,
 /// at an administrator's install or join), explicit keys, or `unsigned` (test fleets; an administrator's explicit
 /// choice). `--from-agent` before the agent has owner keys leaves the pin pending: the runner makes it once it has.
-pub fn update_trust(opts: &[String]) -> Result<()> {
+pub fn update_trust(opts: &[String]) -> Result<i32> {
     let agent_home = flag(opts, "--agent-home").map(PathBuf::from).unwrap_or_else(default_agent_home);
     let state = flag(opts, "--state").map(PathBuf::from).unwrap_or_else(default_state);
+    // what is pinned, beside the fleet the agent belongs to: 1 when they differ
+    if has(opts, "--show") {
+        let r = trust_report(&agent_home, &state)?;
+        if has(opts, "--json") {
+            println!("{}", serde_json::to_string_pretty(&r)?);
+        } else {
+            for l in describe_trust(&r) {
+                println!("{l}");
+            }
+        }
+        return Ok(if r["mismatch"].is_string() { 1 } else { 0 });
+    }
     let t = if has(opts, "--from-agent") {
         match pin_from_agent(&agent_home, &state, "update-trust --from-agent")? {
             FromAgent::Already(t) => {
                 println!("update trust already pinned ({}, {} keys); unchanged, its marker readable to the agent", t.pinned_by,
                          t.owner_keys.len());
-                return Ok(());
+                // pinned to another fleet than the agent's now: said, never re-pinned from the agent's file
+                if let Some(m) = fleet::fleet_mismatch(t.fleet_id.as_deref(), agent_fleet(&agent_home).as_deref(), "this node's agent belongs to") {
+                    if t.mode == fleet::Mode::Signed {
+                        eprintln!("MISMATCH: {m}");
+                        return Ok(1);
+                    }
+                }
+                return Ok(0);
             }
             FromAgent::Pinned(t) => t,
             FromAgent::NotYet => {
@@ -653,7 +761,7 @@ pub fn update_trust(opts: &[String]) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 /// Windows: the elevated helper (LocalSystem) settles a pending pin, and watches the agent's spool and starts the runner
@@ -932,6 +1040,82 @@ mod tests {
         std::fs::remove_file(state.join("available")).unwrap();
         assert_eq!(update_run(&opts(&["--prefix", &tmp.path().join("prefix").display().to_string(), "--once"])).unwrap(), 0);
         repaired("update-run");
+    }
+
+    /// A machine moved from fleet A to fleet B: `forget` (what `oarbank-node leave` runs as root) clears the trust, a
+    /// pending pin and the marker, and the next `--from-agent` pins fleet B as a first pin. Without it, the trust stays
+    /// A's whatever the agent's file says, and `--show` and `--from-agent` say so (exit 1); the journal is kept.
+    #[test]
+    fn forgetting_the_trust_lets_the_next_fleet_pin_and_a_mismatch_is_shown() {
+        let tmp = tempfile::Builder::new().prefix("oarbank-launcher-forget-").tempdir().unwrap();
+        let (home, state) = (tmp.path().join("agent"), tmp.path().join("update"));
+        std::fs::create_dir_all(&home).unwrap();
+        let args = |a: &[&str]| -> Vec<String> {
+            a.iter().map(|s| s.to_string()).chain(["--agent-home".into(), home.display().to_string(), "--state".into(), state.display().to_string()]).collect()
+        };
+        let (ka, kb) = ("O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik=", "A".repeat(43) + "=");
+        let joined = |k: &str, f: &str| std::fs::write(home.join("agent.json"), json!({"coordinator_trust": {"owner_keys": [k], "owner_version": 1,
+                                                                                         "fleet_id": f}}).to_string()).unwrap();
+        // nothing pinned yet: forgetting is a no-op, and --show says none
+        assert_eq!(forget(&state).unwrap(), None);
+        let r = trust_report(&home, &state).unwrap();
+        assert_eq!((r["pinned"].as_bool(), r["mismatch"].as_str()), (Some(false), None));
+        assert_eq!(update_trust(&args(&["--show"])).unwrap(), 0);
+        joined(ka, "fleet_a");
+        assert_eq!(update_trust(&args(&["--from-agent"])).unwrap(), 0);
+        std::fs::write(state.join("journal.json"), json!({"format": 1, "committed_seq": 21300, "committed_release": "2.13.0", "current": null,
+                                                          "previous": null, "active": null}).to_string()).unwrap();
+        assert_eq!(update_trust(&args(&["--show"])).unwrap(), 0, "the agent's fleet is the trust's");
+        // re-pointed at fleet B without leaving: the trust stays A's, and every way to look at it says so
+        joined(&kb, "fleet_b");
+        assert_eq!(update_trust(&args(&["--from-agent"])).unwrap(), 1, "already pinned, to another fleet");
+        assert_eq!(Spool::new(&home, &state).read_trust().unwrap().fleet_id.as_deref(), Some("fleet_a"), "never re-pinned from the agent");
+        let r = trust_report(&home, &state).unwrap();
+        assert_eq!((r["fleet_id"].as_str(), r["agent_fleet"].as_str()), (Some("fleet_a"), Some("fleet_b")));
+        let m = r["mismatch"].as_str().unwrap();
+        assert!(m.starts_with("the update trust is pinned to fleet fleet_a, but this node's agent belongs to fleet fleet_b") && m.contains("--fleet fleet_b"), "{m}");
+        let lines = describe_trust(&r);
+        assert_eq!(lines[0], "update trust: owner key set version 1 of fleet fleet_a");
+        assert!(lines.contains(&"agent: fleet fleet_b".to_string()) && lines.last().unwrap().starts_with("MISMATCH: "), "{lines:?}");
+        assert_eq!(update_trust(&args(&["--show"])).unwrap(), 1);
+        assert_eq!(update_trust(&args(&["--show", "--json"])).unwrap(), 1);
+        // the administrator leaves: trust, pending pin and marker go; the journal stays (a seq is the vendor's)
+        arm(&home, &state, "test").unwrap();
+        std::fs::write(state.join(PENDING), "{}").unwrap();
+        let was = forget(&state).unwrap().unwrap();
+        assert_eq!(was.fleet_id.as_deref(), Some("fleet_a"));
+        assert!(!state.join("trust.json").exists() && !state.join("available").exists() && !pending(&state));
+        assert!(state.join("journal.json").exists());
+        assert_eq!(forget(&state).unwrap(), None, "again: nothing left to forget");
+        // ... and joins fleet B: its keys are a first pin
+        assert!(matches!(pin_from_agent(&home, &state, "test").unwrap(), FromAgent::Pinned(t) if t.fleet_id.as_deref() == Some("fleet_b")
+                                                                                              && t.owner_keys == vec![kb.clone()]));
+        assert_eq!(update_trust(&args(&["--show"])).unwrap(), 0);
+        let marker: Value = serde_json::from_slice(&std::fs::read(state.join("available")).unwrap()).unwrap();
+        assert_eq!(marker["fleet_id"].as_str(), Some("fleet_b"));
+        // an unsigned trust has nothing to mismatch
+        update_trust(&args(&["--unsigned"])).unwrap();
+        joined(ka, "fleet_a");
+        assert_eq!(update_trust(&args(&["--show"])).unwrap(), 0);
+        // a fleet id the agent's file holds that is not a plain id is never printed
+        std::fs::write(home.join("agent.json"), json!({"coordinator_trust": {"fleet_id": "f\u{1b}[2J"}}).to_string()).unwrap();
+        assert_eq!(agent_fleet(&home), None);
+    }
+
+    /// A trust only root may read: `--show` says to run it as root instead of reporting none.
+    #[cfg(unix)]
+    #[test]
+    fn show_says_when_the_trust_is_roots() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root reads anything
+        }
+        let tmp = tempfile::Builder::new().prefix("oarbank-launcher-show-").tempdir().unwrap();
+        let (home, state) = (tmp.path().join("agent"), tmp.path().join("update"));
+        pin(&state, &Trust::unsigned(0.0, "test")).unwrap();
+        std::fs::set_permissions(state.join("trust.json"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let e = format!("{:#}", trust_report(&home, &state).unwrap_err());
+        assert!(e.contains("run it as root"), "{e}");
     }
 
     /// The runner started with a pin pending (setup started it as the node joined) pins the agent's keys, then runs.

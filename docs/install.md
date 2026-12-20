@@ -41,7 +41,7 @@ x86_64 package builds on Apple silicon with the `x86_64-apple-darwin` Rust targe
 ## 1. The coordinator
 
 Download the native coordinator installer for your computer from the
-[2.13.0 release](https://github.com/roeehrl/oarbank/releases/tag/v2.13.0) and verify it against its `SHA256SUMS` file.
+[2.13.1 release](https://github.com/roeehrl/oarbank/releases/tag/v2.13.1) and verify it against its `SHA256SUMS` file.
 On macOS, double-click the `.pkg` and follow Installer, then open **Oarbank Coordinator** in Applications.
 On Linux, install the `.deb` or `.rpm` with your package manager, then launch **Oarbank Coordinator** from the
 application menu or run `oarbank-coordinator`. On Windows, run the `.msi`, then open **Oarbank Coordinator** from Start.
@@ -507,8 +507,9 @@ home, with its keys in their login Keychain (macOS). Installing the 2.9 package 
 
 ## Removing
 
-- A node: `sudo oarbank-node leave` forgets its coordinator (the node's key, certificate, caches and logs go); retire
-  the node on the Fleet page. To remove the programs too: `sudo /Library/Oarbank/bin/oarbank-uninstall --purge` on
+- A node: `sudo oarbank-node leave` forgets its coordinator (the node's key, certificate, caches and logs go, and so
+  does root's update trust, so a join to another coordinator pins that fleet's owner keys); retire the node on the
+  Fleet page. To remove the programs too: `sudo /Library/Oarbank/bin/oarbank-uninstall --purge` on
   macOS (also **Oarbank Node.app**), your package manager on Linux (`apt remove` keeps `/var/lib/oarbank`, `apt purge`
   deletes it), Installed apps on Windows.
 - The coordinator: `sudo bash "/Applications/Oarbank Coordinator.app/Contents/Resources/coordinator/install-oarbankd.sh"
@@ -554,7 +555,7 @@ krunkit is installed; their VM starts with the first GPU job.
 ## Linux nodes
 
 Built for x86-64 and arm64; the sandbox needs Linux 6.2 or later (6.12 for every capability: see the SDK's
-spec/sandbox/backends/linux.md), and `systemd`. The published 2.13.0 Linux binaries require glibc 2.39 or newer; they are built and checked on Ubuntu 24.04.
+spec/sandbox/backends/linux.md), and `systemd`. The published 2.13.1 Linux binaries require glibc 2.39 or newer; they are built and checked on Ubuntu 24.04.
 
 ```bash
 scripts/package-linux.sh                     # on a Linux machine with nFPM: dist/*.deb, *.rpm and a tarball

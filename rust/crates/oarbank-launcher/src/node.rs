@@ -365,7 +365,10 @@ fn join_inner(explicit_home: Option<&Path>, o: &Opts, out: &mut Out) -> Result<V
     // the offline checks and the network checks, before anything is written
     let detail = run_check(code.as_deref(), coordinator.as_deref(), out)?;
     if let Some(cur) = &current {
-        leave_scope(explicit_home, &scope).map_err(|e| fail("E_LOCAL", format!("leaving {cur}: {e:#}"), 1))?;
+        // root's update trust goes with the old fleet (leave_scope), so the join below pins the new fleet's keys
+        for l in leave_scope(explicit_home, &scope).map_err(|e| fail("E_LOCAL", format!("leaving {cur}: {e:#}"), 1))? {
+            out.state(&json!({"state": "left", "detail": l}), &format!("  ...   left      {l}"));
+        }
     }
     // device code: the person compares the fingerprint with the console before anything is sent
     if code.is_none() && std::io::stdin().is_terminal() && !o.has("--no-input") && !o.has("--json") {
@@ -432,6 +435,16 @@ fn pin_update_trust(home: &Path, wait: Duration) -> (&'static str, String) {
     loop {
         match update::pin_from_agent(home, &state, "oarbank-node join") {
             Ok(FromAgent::Pinned(t) | FromAgent::Already(t)) if t.mode == oarbank_core::fleet::Mode::Signed => {
+                // a trust pinned before (never replaced from the agent's file): the fleet it names, against the one the
+                // agent joined, once the agent has its owner keys
+                let agent = update::agent_fleet(home);
+                if agent.is_none() && !update::agent_has_keys(home) && started.elapsed() < wait {
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                if let Some(m) = oarbank_core::fleet::fleet_mismatch(t.fleet_id.as_deref(), agent.as_deref(), "this node's agent belongs to") {
+                    return ("mismatch", format!("Update trust: {m}"));
+                }
                 return ("pinned", format!("Update trust: owner key set version {}{}; fleet updates can install here.", t.owner_version,
                                           t.fleet_id.as_deref().map(|f| format!(" of {f}")).unwrap_or_default()));
             }
@@ -599,14 +612,19 @@ fn leave(explicit_home: Option<&Path>) -> Result<Value, Fail> {
     if scope == "system" && !setup::privileged() {
         return Err(fail("E_PRIVILEGE", "Leaving needs root (sudo) or an administrator.", 8));
     }
-    leave_scope(explicit_home, &scope).map_err(|e| fail("E_LOCAL", format!("{e:#}"), 1))?;
-    Ok(json!({"message": "This machine left its fleet. Join again with: sudo oarbank-node join"}))
+    let lines = leave_scope(explicit_home, &scope).map_err(|e| fail("E_LOCAL", format!("{e:#}"), 1))?;
+    let mut m = "This machine left its fleet. Join again with: sudo oarbank-node join".to_string();
+    for l in lines {
+        m = format!("{m}\n{l}");
+    }
+    Ok(json!({"message": m}))
 }
 
-fn leave_scope(explicit_home: Option<&Path>, scope: &str) -> Result<()> {
+/// Leave the scope's fleet. The lines to tell the person (root's update trust cleared, or why not).
+fn leave_scope(explicit_home: Option<&Path>, scope: &str) -> Result<Vec<String>> {
     let home = setup::scope_home(scope, explicit_home)?;
     let status = setup::status_file(&home);
-    let _ = setup::remove(explicit_home, &["remove".into(), "--scope".into(), scope.into(), "--purge".into()]);
+    let removed = setup::remove(explicit_home, &["remove".into(), "--scope".into(), scope.into(), "--purge".into()]);
     // root's host-session pools job (D72) pinned the node id it applies statements for: the node is leaving, so the
     // next join's id is pinned afresh (root only: the pin is in root's own journal)
     if cfg!(target_os = "macos") && scope == "system" && setup::privileged() {
@@ -617,6 +635,9 @@ fn leave_scope(explicit_home: Option<&Path>, scope: &str) -> Result<()> {
             Err(e) => eprintln!("host-session pools: the pinned node id could not be cleared ({e:#}): sudo oarbank-node host-session-pool repin"),
         }
     }
+    // root's update trust (D57) names the fleet being left: cleared, so the next administrator's join or install pins
+    // the new fleet's owner keys as a first pin (root only, at system scope: a personal node never owns it)
+    let lines: Vec<String> = forget_update_trust(&home, scope, setup::privileged(), removed.map_err(|e| format!("{e:#}"))).into_iter().collect();
     if let Some(d) = status.parent() {
         let _ = std::fs::remove_file(d.join("joined"));
     }
@@ -624,7 +645,30 @@ fn leave_scope(explicit_home: Option<&Path>, scope: &str) -> Result<()> {
     if !cfg!(target_os = "macos") {
         setup::setup_with(explicit_home, &SetupOpts { scope: scope.into(), ..Default::default() })?;
     }
-    Ok(())
+    Ok(lines)
+}
+
+/// Root's update trust when a node leaves (docs/design/fleet-updates.md, "Trust"): cleared at system scope by root,
+/// only once the node's service and identity are gone (`removed`): a leave that failed before that keeps the node's
+/// trust with the node, as it was. The line for the person, if any.
+fn forget_update_trust(home: &Path, scope: &str, root: bool, removed: Result<(), String>) -> Option<String> {
+    if scope != "system" || !root {
+        return None;
+    }
+    if let Err(e) = removed {
+        return Some(format!("Update trust: kept, because the node could not be removed ({e}); run sudo oarbank-node leave again"));
+    }
+    match crate::update::forget(&home.parent().unwrap_or(home).join("update")) {
+        Ok(Some(t)) => Some(format!("Update trust: cleared ({}); the next join pins the new fleet's owner keys.",
+                                    match (t.mode, t.fleet_id.as_deref().and_then(oarbank_core::fleet::printable_fleet)) {
+                                        (oarbank_core::fleet::Mode::Unsigned, _) => "it was unsigned".to_string(),
+                                        (_, Some(f)) => format!("it was pinned to fleet {f}"),
+                                        (_, None) => "it was pinned with no fleet id".to_string(),
+                                    })),
+        Ok(None) => None,
+        Err(e) => Some(format!("Update trust: could not be cleared ({e:#}): the old fleet's owner keys stay pinned and the next \
+                                join does not replace them. Re-pin: {}", oarbank_core::fleet::repin_remedy(None))),
+    }
 }
 
 /// A system install's session helpers, as its agent last wrote them in the status document: whether they are served,
@@ -667,6 +711,20 @@ pub fn host_session_row(st: &Value) -> Option<Value> {
     Some(json!({"row": "host_session", "ok": ok, "detail": format!("running: {}{off}", if parts.is_empty() { "no pools".into() } else { parts.join("; ") })}))
 }
 
+/// The doctor's `update` row at system scope: root's update trust beside the fleet the agent belongs to, failing when
+/// they differ (the machine moved coordinators without leaving). None when the trust cannot be read (not root).
+fn update_trust_row(home: &Path) -> Option<Value> {
+    let r = crate::update::trust_report(home, &home.parent().unwrap_or(home).join("update")).ok()?;
+    Some(match r["mismatch"].as_str() {
+        Some(m) => json!({"row": "update", "ok": false, "detail": m}),
+        None => {
+            let lines = crate::update::describe_trust(&r);
+            let agent = lines.iter().find(|l| l.starts_with("agent: ")).cloned().unwrap_or_default();
+            json!({"row": "update", "ok": true, "detail": format!("{}; {agent}", lines[0])})
+        }
+    })
+}
+
 fn doctor(explicit_home: Option<&Path>, o: &Opts) -> Result<i32> {
     let mut report = json!({});
     let mut ok = true;
@@ -696,6 +754,13 @@ fn doctor(explicit_home: Option<&Path>, o: &Opts) -> Result<i32> {
             report["checks"] = json!(rows);
         }
         if let Some(row) = host_session_row(&st) {
+            ok &= row["ok"] == true;
+            match report["checks"].as_array_mut() {
+                Some(rows) => rows.push(row),
+                None => report["checks"] = json!([row]),
+            }
+        }
+        if let Some(row) = (scope == "system").then(|| update_trust_row(&home)).flatten() {
             ok &= row["ok"] == true;
             match report["checks"].as_array_mut() {
                 Some(rows) => rows.push(row),
@@ -864,5 +929,82 @@ mod tests {
         let up = super::helpers_row(&json!({"session_helpers": {"at": "/x/run/session.sock", "serving": true}})).unwrap();
         assert_eq!(up["ok"], true);
         assert!(up["detail"].as_str().unwrap().ends_with("/x/run/session.sock"));
+    }
+}
+
+#[cfg(test)]
+mod leave_tests {
+    use super::forget_update_trust;
+    use crate::update;
+    use oarbank_core::fleet::{Spool, Trust};
+
+    /// `leave` at system scope as root clears root's update trust once the node is removed; a removal that failed keeps
+    /// it with the node, and a personal node (or one not run as root) never touches it.
+    #[test]
+    fn leave_clears_roots_update_trust_only_at_system_scope_as_root_after_the_node_is_removed() {
+        let tmp = tempfile::Builder::new().prefix("oarbank-node-leave-").tempdir().unwrap();
+        let (home, state) = (tmp.path().join("agent"), tmp.path().join("update"));
+        let k = "O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik=".to_string();
+        let pinned = || Spool::new(&home, &state).read_trust().and_then(|t| t.fleet_id);
+        update::pin(&state, &Trust::signed(Some("fleet_a".into()), 1, vec![k.clone()], 0.0, "test")).unwrap();
+        // a personal node, and a system node's leave run without root: nothing said, nothing cleared
+        assert_eq!(forget_update_trust(&home, "personal", true, Ok(())), None);
+        assert_eq!(forget_update_trust(&home, "system", false, Ok(())), None);
+        assert_eq!(pinned().as_deref(), Some("fleet_a"));
+        // the removal failed halfway (the service would not unload): the node may still be joined, its trust stays
+        let l = forget_update_trust(&home, "system", true, Err("launchctl bootout: 5: Input/output error".into())).unwrap();
+        assert!(l.starts_with("Update trust: kept, because the node could not be removed (launchctl bootout"), "{l}");
+        assert_eq!(pinned().as_deref(), Some("fleet_a"));
+        assert!(state.join("available").exists());
+        // removed: cleared, said in one line
+        let l = forget_update_trust(&home, "system", true, Ok(())).unwrap();
+        assert_eq!(l, "Update trust: cleared (it was pinned to fleet fleet_a); the next join pins the new fleet's owner keys.");
+        assert_eq!(pinned(), None);
+        assert!(!state.join("trust.json").exists() && !state.join("available").exists());
+        // nothing pinned: nothing to say
+        assert_eq!(forget_update_trust(&home, "system", true, Ok(())), None);
+        // the next join's pin is a first pin of the new fleet
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("agent.json"), serde_json::json!({"coordinator_trust": {"owner_keys": [k], "owner_version": 1,
+                                                                                        "fleet_id": "fleet_b"}}).to_string()).unwrap();
+        assert!(matches!(update::pin_from_agent(&home, &state, "test").unwrap(), update::FromAgent::Pinned(_)));
+        assert_eq!(pinned().as_deref(), Some("fleet_b"));
+    }
+
+    /// `oarbank-node doctor`'s `update` row: the pinned fleet beside the agent's, failing when they differ.
+    #[test]
+    fn the_doctor_shows_the_pinned_fleet_beside_the_agents() {
+        let tmp = tempfile::Builder::new().prefix("oarbank-node-doctor-").tempdir().unwrap();
+        let (home, state) = (tmp.path().join("agent"), tmp.path().join("update"));
+        std::fs::create_dir_all(&home).unwrap();
+        let agent = |f: &str| std::fs::write(home.join("agent.json"), serde_json::json!({"coordinator_trust": {"fleet_id": f}}).to_string()).unwrap();
+        update::pin(&state, &Trust::signed(Some("fleet_a".into()), 2, vec!["k".into()], 0.0, "test")).unwrap();
+        agent("fleet_a");
+        let r = super::update_trust_row(&home).unwrap();
+        assert_eq!((r["row"].as_str(), r["ok"].as_bool()), (Some("update"), Some(true)));
+        assert_eq!(r["detail"], "update trust: owner key set version 2 of fleet fleet_a; agent: fleet fleet_a");
+        agent("fleet_b");
+        let r = super::update_trust_row(&home).unwrap();
+        assert_eq!(r["ok"], false);
+        assert!(r["detail"].as_str().unwrap().starts_with("the update trust is pinned to fleet fleet_a, but this node's agent belongs to fleet fleet_b"));
+    }
+
+    /// A trust that cannot be removed: the line says the old keys stay and how to re-pin.
+    #[cfg(unix)]
+    #[test]
+    fn a_trust_that_cannot_be_cleared_is_said_with_the_repair() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root removes it anyway
+        }
+        let tmp = tempfile::Builder::new().prefix("oarbank-node-leave-ro-").tempdir().unwrap();
+        let (home, state) = (tmp.path().join("agent"), tmp.path().join("update"));
+        update::pin(&state, &Trust::signed(Some("fleet_a".into()), 1, vec!["k".into()], 0.0, "test")).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let l = forget_update_trust(&home, "system", true, Ok(()));
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let l = l.unwrap();
+        assert!(l.starts_with("Update trust: could not be cleared") && l.contains("update-trust --keys"), "{l}");
+        assert!(state.join("trust.json").exists() && state.join("available").exists(), "nothing removed: the marker still matches the trust");
     }
 }

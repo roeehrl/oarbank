@@ -292,6 +292,41 @@ pub const TRUST_REMEDY: &str = if cfg!(target_os = "macos") {
     "sudo oarbank-launcher update-trust --from-agent"
 };
 
+/// How an administrator re-pins a node whose update trust names another fleet than the one it now belongs to: leave
+/// and join again (leave clears root's update trust, the join pins the new fleet's keys), or pin the new fleet's keys
+/// explicitly, which keeps the node's identity.
+pub fn repin_remedy(fleet: Option<&str>) -> String {
+    let f = fleet.unwrap_or("<fleet id>");
+    if cfg!(target_os = "macos") {
+        format!("sudo oarbank-node leave, then join again; or sudo /Library/Oarbank/bin/oarbank-launcher update-trust --keys K1,K2 \
+                 --fleet {f} --owner-version N with the owner key set `oarbank owner show` prints")
+    } else if cfg!(windows) {
+        format!("oarbank-node leave, then join again; or oarbank-node update-trust --keys K1,K2 --fleet {f} --owner-version N \
+                 with the owner key set `oarbank owner show` prints (in an elevated prompt)")
+    } else {
+        format!("sudo oarbank-node leave, then join again; or sudo oarbank-launcher update-trust --keys K1,K2 --fleet {f} \
+                 --owner-version N with the owner key set `oarbank owner show` prints")
+    }
+}
+
+/// A fleet id fit to print beside root's own messages: 1 to 128 letters, digits and `._:-`. Anything else (it may come
+/// from a file another account wrote, or from a statement whose signature did not verify) is not printed.
+pub fn printable_fleet(s: &str) -> Option<String> {
+    (!s.is_empty() && s.len() <= 128 && s.chars().all(|c| c.is_ascii_alphanumeric() || "._:-".contains(c))).then(|| s.to_string())
+}
+
+/// The update trust pinned to another fleet than `other` names (`what`: "this node's agent belongs to", "the statement
+/// names"): the message that says so, with both fleets and the repair. None when they agree, or `other` names none.
+pub fn fleet_mismatch(pinned: Option<&str>, other: Option<&str>, what: &str) -> Option<String> {
+    let other = other?;
+    if pinned == Some(other) {
+        return None;
+    }
+    let pinned = pinned.map(|p| format!("fleet {p}")).unwrap_or_else(|| "no fleet id".into());
+    Some(format!("the update trust is pinned to {pinned}, but {what} fleet {other}: this machine moved to another coordinator \
+                  without leaving the old one. Re-pin: {}", repin_remedy(Some(other))))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -491,6 +526,11 @@ pub trait Installer {
     fn current_agent(&self) -> Option<String>;
     /// Point `current` at what [`Installer::current_agent`] said before.
     fn point_back(&mut self, previous: &str) -> Result<(), String>;
+    /// The fleet the agent's own pin names (its `agent.json`), printable ([`printable_fleet`]): only ever named in a
+    /// refusal's message, never trusted for anything.
+    fn agent_fleet(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The runner stopped mid-update (an I/O error, or a test's crash): the next start resumes from the journal.
@@ -857,7 +897,14 @@ impl<I: Installer, C: Clock> Runner<I, C> {
                     self.spool.write_trust(&trust).map_err(|e| format!("cannot keep the rotated owner keys: {e}"))?;
                 }
             }
-            verify_release(&r.signature, &r.manifest, &m, &trust.owner_keys).map_err(|e| e.0)?;
+            // a trust pinned to another fleet than the agent's (it moved coordinators without leaving): said so, with
+            // the repair, instead of a bare signature failure
+            verify_release(&r.signature, &r.manifest, &m, &trust.owner_keys).map_err(|e| {
+                match fleet_mismatch(trust.fleet_id.as_deref(), self.installer.agent_fleet().as_deref(), "this node's agent belongs to") {
+                    Some(why) => format!("{}; {why}", e.0),
+                    None => e.0,
+                }
+            })?;
         }
         if r.seq < j.committed_seq && !(r.rollback && j.previous.as_ref().is_some_and(|p| p.sha256 == r.sha256)) {
             return Err(format!("release seq {} is below the committed {}", r.seq, j.committed_seq));

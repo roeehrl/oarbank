@@ -103,15 +103,20 @@ adds no power that key did not have.
   trust (`HOST_SESSION_POOLS_UNSIGNED`: none, `unsigned`, no keys, no fleet id, the file or the `update/` directory
   not root's alone or writable by group or others, the file a link, or no signature yet); the signature by any pinned
   owner key (`HOST_SESSION_POOLS_BAD_SIGNATURE`). Until the signature verified the result carries nothing of the
-  statement: its `seq` is null. Then `type` (`BAD_REQUEST`); the fleet against the trust's `fleet_id`, which a trust
-  must carry for declared pools (`HOST_SESSION_POOLS_WRONG_FLEET`); the node id (`HOST_SESSION_POOLS_WRONG_NODE`, below);
+  statement (its `seq` is null) but its fleet id, and only when it is a plain id (letters, digits and `._:-`, at most
+  128) that differs from the trust's: the refusal then says the trust is pinned to another fleet, names both and gives
+  the repair (`sudo oarbank-node leave` and join again, or `update-trust --keys ... --fleet <new fleet>`); so it does
+  when the statement names the trust's fleet but the agent's `agent.json` names another. Then `type` (`BAD_REQUEST`);
+  the fleet against the trust's `fleet_id`, which a trust must carry for declared pools (`HOST_SESSION_POOLS_WRONG_FLEET`,
+  both fleets and the repair named); the node id (`HOST_SESSION_POOLS_WRONG_NODE`, below);
   the seq (`HOST_SESSION_POOLS_REPLAY`); more than 4 pools or a `host_session_pools` that is not an object
   (`HOST_SESSION_POOLS_BOUNDS`).
 - **Node id pin.** The first statement root applies pins its node id in root's journal; until then the statement's
   node id must equal `node_id` in the agent's `agent.json` (also `WRONG_NODE` when the node has not joined). Once
   pinned, `agent.json` is not consulted: a statement for any other node id is `HOST_SESSION_POOLS_WRONG_NODE`, so a
   compromised agent cannot switch ids to replay another node's old statement. Only root clears the pin:
-  `oarbank-node leave` run as root, and `sudo oarbank-node host-session-pool repin` for an administrator after a
+  `oarbank-node leave` run as root (which also clears root's update trust, so the next join pins the new fleet's owner
+  keys: [fleet updates](fleet-updates.md), "Trust"), and `sudo oarbank-node host-session-pool repin` for an administrator after a
   legitimate re-join under a new node id. Clearing it keeps the old id's last seq among the journal's `retired` ids,
   so a statement of that id at or below it is `REPLAY` even before the next pin.
 - **Seq rule.** One machine-wide high-water seq for the pinned node: a seq below it is `REPLAY`; the same seq again is

@@ -549,7 +549,10 @@ fn main() -> Result<()> {
             let code = update::update_run(&rest[1..])?;
             std::process::exit(code);
         }
-        Some("update-trust") => return update::update_trust(&rest[1..]),
+        Some("update-trust") => {
+            let code = update::update_trust(&rest[1..])?;
+            std::process::exit(code);
+        }
         // an upgrade's postinstall: the installed service definition, rendered again (it names its own home)
         Some("service") if rest.get(1).map(String::as_str) == Some("refresh") => return svc::refresh(&rest[2..]),
         #[cfg(windows)]
