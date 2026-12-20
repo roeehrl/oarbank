@@ -355,6 +355,18 @@ def _signed_post(p: dict, path: str, body: dict, db: DB, timeout: float = 60) ->
     return r.json()
 
 
+def move_statement(fleet_id: str, move_id: str, epoch: int, from_url: str, from_cik: str, to_url: str, to_cik: str,
+                   stable_id: str | None, issued_at: float, timelock_s: int, canary: list | None, prev: str | None) -> str:
+    """The move statement both coordinators sign, and the owner in signing mode. The owner's CLI refuses any field it
+    does not know (cli/movesign.py, KNOWN): a field added here is added there too."""
+    return identity.canonical({
+        "type": identity.MOVE_TYPE, "fleet_id": fleet_id, "move_id": move_id, "epoch": epoch,
+        "from": {"url": from_url, "cik": from_cik},
+        "to": {"url": to_url, "cik": to_cik, "ts_stable_node_id": stable_id, "required_tag": None},
+        "issued_at": int(issued_at), "not_before": int(issued_at + timelock_s),
+        "expires": int(issued_at + timelock_s + STATEMENT_VALID_S), "canary": canary or [], "prev": prev})
+
+
 def request_move(db: DB, actor: str, reason: str | None, timelock_s: int | None = None, canary: list | None = None,
                  sign_b=None, owner_sig: str | None = None, force: bool = False) -> dict:
     """Write the move statement (signed by us and by the target) and announce it as pending."""
@@ -379,12 +391,10 @@ def request_move(db: DB, actor: str, reason: str | None, timelock_s: int | None 
     k = identity.key(home(db))
     t = now()
     mid = "mv_" + secrets.token_hex(6)
-    stmt = identity.canonical({
-        "type": identity.MOVE_TYPE, "fleet_id": identity.fleet_id(db), "move_id": mid, "epoch": identity.epoch(db) + 1,
-        "from": {"url": db.get_state("coordinator_url") or f"http://{C.AGENT_BIND}:{C.AGENT_PORT}", "cik": k.public_b64},
-        "to": {"url": p["b_url"], "cik": p["b_cik"], "ts_stable_node_id": p["target_stable_id"], "required_tag": None},
-        "issued_at": int(t), "not_before": int(t + tl), "expires": int(t + tl + STATEMENT_VALID_S),
-        "canary": canary or [], "prev": hashlib.sha256(prev["statement"].encode()).hexdigest() if prev else None})
+    stmt = move_statement(identity.fleet_id(db), mid, identity.epoch(db) + 1,
+                          db.get_state("coordinator_url") or f"http://{C.AGENT_BIND}:{C.AGENT_PORT}", k.public_b64,
+                          p["b_url"], p["b_cik"], p["target_stable_id"], t, tl, canary,
+                          hashlib.sha256(prev["statement"].encode()).hexdigest() if prev else None)
     sig_to = sign_b(stmt) if sign_b else _signed_post(p, "/v1/move/sign-statement", {"statement": stmt}, db)["sig"]
     if not identity.verify(p["b_cik"], stmt, sig_to):
         raise MoveError("the target's signature over the statement does not verify")

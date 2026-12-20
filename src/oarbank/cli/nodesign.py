@@ -15,11 +15,11 @@ side trusts nothing from it beyond the bytes to sign:
 - a change to `host_session_pools` or `host_session_release` is never signed by `--yes` alone: at a terminal the owner
   answers, a script passes `--expect-sha256` of the exact statement.
 """
-import hashlib
 import json
-import sys
 import time
 from pathlib import Path
+
+from .ownersign import SignRefused, confirm, load_private, parse, save_private, sha256  # noqa: F401 (the command's API)
 
 TYPE = "oarbank.node/v1"
 # every field of a node statement (statements.SIGNED_FIELDS, the fleet and the time); anything else is refused
@@ -29,56 +29,35 @@ POOL_FIELDS = ("host_session_pools", "host_session_release")
 RECORD = "node-statements.json"
 
 
-class SignRefused(Exception):
-    pass
-
-
 def record_path(key: Path) -> Path:
     """The record of the node statements signed with keys in this directory: beside the key, in the owner's config."""
     return Path(key).parent / RECORD
 
 
 def load_record(key: Path) -> dict:
-    p = record_path(key)
-    if not p.exists():
+    r = load_private(record_path(key), "signed statements")
+    if r is None:
         return {"fleet_id": None, "nodes": {}}
-    from ..platform import files
-    if not files.owner_only(p):
-        raise SignRefused(f"{p} has {files.access(p)}; the record of signed statements must be readable by its owner only")
-    try:
-        r = json.loads(p.read_text(encoding="utf-8"))
-    except ValueError as e:
-        raise SignRefused(f"{p} is not JSON ({e}): fix or remove it (the next signature then shows everything as new)")
-    if not isinstance(r, dict) or not isinstance(r.get("nodes", {}), dict):
-        raise SignRefused(f"{p} is not a record of signed statements")
+    if not isinstance(r.get("nodes", {}), dict):
+        raise SignRefused(f"{record_path(key)} is not a record of signed statements")
     return {"fleet_id": r.get("fleet_id"), "nodes": dict(r.get("nodes") or {})}
 
 
 def save_record(key: Path, rec: dict) -> None:
-    from ..platform import files
-    files.write_private(record_path(key), json.dumps(rec, indent=1, sort_keys=True) + "\n")
+    save_private(record_path(key), rec)
+
+
+def pinned_fleet(key: Path) -> str | None:
+    """The fleet keys in this directory sign for (`oarbank owner set`, or the first statement signed here)."""
+    return load_record(key).get("fleet_id")
 
 
 def pin_fleet(key: Path, fleet_id: str) -> None:
-    """`oarbank owner set`: the owner key set is for this fleet; node statements of another fleet are refused here."""
+    """`oarbank owner set`: the owner key set is for this fleet; statements of another fleet are refused here."""
     rec = load_record(key)
     if rec.get("fleet_id") != fleet_id:
         rec["fleet_id"] = fleet_id
         save_record(key, rec)
-
-
-def sha256(stmt: str) -> str:
-    return hashlib.sha256(stmt.encode()).hexdigest()
-
-
-def parse(stmt: str) -> dict:
-    try:
-        s = json.loads(stmt)
-    except ValueError as e:
-        raise SignRefused(f"the statement is not JSON ({e})")
-    if not isinstance(s, dict):
-        raise SignRefused("the statement is not a JSON object")
-    return s
 
 
 def check(s: dict, node_id: str, rec: dict) -> list[str]:
@@ -272,24 +251,17 @@ def sign_node(target: str, key: Path, *, api, run_op, show=False, yes=False, exp
     if why:
         raise SignRefused("refusing to sign: " + "; ".join(why))
     pools = touches_pools(s, prev)
-    if show:
-        out(f"nothing signed (--show). To sign exactly this statement: oarbank node sign {target} --expect-sha256 {digest}")
+    if not confirm(digest, question=f"sign this statement for {label}?", show=show, yes=yes, expect_sha256=expect_sha256,
+                   isatty=isatty, out=out,
+                   show_hint=f"nothing signed (--show). To sign exactly this statement: oarbank node sign {target} "
+                             f"--expect-sha256 {digest}",
+                   yes_refused=None if not pools else
+                   "this statement changes host-session pools or quarantine releases (root creates or deletes local "
+                   f"accounts): --yes alone does not sign it. Answer at a terminal, or pass --expect-sha256 {digest} "
+                   "after reviewing it",
+                   no_terminal="nobody at a terminal to confirm: pass --expect-sha256 <sha256 above>"
+                               + ("" if pools else " (or --yes: it does not change host-session pools)")):
         return None
-    if expect_sha256 is not None:
-        if expect_sha256.strip().lower() != digest:
-            raise SignRefused(f"the statement's sha256 is {digest}, not {expect_sha256.strip()}: it changed since that "
-                              "hash was taken; review it again (--show)")
-    elif yes and pools:
-        raise SignRefused("this statement changes host-session pools or quarantine releases (root creates or deletes "
-                          "local accounts): --yes alone does not sign it. Answer at a terminal, or pass --expect-sha256 "
-                          f"{digest} after reviewing it")
-    elif not yes:
-        tty = sys.stdin.isatty() if isatty is None else isatty
-        if not tty:
-            raise SignRefused("nobody at a terminal to confirm: pass --expect-sha256 <sha256 above>"
-                              + ("" if pools else " (or --yes: it does not change host-session pools)"))
-        if input(f"sign this statement for {label}? [y/N] ").strip().lower() != "y":
-            raise SignRefused("not signed")
     sig = signing.sign(stmt, key)
     res = run_op("nodes.sign_statement", node_id, {"statement": stmt, "signature": sig}, reason, True)
     rec["nodes"][node_id] = {"seq": s["seq"], "sha256": digest, "statement": stmt, "signed_at": int(time.time())}
