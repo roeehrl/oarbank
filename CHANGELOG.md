@@ -59,6 +59,14 @@ pools.
   "--home is required" and a new pool's slots went to quarantine at their first clean (the helper's retries failed
   the same way). From a `host-session-*` subcommand on, every argument is now the subcommand's own. A slot already
   quarantined by this is cleaned by the helper's next retry, within 5 minutes of the new agent starting.
+- **Root never follows a link in the service account's directories.** `oarbank-node join` at system scope ran
+  `chown -R` over the agent home and the status directory; it now hands them to the account without following links
+  or entering another filesystem, and skips and names any hard-linked file that is not the account's. Root's update
+  runner wrote and chowned its result through a link the account could plant, which could overwrite a system file and
+  hand it over; it, `leave`, the managed-policy job, the launcher's install and the Linux package's upgrade step now
+  write through descriptors opened without following links.
+- **A deleted host-session slot's uid is never given to another account**: it is retired in the pool registry, so no
+  new account owns files an old one left outside its home.
 - **The macOS package no longer changes ownership inside the agent's home as root.** An upgrade ran the launcher's
   install as root and then chowned `versions` and `current` to the node's account, which owns that home and could
   have swapped either for a link. The install now runs as the node's account.
