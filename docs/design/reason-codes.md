@@ -20,7 +20,11 @@ Generated from `oarbank.contracts.reason_codes`. Module codes use `<module-short
 | `HOST_SESSION_DISABLED` | Host sessions are off on this node (host_sessions = off, or the machine's managed policy): its host-session stages run elsewhere | P1 | – | `settings.apply` | – |
 | `HOST_SESSION_NOT_ASSIGNED` | Module {module} is not assigned host sessions on this node (or the node has not applied the signed statement yet) | P1 | – | `hostsessions.assign`, `nodes.sign_statement` | – |
 | `HOST_SESSION_UNSUPPORTED` | This node runs no host sessions ({detail}): they need a macOS system install of core 2.12 or later | P1 | – | – | – |
-| `HOST_SESSION_POOL_MISSING` | This node has no host-session pool {pool} for {module}, or its root helper is not running (oarbank-node host-session-pool create on the node) | P1 | – | – | – |
+| `HOST_SESSION_POOL_MISSING` | This node has no host-session pool {pool} for {module}, or its root helper is not running (declare the pool, or oarbank-node host-session-pool create on the node) | P1 | – | `hostsessions.pool_set` | – |
+| `HOST_SESSION_POOLS_UNSIGNED` | Declared host-session pools need owner signing: root on the node accepts only a statement signed by the owner keys it pins, and this fleet does not sign | P1 | – | – | – |
+| `HOST_SESSION_POOLS_FORBIDDEN` | This node keeps its host-session pools local (host_session_pools = local, a machine's managed policy can force it): they are made on the machine | P1 | – | – | – |
+| `HOST_SESSION_POOL_APPLYING` | Host-session pool {pool} is declared for this node but not applied yet ({detail}): sign the node statement, then root on the node makes it | P1 | – | `nodes.sign_statement` | – |
+| `HOST_SESSION_POOL_FAILED` | The node's root job could not apply the declared host-session pool {pool}: {detail} | P1 | – | `hostsessions.pool_set`, `hostsessions.pool_remove` | – |
 | `HOST_SESSION_NETWORK_UNENFORCED` | This node cannot enforce the host-session network {network} for pool {pool} (its packet filter did not prove it): the job runs only where it can | P1 | – | – | – |
 | `HOST_SESSION_OPEN_NETWORK_OFF` | Open network is off on this node (the owner's kill switch or the open_network setting): its open host sessions run elsewhere | P1 | – | `network.resume_open`, `settings.apply` | – |
 | `HOST_SESSION_BUSY` | Every slot of host-session pool {pool} is in use ({free} free): the job waits | P1 | – | – | – |

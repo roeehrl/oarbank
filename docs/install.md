@@ -235,6 +235,7 @@ owner still lowers caps from the console. The keys and which way each tightens:
 | `os_reserve_gb`, `user_reserve_gb`, `user_idle_s` | number | higher |
 | `enforce` | `soft` or `hard` | hard |
 | `containers` | `on_demand` (the default), `always` or `off` | off (`on_demand` is stricter than `always`) |
+| `host_session_pools` | `declared` or `local` | local (host-session pools are made only on the machine) |
 | `update_auto` | `off`, `notify` or `on` | off (the coordinator applies it: [fleet updates](design/fleet-updates.md)) |
 | `update_hold` | the hold's reason as text, or `{"reason", "until"}` | any hold |
 

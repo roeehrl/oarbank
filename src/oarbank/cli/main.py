@@ -1936,13 +1936,72 @@ def cmd_folders(a):
 
 # ------------------------------------------------------------------ host sessions (docs/design/host-sessions.md)
 
-def cmd_host_session(a):
-    """oarbank host-session list|assign|unassign: let a module's jobs run commands as a pooled local account (outside
-    the sandbox, the highest trust) on a node. The pools themselves are made on the node (oarbank-node
-    host-session-pool create)."""
+def _pool_line(r: dict) -> str:
+    """One pool as `oarbank host-session pool list` shows it: declared next to actual, and its state."""
+    d, x = r.get("declared"), r.get("actual")
+    parts = [f"declared {d['slots']}" if d else "not declared", f"actual {x['slots']}" if x else "actual none"]
+    if x and x.get("quarantined"):
+        parts.append(f"{x['quarantined']} quarantined")
+    state = r["state"] + (f": {r['error']}" if r.get("error") else "")
+    mods = (d or x or {}).get("modules")
+    return f"  {r['name']:<20} {r['origin']:<9} {', '.join(parts):<36} {state}" + (f"  (modules {', '.join(mods)})"
+                                                                                    if mods else "")
+
+
+def _host_session_pool(a, words):
+    """oarbank host-session pool set|remove|adopt|release|list: pools declared in the owner-signed node statement and
+    applied by root on the node (docs/design/host-session-pools.md)."""
     from urllib.parse import quote
+    verb, rest = (words[0], words[1:]) if words else ("list", [])
+    if verb == "list":
+        node = rest[0] if rest else a.node
+        v = api("GET", "/api/v1/host-sessions" + (f"?node={quote(node)}" if node else ""))
+        if a.json:
+            print(json.dumps(v, indent=1, default=str))
+            return
+        rows = [d for d in v["nodes"] if d.get("pools")]
+        if not rows:
+            print("no node reports or declares a host-session pool (oarbank host-session pool set <node> <pool> --slots N)")
+        for d in rows:
+            print(f"{d['hostname']} ({d['node_id']}): pools managed on the "
+                  f"{'coordinator' if d.get('managed') == 'coordinator' else 'node'}"
+                  + (" (its managed policy keeps them local)" if d.get("pools_forbidden") else ""))
+            for r in d["pools"]:
+                print(_pool_line(r))
+        return
+    usage = {"set": "pool set <node|group> <pool> --slots N [--modules m1,m2] [--home-max-gb G]",
+             "remove": "pool remove <node|group> <pool>", "adopt": "pool adopt <node> <pool>",
+             "release": "pool release <node> <pool>"}
+    if verb not in usage or len(rest) != 2:
+        sys.exit("oarbank host-session " + (usage.get(verb) or "pool set|remove|adopt|release|list ..."))
+    target, pool = rest
+    params = {"pool": pool}
+    if verb == "set":
+        if a.slots is None:
+            sys.exit("oarbank host-session " + usage["set"])
+        params["slots"] = a.slots
+        if a.modules is not None:
+            params["modules"] = [m.strip() for m in a.modules.split(",") if m.strip()] or None
+        if a.home_max_gb is not None:
+            params["home_max_gb"] = a.home_max_gb
+    op = {"set": "pool_set", "remove": "pool_remove", "adopt": "pool_adopt", "release": "release_quarantine"}[verb]
+    res = run_op(f"hostsessions.{op}", target, params, a.reason, a.yes)
+    r = res.get("result") or {}
+    print(json.dumps(r, indent=1, default=str))
+    if r.get("pending_signature") and not a.json:       # declared pools exist only in signing mode
+        print("pending signature: " + "; ".join(f"oarbank node sign {n}" for n in r["pending_signature"]))
+
+
+def cmd_host_session(a):
+    """oarbank host-session list|assign|unassign|pool: let a module's jobs run commands as a pooled local account (outside
+    the sandbox, the highest trust) on a node; `pool` declares the account pools themselves in the signed node statement
+    (or an administrator makes them on the node: oarbank-node host-session-pool create)."""
+    from urllib.parse import quote
+    words = list(a.words or [])
+    if a.action == "pool":
+        return _host_session_pool(a, words)
     if a.action == "list":
-        node = a.node or a.target
+        node = a.node or (words[0] if words else None)
         v = api("GET", "/api/v1/host-sessions" + (f"?node={quote(node)}" if node else ""))
         if a.json:
             print(json.dumps(v, indent=1, default=str))
@@ -1956,11 +2015,15 @@ def cmd_host_session(a):
                 state = "applied" if x["applied"] else "in the statement, not applied yet" if x["in_statement"] else \
                     "assigned, not in the statement (grants not approved)"
                 print(f"  {x['module']:<24} pool {x['pool']:<16} {state}")
+            for r in d.get("pools") or []:
+                if r["state"] != "local":
+                    print(_pool_line(r))
         return
-    if not a.target or not a.module:
+    if len(words) != 2:
         sys.exit(f"oarbank host-session {a.action} <node> <module>")
-    params = {"module": a.module, **({"pool": a.pool} if a.pool else {})}
-    res = run_op(f"host_sessions.{a.action}", a.target, params, a.reason, a.yes)
+    target, module = words
+    params = {"module": module, **({"pool": a.pool} if a.pool else {})}
+    res = run_op(f"hostsessions.{a.action}", target, params, a.reason, a.yes)
     print(json.dumps(res.get("result"), indent=1, default=str))
 
 
@@ -2398,12 +2461,17 @@ def parser() -> argparse.ArgumentParser:
     fo.add_argument("--yes", "-y", action="store_true")
     fo.set_defaults(fn=cmd_folders)
     hs = sub.add_parser("host-session", help="host sessions (commands outside the sandbox as a pooled local account): list, "
-                                              "assign <node> <module>, unassign <node> <module>")
-    hs.add_argument("action", choices=["list", "assign", "unassign"])
-    hs.add_argument("target", nargs="?", help="a node (list: optional)")
-    hs.add_argument("module", nargs="?", help="the module")
+                                              "assign <node> <module>, unassign <node> <module>, pool set|remove|adopt|"
+                                              "release|list (pools declared in the signed node statement)")
+    hs.add_argument("action", choices=["list", "assign", "unassign", "pool"])
+    hs.add_argument("words", nargs="*", help="assign|unassign: <node> <module>; list: [<node>]; pool set <node|group> "
+                                             "<pool>, pool remove <node|group> <pool>, pool adopt|release <node> <pool>, "
+                                             "pool list [<node>]")
     hs.add_argument("--node", help="list: one node")
     hs.add_argument("--pool", help="assign: the pool (the module's request names it; given, it must match)")
+    hs.add_argument("--slots", type=int, help="pool set: slots, 1-8 (one local account each)")
+    hs.add_argument("--modules", help="pool set: the modules the pool serves, comma-separated (default: any assigned)")
+    hs.add_argument("--home-max-gb", type=float, help="pool set: the most a slot's home may hold, in GB")
     hs.add_argument("--json", action="store_true")
     hs.add_argument("--reason")
     hs.add_argument("--yes", "-y", action="store_true")

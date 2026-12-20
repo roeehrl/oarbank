@@ -61,7 +61,18 @@ CODES: list[ReasonCode] = [
     C("HOST_SESSION_UNSUPPORTED", "job_pending", "This node runs no host sessions ({detail}): they need a macOS system "
       "install of core 2.12 or later"),
     C("HOST_SESSION_POOL_MISSING", "job_pending", "This node has no host-session pool {pool} for {module}, or its root "
-      "helper is not running (oarbank-node host-session-pool create on the node)"),
+      "helper is not running (declare the pool, or oarbank-node host-session-pool create on the node)",
+      remedies=["hostsessions.pool_set"]),
+    # pools declared by the owner (docs/design/host-session-pools.md, D72): refusals of the pool operations, and why a
+    # declared pool is not on the node yet
+    C("HOST_SESSION_POOLS_UNSIGNED", "job_pending", "Declared host-session pools need owner signing: root on the node "
+      "accepts only a statement signed by the owner keys it pins, and this fleet does not sign"),
+    C("HOST_SESSION_POOLS_FORBIDDEN", "job_pending", "This node keeps its host-session pools local "
+      "(host_session_pools = local, a machine's managed policy can force it): they are made on the machine"),
+    C("HOST_SESSION_POOL_APPLYING", "job_pending", "Host-session pool {pool} is declared for this node but not applied "
+      "yet ({detail}): sign the node statement, then root on the node makes it", remedies=["nodes.sign_statement"]),
+    C("HOST_SESSION_POOL_FAILED", "job_pending", "The node's root job could not apply the declared host-session pool "
+      "{pool}: {detail}", remedies=["hostsessions.pool_set", "hostsessions.pool_remove"]),
     C("HOST_SESSION_NETWORK_UNENFORCED", "job_pending", "This node cannot enforce the host-session network {network} for "
       "pool {pool} (its packet filter did not prove it): the job runs only where it can"),
     C("HOST_SESSION_OPEN_NETWORK_OFF", "job_pending", "Open network is off on this node (the owner's kill switch or the "

@@ -251,13 +251,20 @@ free now is never a fact: the coordinator counts the attempts that hold one. `oa
 - Placement (`predicates.pool_checks`), for a pool `host_session:<pool>`, first fail wins: `HOST_SESSION_DISABLED` (the
   setting is off), `HOST_SESSION_NOT_ASSIGNED` (no statement entry for the module and pool, or not yet applied),
   `HOST_SESSION_UNSUPPORTED` (the node reports none: another OS, a personal install, an agent before 2.12),
-  `HOST_SESSION_POOL_MISSING` (no such pool on the node, or the helper is not running),
+  `HOST_SESSION_POOL_MISSING` (no such pool on the node, or the helper is not running; a pool the owner declared and
+  the node has not made yet says why instead, host-session-pools.md),
   `HOST_SESSION_NETWORK_UNENFORCED`, `HOST_SESSION_OPEN_NETWORK_OFF` (an open session while D70's kill switch or the
   `open_network` setting is off), then `HOST_SESSION_BUSY` (every slot is held: the job waits). Explain shows each.
 - An attempt the agent cannot give a slot (a race with cleaning, a helper that stopped) is released with
   `host_session_unavailable` (`HOST_SESSION_UNAVAILABLE`, requeued, charged to nobody).
 - Operations `hostsessions.assign` and `hostsessions.unassign`; CLI `oarbank host-session assign|unassign|list`; the
   node page shows the pools, their slots and network modes, and the modules assigned.
+- Since 2.13 the owner can also declare the pools themselves (`hostsessions.pool_set`, `pool_remove`, `pool_adopt`,
+  `release_quarantine`; `oarbank host-session pool set|remove|adopt|release|list`): the node statement's
+  `host_session_pools` and `host_session_release`, applied by root on the node, with each pool's state (pending
+  signature, applying, applied, failed, forbidden, local) and the explain codes `HOST_SESSION_POOL_APPLYING`,
+  `HOST_SESSION_POOL_FAILED`, `HOST_SESSION_POOLS_FORBIDDEN`, `HOST_SESSION_POOLS_UNSIGNED`
+  ([host-session-pools.md](host-session-pools.md), D72).
 
 ## Threat model
 
