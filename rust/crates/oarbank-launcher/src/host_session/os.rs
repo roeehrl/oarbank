@@ -509,7 +509,11 @@ impl HostOs for MacOs {
             // dead by now (clean), so nothing races it.
             let mut left = vec![];
             for d in std::iter::once(slot.home.clone()).chain(self.user_dirs(slot)) {
-                left.extend(super::exec::root_empty(&d));
+                let sealed = |p: &Path| {
+                    let path = p.display().to_string();
+                    matches!(self.as_account(slot, &["host-session-sealed", "--path", &path]), Ok((0, _)))
+                };
+                left.extend(super::exec::root_empty(&d, &sealed));
             }
             r = if left.is_empty() { Ok(()) } else { Err(format!("wipe: left {}", left.join("; "))) };
         }

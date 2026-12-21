@@ -745,7 +745,9 @@ fn fleet_node(ram: f64, perf: i64, eff: i64, os_reserve: f64, used: f64, present
     let policy = Policy::from_json(Some(&json!({"os_reserve_gb": os_reserve})), &Policy::default());
     let mut i = CapacityInputs::new(ram, perf, eff, policy, Limits::uncapped());
     i.available_gb = Some(ram - used);
-    i.mem_margin_gb = CapacityModel::mem_margin_gb(ram, 12.0);
+    // the percentages as they were before the GB caps (2.13.8), which these recorded figures were checked against
+    let uncapped = MemoryFloors { soft_free_gb_max: f64::INFINITY, hard_free_gb_max: f64::INFINITY, ..MemoryFloors::default() };
+    i.mem_margin_gb = CapacityModel::mem_margin_gb(ram, &uncapped);
     i.user_present = present;
     i
 }
@@ -785,6 +787,17 @@ fn the_budget_never_exceeds_what_is_available() {
     let pc_present = CapacityModel::compute(&fleet_node(15.8, 8, 0, 4.0, 7.3, true));
     assert!((pc_present.host_budget_gb - 3.8).abs() < 1e-9 && pc_present.mem_binding == "reserve");
     assert_eq!((pc_present.cpu_slots, pc_present.slots), (2, 2));
+}
+
+#[test]
+fn a_large_machine_holds_back_at_most_4_gb() {
+    // the laptop above, 128 GB with 108 GB in use (a local model server): 3.6 GB for jobs with the percentage
+    // margin, 16.0 GB with the capped one
+    let mut i = fleet_node(128.0, 6, 12, 8.0, 108.0, false);
+    i.mem_margin_gb = CapacityModel::mem_margin_gb(128.0, &MemoryFloors::default());
+    let c = CapacityModel::compute(&i);
+    assert!((c.mem_margin_gb - 4.0).abs() < 1e-9);
+    assert!((c.host_budget_gb - 16.0).abs() < 1e-9 && c.mem_binding == "in_use", "{c:?}");
 }
 
 #[test]

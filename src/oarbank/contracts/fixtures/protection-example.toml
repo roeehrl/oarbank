@@ -10,6 +10,8 @@ implicit     = { frontmost_app = true, owner_stall = { max = 0.15 } }
 [node.memory]
 soft_free_pct = 12
 hard_free_pct = 8
+soft_free_gb_max = 3
+hard_free_gb_max = 2
 swap_growth_soft_mb_min = 256
 swap_growth_hard_mb_min = 1024
 min_reclaim_gb = 2

@@ -234,7 +234,7 @@ fn journal_records_transitions_rungs_and_constraints() {
         &no_cpu(),
     );
     ctl.evaluate(
-        &tick(2.0, MemorySignals::new(64.0, 58.0, 0), jobs),
+        &tick(2.0, MemorySignals::new(64.0, 61.5, 0), jobs),
         &[proc_fp(5, "/x/zoom", 0.5)],
         &no_cpu(),
     );
@@ -272,7 +272,7 @@ fn journal_records_transitions_rungs_and_constraints() {
     );
     assert_eq!(recs[4].get("constraint").unwrap()["paused"], json!(["all"]));
     assert_eq!(recs[5].reason(), "MEMORY_SOFT");
-    assert_eq!(recs[5].get("free_pct"), Some(&json!(9.4)));
+    assert_eq!(recs[5].get("free_pct"), Some(&json!(3.9)));
     assert_eq!(
         recs[6].get("constraint").unwrap()["binding"],
         json!({"admit": "guard:memory", "gpu_jobs": "rule:calls", "pause": "rule:calls"})
@@ -747,7 +747,7 @@ fn an_unsupported_table_leaves_only_the_guards() {
         Some(&json!({"rule": [{"id": "a", "match": {"name": "x"}, "evict": {}}]})),
         &LocalProtection::Absent,
     );
-    let r = ctl.tick(&TickInputs::new(0.0, MemorySignals::new(64.0, 60.0, 0)));
+    let r = ctl.tick(&TickInputs::new(0.0, MemorySignals::new(64.0, 62.5, 0)));
     assert_eq!(r.guard_level, GuardLevel::Hard);
     assert!(r.constraint.no_admit);
     assert!(ctl.source_error().unwrap().contains("unsupported"));

@@ -483,6 +483,12 @@
     "MemoryGuard": {
       "additionalProperties": false,
       "properties": {
+        "hard_free_gb_max": {
+          "default": 2,
+          "minimum": 0,
+          "title": "Hard Free Gb Max",
+          "type": "number"
+        },
         "hard_free_pct": {
           "default": 8,
           "exclusiveMaximum": 100,
@@ -494,6 +500,12 @@
           "default": 2,
           "minimum": 0,
           "title": "Min Reclaim Gb",
+          "type": "number"
+        },
+        "soft_free_gb_max": {
+          "default": 3,
+          "minimum": 0,
+          "title": "Soft Free Gb Max",
           "type": "number"
         },
         "soft_free_pct": {

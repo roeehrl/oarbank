@@ -4,9 +4,9 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
-## 2.13.7 (2026-12-21)
+## 2.13.8 (2026-12-21)
 
-A fix release for 2.13, for the node's launcher. 2.13.2 to 2.13.6 were tagged but not published; their fixes are below
+A fix release for 2.13, for the node's launcher and agent. 2.13.2 to 2.13.7 were tagged but not published; their fixes are below
 and in this release.
 
 - **A host-session slot is clean again after a job that used TLS.** Per-user system daemons leave things in the slot
@@ -19,7 +19,14 @@ and in this release.
   quarantines the slot. Slots quarantined for this reason are cleaned when the helper restarts with the upgrade.
   macOS refuses a service even the listing of one of them (`$TMPDIR/TemporaryItems`); there the directory's link
   count tells that it holds nothing. (2.13.5 let only flagged directories stay and 2.13.6 needed to list each one, so
-  a slot could remain quarantined.)
+  a slot could remain quarantined.) After an Xcode build the system also keeps `~/Library/ContainerManager` and
+  `~/Library/Caches/com.apple.containermanagerd`, sealed against root and the account alike: the account can
+  neither list nor create anything there, so no job wrote into them; root's pass checks that seal with the account
+  and lets such a directory stay.
+- **Large machines no longer hold back a percentage of their RAM.** The memory guard's floors and the in-use margin
+  were percentages (soft 12 %, hard 8 %, margin = soft floor + 1 GB), so a 128 GB Mac kept about 16 GB back from jobs.
+  The floors are now capped at 3 GB (soft) and 2 GB (hard), so the margin is at most 4 GB; machines up to 25 GB keep
+  their percentages. The caps are the protection settings `memory.soft_free_gb_max` and `memory.hard_free_gb_max`.
 - **A slot is not quarantined because its job's work directory was deleted during cleanup.** The agent deletes an
   attempt's work directory when the attempt ends, while the helper is still handing the directory's entries back to
   the agent's account. An entry that is already gone is no longer counted as a failure.

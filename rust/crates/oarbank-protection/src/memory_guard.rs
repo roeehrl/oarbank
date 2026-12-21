@@ -157,8 +157,10 @@ impl MemoryGuard {
             self.swap_history.retain(|h| now - h.0 <= 120.0);
         }
         let free = s.free_pct();
+        let (soft_pct, hard_pct) = floors.floors_pct(s.ram_gb);
         let growth = self
             .swap_growth_mb_min(now)
+            // growing swap counts under 30 % free whatever the RAM: the GB caps move the floors, not this gate
             .filter(|_| free < floors.soft_free_pct * SWAP_GROWTH_FREE_FACTOR);
         let mut lvl = GuardLevel::Clear;
         let mut why: Vec<String> = vec![];
@@ -170,9 +172,9 @@ impl MemoryGuard {
             lvl = lvl.max(GuardLevel::Soft);
             why.push("pressure warning".into());
         }
-        if free < floors.soft_free_pct {
+        if free < soft_pct {
             lvl = lvl.max(GuardLevel::Soft);
-            why.push(format!("free {free:.1}% < {:.0}%", floors.soft_free_pct));
+            why.push(format!("free {free:.1}% < {soft_pct:.1}%"));
         }
         if let Some(g) = growth.filter(|g| *g > floors.swap_growth_soft_mb_min) {
             lvl = lvl.max(GuardLevel::Soft);
@@ -182,9 +184,9 @@ impl MemoryGuard {
             lvl = GuardLevel::Hard;
             why.push("pressure critical".into());
         }
-        if free < floors.hard_free_pct {
+        if free < hard_pct {
             lvl = GuardLevel::Hard;
-            why.push(format!("free {free:.1}% < {:.0}%", floors.hard_free_pct));
+            why.push(format!("free {free:.1}% < {hard_pct:.1}%"));
         }
         if let Some(g) = growth.filter(|g| *g > floors.swap_growth_hard_mb_min) {
             lvl = GuardLevel::Hard;

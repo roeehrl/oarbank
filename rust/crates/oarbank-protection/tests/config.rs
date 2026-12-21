@@ -301,7 +301,7 @@ fn summary_shape() {
     assert_eq!(
         c.summary(),
         json!({"mode": "moderate", "pause": false, "rules": ["a"], "sources": ["central"],
-               "memory": {"soft_free_pct": 12.0, "hard_free_pct": 8.0, "swap_growth_soft_mb_min": 256.0,
+               "memory": {"soft_free_pct": 12.0, "hard_free_pct": 8.0, "soft_free_gb_max": 3.0, "hard_free_gb_max": 2.0, "swap_growth_soft_mb_min": 256.0,
                           "swap_growth_hard_mb_min": 1024.0, "min_reclaim_gb": 2.0}})
     );
 }
@@ -414,4 +414,24 @@ fn delegate_rules_are_kept_apart_and_need_an_unspoofable_matcher() {
                                                              "delegate": {"actions": ["pause"]}}]}), "local").unwrap();
     let u = c.union(&local);
     assert_eq!(u.delegations.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec!["app", "tool", "app@local"]);
+}
+
+#[test]
+fn memory_floors_are_capped_in_gb_so_large_machines_keep_at_most_4_gb_back() {
+    use oarbank_protection::capacity::CapacityModel;
+    let f = MemoryFloors::default();
+    // a 24 GB Mac keeps its percentages (12 % = 2.88 GB is under the 3 GB cap)
+    let (soft, hard) = f.floors_pct(24.0);
+    assert!((soft - 12.0).abs() < 1e-9 && (hard - 8.0).abs() < 1e-9);
+    assert!((CapacityModel::mem_margin_gb(24.0, &f) - 3.88).abs() < 1e-9);
+    // a 128 GB Mac: soft 3 GB, hard 2 GB, margin 4 GB (was 16.36 GB)
+    let (soft, hard) = f.floors_pct(128.0);
+    assert!((soft * 1.28 - 3.0).abs() < 1e-9 && (hard * 1.28 - 2.0).abs() < 1e-9);
+    assert!((CapacityModel::mem_margin_gb(128.0, &f) - 4.0).abs() < 1e-9);
+    // the caps are settings, and the stricter (larger) one wins in a union
+    let g = MemoryFloors::from_json(Some(&json!({"soft_free_gb_max": 6, "hard_free_gb_max": 4})));
+    assert!((g.soft_free_gb(128.0) - 6.0).abs() < 1e-9);
+    assert_eq!(f.union(&g).soft_free_gb_max, 6.0);
+    // no RAM figure: the percentages alone
+    assert_eq!(f.floors_pct(0.0), (12.0, 8.0));
 }

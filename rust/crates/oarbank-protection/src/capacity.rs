@@ -356,7 +356,7 @@ impl CapacityInputs {
             fleet_rss_gb: 0.0,
             available_gb: None,
             fleet_resident_gb: 0.0,
-            mem_margin_gb: CapacityModel::mem_margin_gb(ram_gb, 12.0),
+            mem_margin_gb: CapacityModel::mem_margin_gb(ram_gb, &crate::config::MemoryFloors::default()),
             live_attempts: 0,
             used_cpu: 0.0,
             used_mem_gb: 0.0,
@@ -452,9 +452,10 @@ fn floor_int(x: f64) -> i64 {
 }
 
 impl CapacityModel {
-    /// The margin the in-use bound keeps free: the memory guard's soft floor (`soft_free_pct` of RAM) plus 1 GB.
-    pub fn mem_margin_gb(ram_gb: f64, soft_free_pct: f64) -> f64 {
-        ram_gb.max(0.0) * soft_free_pct.max(0.0) / 100.0 + 1.0
+    /// The margin the in-use bound keeps free: the memory guard's soft floor (`soft_free_pct` of RAM, at most
+    /// `soft_free_gb_max`) plus 1 GB.
+    pub fn mem_margin_gb(ram_gb: f64, floors: &crate::config::MemoryFloors) -> f64 {
+        floors.soft_free_gb(ram_gb).max(0.0) + 1.0
     }
 
     /// ```text
