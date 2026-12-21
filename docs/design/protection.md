@@ -313,7 +313,7 @@ what the node may still take (`CapacityModel::compute`; the heartbeat's `capacit
 cores       = perf + eff/2                       (physical cores; SMT threads never count)
 cpu         = cores − protection.reserved_cpu; ×0.75 at thermal fair, 0 at serious+; ≤ user_present_slots while present
 reserve     = ram − os_reserve − services − protection reservations − (someone present: user_reserve)
-in_use      = available + fleet resident − margin          margin = soft_free_pct × ram + 1 GB
+in_use      = available + fleet resident − margin          margin = min(soft_free_pct × ram, soft_free_gb_max) + 1 GB
 host_budget = min(reserve, in_use, cap.mem_gb − services)  (mem_binding: reserve | in_use | cap)
 mem_gb_free = host_budget − Σ running jobs' resources.mem_gb
 slots       = min(cpu, max_slots, floor(host_budget / job_mem_gb), cap.jobs, cap.cpu_cores / threads, protection.slots)
@@ -462,8 +462,8 @@ trainer; for a CPU-bound protected process `ipc_ratio` did (r = 0.97, full sign 
 | Longest pause before eviction | 10 min; `[node] max_pause_s` sets less (10 to 600 s) |
 | Pause probe | 6 s every 10 min, only while a `protect` rule is active |
 | `strict_yield` admission | after 15 min idle, one slot a minute |
-| Memory floors | soft 12 % free or swap +256 MB/min; hard 8 % free or swap +1 GB/min (swap growth only under 30 % free); reclaim 2 GB |
-| Capacity's in-use margin | the soft floor plus 1 GB |
+| Memory floors | soft 12 % free (at most 3 GB) or swap +256 MB/min; hard 8 % free (at most 2 GB) or swap +1 GB/min (swap growth only under 30 % free); reclaim 2 GB. The GB caps (`soft_free_gb_max`, `hard_free_gb_max`, 2.13.8) keep a percentage of a large RAM from holding back memory the machine does not need: 12 % of 128 GB was 15 GB |
+| Capacity's in-use margin | the soft floor plus 1 GB: at most 4 GB with the defaults |
 | Implicit owner stall (`moderate`, `strict_yield`) | `cpu_stall` at most 0.15 above the owner's own level |
 | Implicit signal smoothing | weight 0.1 a sample (about 20 s) |
 | `protect` window | 20 s |

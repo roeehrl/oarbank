@@ -111,7 +111,7 @@ else is confined.
      `/tmp`, `/private/var/tmp` and `/Users/Shared`; then root recreates the home (0700, the account's); when the account's wipe
      left something (per-user daemons' files it cannot remove), root makes a pass over the same directories, and a
      directory that holds nothing and that the system refuses to remove even for root (`~/Library/Preferences`,
-     `$TMPDIR/TemporaryItems`, `$TMPDIR/com.apple.trustd`) may stay (2.13.6); where macOS refuses even the listing, the link count says it holds nothing (2.13.7);
+     `$TMPDIR/TemporaryItems`, `$TMPDIR/com.apple.trustd`) may stay (2.13.6); where macOS refuses even the listing, the link count says it holds nothing (2.13.7); a directory the system seals against the account too (it may neither list nor create in it: `~/Library/ContainerManager` after an Xcode build) stays, since no job put anything there (2.13.8);
   5. the pf rules of the slot are removed.
   Any step that fails leaves the slot `quarantined` (reported, never leased) and the helper retries it every 5 minutes;
   `oarbank-node host-session-pool list` shows why. The model test (`host_session::model`) walks random interleavings of

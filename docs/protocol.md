@@ -1217,7 +1217,7 @@ Host protection's combined constraint includes:
 
 - owner rules matched by code-signing identity, bundle id, path or argv, with their process trees, that
   reserve, cap, lower, pause or evict fleet work;
-- the memory guard: soft floor at 12 % free, hard floor at 8 %;
+- the memory guard: soft floor at 12 % free (at most 3 GB), hard floor at 8 % (at most 2 GB);
 - in `moderate` and `strict_yield`, the dynamic controller.
 
 Running services are fleet work: their processes are never matched as the owner's, and host protection may stop a

@@ -224,7 +224,7 @@ fn clear_user_flags(p: &Path, flags: u32) {
 /// Root's pass over `dir` after the account's own wipe left something (macOS): remove every entry, depth first and
 /// never through a symlink; a directory that will not go stays only if `stays_harmlessly`. What still stayed, named.
 #[cfg(target_os = "macos")]
-pub fn root_empty(dir: &Path) -> Vec<String> {
+pub fn root_empty(dir: &Path, sealed: &dyn Fn(&Path) -> bool) -> Vec<String> {
     use std::os::macos::fs::MetadataExt;
     let mut left = vec![];
     let rd = match std::fs::read_dir(dir) {
@@ -233,6 +233,10 @@ pub fn root_empty(dir: &Path) -> Vec<String> {
         // macOS refuses a service even the listing of some of these directories, but not their link count, which
         // is two plus the entries they hold: one that holds nothing is left to the caller's removal
         Err(_) if std::fs::symlink_metadata(dir).is_ok_and(|m| holds_nothing(m.st_nlink())) => return left,
+        // one the system keeps for its own daemons (`~/Library/ContainerManager` after an Xcode build) is refused to
+        // the account as well: what the account can neither list nor write in, no job of it put anything into, and
+        // no later one reads; it stays with whatever the system keeps there
+        Err(err) if err.raw_os_error() == Some(libc::EPERM) && sealed(dir) => return left,
         // a directory root may not read and that holds something never stays
         Err(err) => return vec![format!("{}: {err}", dir.display())],
     };
@@ -247,7 +251,7 @@ pub fn root_empty(dir: &Path) -> Vec<String> {
             }
             continue;
         }
-        let inner = root_empty(&p);
+        let inner = root_empty(&p, sealed);
         if !inner.is_empty() {
             left.extend(inner);
             continue;
@@ -312,6 +316,35 @@ pub fn wipe_main(rest: &[String]) -> Result<i32> {
     }
 }
 
+/// Whether, at the account's uid, `dir` is sealed against it: it may neither list the directory nor create in it.
+pub fn sealed_to_me(dir: &Path) -> bool {
+    let perm = |e: &std::io::Error| e.raw_os_error() == Some(libc::EPERM) || e.kind() == std::io::ErrorKind::PermissionDenied;
+    let unlistable = std::fs::read_dir(dir).err().is_some_and(|e| perm(&e));
+    let probe = dir.join(".oarbank-seal-probe");
+    let uncreatable = match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            false
+        }
+        Err(e) => perm(&e),
+    };
+    unlistable && uncreatable
+}
+
+/// `host-session-sealed --as <uid> --path P`: exit 0 when P is sealed against the account (sealed_to_me), 1 when not,
+/// 2 when it cannot say.
+pub fn sealed_main(rest: &[String]) -> Result<i32> {
+    if let Err(e) = as_account(rest) {
+        eprintln!("host-session-sealed: {e}");
+        return Ok(2);
+    }
+    let Some(p) = flag(rest, "--path").map(PathBuf::from) else {
+        eprintln!("host-session-sealed: --path is required");
+        return Ok(2);
+    };
+    Ok(if sealed_to_me(&p) { 0 } else { 1 })
+}
+
 /// `host-session-probe --as <uid> --connect ADDR`: at the account's uid, connect to ADDR, a listener of the helper's
 /// on loopback. Exit 0 when it connects, 1 when it does not (refused or timed out), 2 when it cannot try. The helper
 /// runs it twice, without and with the account's rule (pf::proved).
@@ -362,6 +395,13 @@ mod tests {
         assert!(!stays_harmlessly(true, true, false), "not when the removal failed for another reason");
         assert!(!stays_harmlessly(false, true, true));
         assert!(holds_nothing(2) && !holds_nothing(3) && !holds_nothing(1));
+        // a directory the account may list or write in is not sealed against it
+        {
+            let t = tempfile::tempdir().unwrap();
+            assert!(!sealed_to_me(t.path()));
+            assert!(std::fs::read_dir(t.path()).unwrap().next().is_none(), "the probe leaves nothing");
+            assert_eq!(sealed_main(&s(&["--as", &(me + 1).to_string(), "--path", "/"])).unwrap(), 2);
+        }
         #[cfg(target_os = "macos")]
         {
             // root's pass removes what it can, the account's own locked entries included, and names nothing
@@ -379,7 +419,7 @@ mod tests {
             assert_eq!(std::fs::metadata(t.path().join("a/b")).unwrap().st_nlink(), 3);
             std::fs::create_dir(t.path().join("e")).unwrap();
             assert!(holds_nothing(std::fs::metadata(t.path().join("e")).unwrap().st_nlink()));
-            assert_eq!(root_empty(t.path()), Vec::<String>::new());
+            assert_eq!(root_empty(t.path(), &|_| false), Vec::<String>::new());
             assert!(std::fs::read_dir(t.path()).unwrap().next().is_none());
             assert!(std::path::Path::new("/usr/bin").exists());
         }

@@ -7,9 +7,28 @@ fn m(used: f64, pressure: i32) -> MemorySignals {
     MemorySignals::new(64.0, used, pressure)
 }
 
+/// The percentages alone, without the GB caps: what these 64 GB fixtures were written against.
+fn pct_floors() -> MemoryFloors {
+    MemoryFloors { soft_free_gb_max: f64::INFINITY, hard_free_gb_max: f64::INFINITY, ..MemoryFloors::default() }
+}
+
+#[test]
+fn the_gb_caps_lower_the_floors_on_a_large_machine() {
+    let floors = MemoryFloors::default();
+    let mut g = MemoryGuard::new();
+    // 64 GB: soft 3 GB, hard 2 GB; 6 GB free (9.4 %) was soft under the percentages and is clear now
+    assert_eq!(g.update(&m(58.0, 0), &floors, 0.0).0, GuardLevel::Clear);
+    assert_eq!(g.update(&m(61.5, 0), &floors, 2.0).0, GuardLevel::Soft);
+    assert_eq!(g.reason, "free 3.9% < 4.7%");
+    assert_eq!(g.update(&m(62.5, 0), &floors, 4.0).0, GuardLevel::Hard);
+    // a 24 GB machine keeps its percentages (12 % is 2.9 GB, under the cap)
+    let mut s = MemoryGuard::new();
+    assert_eq!(s.update(&MemorySignals::new(24.0, 21.5, 0), &floors, 0.0).0, GuardLevel::Soft);
+}
+
 #[test]
 fn soft_and_hard_floors() {
-    let floors = MemoryFloors::default();
+    let floors = pct_floors();
     let mut g = MemoryGuard::new();
     assert_eq!(g.update(&m(40.0, 0), &floors, 0.0).0, GuardLevel::Clear);
     assert_eq!(g.update(&m(57.0, 0), &floors, 2.0).0, GuardLevel::Soft); // 10.9 % free
@@ -27,7 +46,7 @@ fn soft_and_hard_floors() {
 
 #[test]
 fn swap_growth_and_stale_signals() {
-    let floors = MemoryFloors::default();
+    let floors = pct_floors();
     let mut g = MemoryGuard::new();
     // 50 of 64 GB used: 21.9 % free, under 2.5 × the soft floor, so growing swap is pressure
     g.update(&m(50.0, 0).with_swap(1.0), &floors, 0.0);
@@ -65,12 +84,12 @@ fn swap_growth_with_plenty_free_is_not_pressure() {
 
 #[test]
 fn reasons_name_every_cause() {
-    let floors = MemoryFloors::default();
+    let floors = pct_floors();
     let mut g = MemoryGuard::new();
     g.update(&m(62.0, 3), &floors, 0.0);
     assert_eq!(
         g.reason,
-        "pressure warning; free 3.1% < 12%; pressure critical; free 3.1% < 8%"
+        "pressure warning; free 3.1% < 12.0%; pressure critical; free 3.1% < 8.0%"
     );
     assert_eq!(g.level.as_str(), "hard");
 }

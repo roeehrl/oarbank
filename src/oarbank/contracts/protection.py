@@ -36,6 +36,10 @@ class MemoryGuard(_M):
     # memory pressure.
     soft_free_pct: Annotated[float, Field(gt=0, lt=100)] = 12
     hard_free_pct: Annotated[float, Field(gt=0, lt=100)] = 8
+    # The floors never ask for more free memory than this, GB, however large the RAM (with the in-use margin's 1 GB,
+    # at most 4 GB is held back by default).
+    soft_free_gb_max: NonNeg = 3
+    hard_free_gb_max: NonNeg = 2
     swap_growth_soft_mb_min: NonNeg = 256
     swap_growth_hard_mb_min: NonNeg = 1024
     min_reclaim_gb: NonNeg = 2
@@ -44,6 +48,8 @@ class MemoryGuard(_M):
     def _order(self):
         if self.hard_free_pct >= self.soft_free_pct:
             raise ValueError("memory.hard_free_pct must be below soft_free_pct")
+        if self.hard_free_gb_max > self.soft_free_gb_max:
+            raise ValueError("memory.hard_free_gb_max must not be above soft_free_gb_max")
         return self
 
 

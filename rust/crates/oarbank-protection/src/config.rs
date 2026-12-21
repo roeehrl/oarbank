@@ -112,6 +112,10 @@ pub struct MemoryFloors {
     /// 64 GB Mac in 34 % of samples without any memory pressure, so the defaults are 12 % soft and 8 % hard.
     pub soft_free_pct: f64,
     pub hard_free_pct: f64,
+    /// The floors never ask for more free memory than this, GB, however large the RAM: a percentage of a 128 GB Mac
+    /// held back 15 GB it did not need. With the in-use margin's 1 GB, the margin is at most 4 GB by default.
+    pub soft_free_gb_max: f64,
+    pub hard_free_gb_max: f64,
     pub swap_growth_soft_mb_min: f64,
     pub swap_growth_hard_mb_min: f64,
     pub min_reclaim_gb: f64,
@@ -122,6 +126,8 @@ impl Default for MemoryFloors {
         Self {
             soft_free_pct: 12.0,
             hard_free_pct: 8.0,
+            soft_free_gb_max: 3.0,
+            hard_free_gb_max: 2.0,
             swap_growth_soft_mb_min: 256.0,
             swap_growth_hard_mb_min: 1024.0,
             min_reclaim_gb: 2.0,
@@ -141,6 +147,12 @@ impl MemoryFloors {
         if let Some(v) = f64_of(get(j, "hard_free_pct")) {
             m.hard_free_pct = v;
         }
+        if let Some(v) = f64_of(get(j, "soft_free_gb_max")) {
+            m.soft_free_gb_max = v;
+        }
+        if let Some(v) = f64_of(get(j, "hard_free_gb_max")) {
+            m.hard_free_gb_max = v;
+        }
         if let Some(v) = f64_of(get(j, "swap_growth_soft_mb_min")) {
             m.swap_growth_soft_mb_min = v;
         }
@@ -153,11 +165,24 @@ impl MemoryFloors {
         m
     }
 
-    /// Stricter on every field: higher free-% floors, lower swap-growth thresholds, larger reclaim.
+    /// The soft and hard floors on a machine with this much RAM, % free: the percentages, capped at the GB maxima.
+    pub fn floors_pct(&self, ram_gb: f64) -> (f64, f64) {
+        let cap = |pct: f64, gb: f64| if ram_gb > 0.0 { pct.min(gb.max(0.0) / ram_gb * 100.0) } else { pct };
+        (cap(self.soft_free_pct, self.soft_free_gb_max), cap(self.hard_free_pct, self.hard_free_gb_max))
+    }
+
+    /// The soft floor in GB on a machine with this much RAM.
+    pub fn soft_free_gb(&self, ram_gb: f64) -> f64 {
+        ram_gb.max(0.0) * self.floors_pct(ram_gb).0 / 100.0
+    }
+
+    /// Stricter on every field: higher free-% floors and GB maxima, lower swap-growth thresholds, larger reclaim.
     pub fn union(&self, o: &MemoryFloors) -> MemoryFloors {
         MemoryFloors {
             soft_free_pct: self.soft_free_pct.max(o.soft_free_pct),
             hard_free_pct: self.hard_free_pct.max(o.hard_free_pct),
+            soft_free_gb_max: self.soft_free_gb_max.max(o.soft_free_gb_max),
+            hard_free_gb_max: self.hard_free_gb_max.max(o.hard_free_gb_max),
             swap_growth_soft_mb_min: self.swap_growth_soft_mb_min.min(o.swap_growth_soft_mb_min),
             swap_growth_hard_mb_min: self.swap_growth_hard_mb_min.min(o.swap_growth_hard_mb_min),
             min_reclaim_gb: self.min_reclaim_gb.max(o.min_reclaim_gb),
@@ -168,6 +193,8 @@ impl MemoryFloors {
         Value::Object(obj([
             ("soft_free_pct", num(self.soft_free_pct)),
             ("hard_free_pct", num(self.hard_free_pct)),
+            ("soft_free_gb_max", num(self.soft_free_gb_max)),
+            ("hard_free_gb_max", num(self.hard_free_gb_max)),
             ("swap_growth_soft_mb_min", num(self.swap_growth_soft_mb_min)),
             ("swap_growth_hard_mb_min", num(self.swap_growth_hard_mb_min)),
             ("min_reclaim_gb", num(self.min_reclaim_gb)),

@@ -274,7 +274,7 @@ impl Protection {
             ci.available_gb = Some((m.ram_gb - m.used_gb).max(0.0));
         }
         ci.fleet_resident_gb = fleet_resident;
-        ci.mem_margin_gb = P::CapacityModel::mem_margin_gb(m.ram_gb, self.ctrl.config().memory.soft_free_pct);
+        ci.mem_margin_gb = P::CapacityModel::mem_margin_gb(m.ram_gb, &self.ctrl.config().memory);
         ci.live_attempts = live;
         ci.used_cpu = used_cpu + self.workload_reserved.0;
         ci.used_mem_gb = used_mem;
