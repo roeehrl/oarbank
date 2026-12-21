@@ -4,9 +4,9 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
-## 2.13.6 (2026-12-21)
+## 2.13.7 (2026-12-21)
 
-A fix release for 2.13, for the node's launcher. 2.13.2 to 2.13.5 were tagged but not published; their fixes are below
+A fix release for 2.13, for the node's launcher. 2.13.2 to 2.13.6 were tagged but not published; their fixes are below
 and in this release.
 
 - **A host-session slot is clean again after a job that used TLS.** Per-user system daemons leave things in the slot
@@ -17,7 +17,9 @@ and in this release.
   entries included. macOS refuses to remove a few of these directories even for root running as a service; such a
   directory may stay once it holds nothing. Anything else that stays, and any directory root cannot read, still
   quarantines the slot. Slots quarantined for this reason are cleaned when the helper restarts with the upgrade.
-  (2.13.5 had root's pass but let only flagged directories stay, so a slot could remain quarantined.)
+  macOS refuses a service even the listing of one of them (`$TMPDIR/TemporaryItems`); there the directory's link
+  count tells that it holds nothing. (2.13.5 let only flagged directories stay and 2.13.6 needed to list each one, so
+  a slot could remain quarantined.)
 - **A slot is not quarantined because its job's work directory was deleted during cleanup.** The agent deletes an
   attempt's work directory when the attempt ends, while the helper is still handing the directory's entries back to
   the agent's account. An entry that is already gone is no longer counted as a failure.

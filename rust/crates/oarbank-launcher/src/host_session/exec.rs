@@ -203,6 +203,13 @@ pub fn stays_harmlessly(is_dir: bool, holds_nothing: bool, refused_to_root: bool
     is_dir && holds_nothing && refused_to_root
 }
 
+/// Whether a directory with this link count holds nothing: on the Mac's filesystems a directory's count is two plus
+/// its entries, files included.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn holds_nothing(nlink: u64) -> bool {
+    nlink == 2
+}
+
 /// Clear the flags an account can set on its own entries (`uchg`, `uappnd`, ...), which would refuse root's removal.
 #[cfg(target_os = "macos")]
 fn clear_user_flags(p: &Path, flags: u32) {
@@ -223,7 +230,10 @@ pub fn root_empty(dir: &Path) -> Vec<String> {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return left,
-        // a directory root may not read could hold anything: it never stays
+        // macOS refuses a service even the listing of some of these directories, but not their link count, which
+        // is two plus the entries they hold: one that holds nothing is left to the caller's removal
+        Err(_) if std::fs::symlink_metadata(dir).is_ok_and(|m| holds_nothing(m.st_nlink())) => return left,
+        // a directory root may not read and that holds something never stays
         Err(err) => return vec![format!("{}: {err}", dir.display())],
     };
     for e in rd.flatten() {
@@ -351,6 +361,7 @@ mod tests {
         assert!(!stays_harmlessly(true, false, true), "not while it holds anything");
         assert!(!stays_harmlessly(true, true, false), "not when the removal failed for another reason");
         assert!(!stays_harmlessly(false, true, true));
+        assert!(holds_nothing(2) && !holds_nothing(3) && !holds_nothing(1));
         #[cfg(target_os = "macos")]
         {
             // root's pass removes what it can, the account's own locked entries included, and names nothing
@@ -363,6 +374,11 @@ mod tests {
             let c = std::ffi::CString::new(locked.as_os_str().as_bytes()).unwrap();
             assert_eq!(unsafe { libc::lchflags(c.as_ptr(), 0x2) }, 0, "uchg");
             std::os::unix::fs::symlink("/usr", t.path().join("link")).unwrap();
+            // the count this relies on: two for an empty directory, one more for each entry
+            use std::os::macos::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(t.path().join("a/b")).unwrap().st_nlink(), 3);
+            std::fs::create_dir(t.path().join("e")).unwrap();
+            assert!(holds_nothing(std::fs::metadata(t.path().join("e")).unwrap().st_nlink()));
             assert_eq!(root_empty(t.path()), Vec::<String>::new());
             assert!(std::fs::read_dir(t.path()).unwrap().next().is_none());
             assert!(std::path::Path::new("/usr/bin").exists());
