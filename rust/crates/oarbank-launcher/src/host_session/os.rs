@@ -473,15 +473,22 @@ impl HostOs for MacOs {
                 }
             }
         }
+        // the agent deletes an attempt's work directory when the attempt ends, so entries may go while this walks
+        // them: one that is gone needs nothing handed back
+        let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
         for (p, m) in walk(root, false) {
             if m.uid() == slot.uid {
                 if let Err(e) = std::os::unix::fs::lchown(&p, Some(reg.agent_uid), Some(reg.agent_gid)) {
-                    errs.push(format!("chown {}: {e}", p.display()));
+                    if !gone(&e) {
+                        errs.push(format!("chown {}: {e}", p.display()));
+                    }
                 }
             }
             if !m.file_type().is_symlink() {
                 if let Err(e) = acl::remove(&p, slot.uid) {
-                    errs.push(format!("acl {}: {e}", p.display()));
+                    if !gone(&e) {
+                        errs.push(format!("acl {}: {e}", p.display()));
+                    }
                 }
             }
         }
