@@ -4,6 +4,11 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## 2.13.12 (2026-12-22)
+
+2.13.11 with one of its tests corrected; the programs are the same. The test checked macOS paths on Windows too, which
+stopped 2.13.11's Linux and Windows packages from being built, so 2.13.11 was not published.
+
 ## 2.13.11 (2026-12-22)
 
 A release for 2.13, for nodes on macOS that run host sessions.
