@@ -2,6 +2,8 @@
 //! and executes a command, and the three small jobs the helper starts at the account's uid so that they can only ever
 //! reach what that account can: the kill sweep, the wipe and the network proof. Each refuses to run as root.
 
+#[cfg(test)]
+use super::empty::{holds_nothing, stays_harmlessly};
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -193,83 +195,6 @@ pub fn dirs_main(rest: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-/// Whether what stayed after root's pass is nothing of the account's: a directory that holds nothing (or only
-/// directories that stay the same way) and that the system refuses to remove even for root, with the account's own
-/// file flags cleared. Per-user daemons make them and macOS guards them by path or by a system flag
-/// (`~/Library/Preferences`, `$TMPDIR/TemporaryItems`, `$TMPDIR/com.apple.trustd`). The account cannot make a
-/// directory root is refused, so nothing but these fixed names passes through to the next session.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn stays_harmlessly(is_dir: bool, holds_nothing: bool, refused_to_root: bool) -> bool {
-    is_dir && holds_nothing && refused_to_root
-}
-
-/// Whether a directory with this link count holds nothing: on the Mac's filesystems a directory's count is two plus
-/// its entries, files included.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn holds_nothing(nlink: u64) -> bool {
-    nlink == 2
-}
-
-/// Clear the flags an account can set on its own entries (`uchg`, `uappnd`, ...), which would refuse root's removal.
-#[cfg(target_os = "macos")]
-fn clear_user_flags(p: &Path, flags: u32) {
-    use std::os::unix::ffi::OsStrExt;
-    if flags & 0xffff != 0 {
-        if let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) {
-            unsafe { libc::lchflags(c.as_ptr(), flags & !0xffff) };
-        }
-    }
-}
-
-/// Root's pass over `dir` after the account's own wipe left something (macOS): remove every entry, depth first and
-/// never through a symlink; a directory that will not go stays only if `stays_harmlessly`. What still stayed, named.
-#[cfg(target_os = "macos")]
-pub fn root_empty(dir: &Path, sealed: &dyn Fn(&Path) -> bool) -> Vec<String> {
-    use std::os::macos::fs::MetadataExt;
-    let mut left = vec![];
-    let rd = match std::fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return left,
-        // macOS refuses a service even the listing of some of these directories, but not their link count, which
-        // is two plus the entries they hold: one that holds nothing is left to the caller's removal
-        Err(_) if std::fs::symlink_metadata(dir).is_ok_and(|m| holds_nothing(m.st_nlink())) => return left,
-        // one the system keeps for its own daemons (`~/Library/ContainerManager` after an Xcode build) is refused to
-        // the account as well: what the account can neither list nor write in, no job of it put anything into, and
-        // no later one reads; it stays with whatever the system keeps there
-        Err(err) if err.raw_os_error() == Some(libc::EPERM) && sealed(dir) => return left,
-        // a directory root may not read and that holds something never stays
-        Err(err) => return vec![format!("{}: {err}", dir.display())],
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
-        clear_user_flags(&p, m.st_flags());
-        if !m.is_dir() {
-            match std::fs::remove_file(&p) {
-                Err(err) if err.kind() != std::io::ErrorKind::NotFound => left.push(format!("{}: {err}", p.display())),
-                _ => {}
-            }
-            continue;
-        }
-        let inner = root_empty(&p, sealed);
-        if !inner.is_empty() {
-            left.extend(inner);
-            continue;
-        }
-        match std::fs::remove_dir(&p) {
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                // everything in it is gone or stays harmlessly itself (then it is "not empty"); refused is EPERM
-                let refused = matches!(err.raw_os_error(), Some(libc::EPERM) | Some(libc::ENOTEMPTY));
-                if !stays_harmlessly(true, true, refused) {
-                    left.push(format!("{}: {err}", p.display()));
-                }
-            }
-            _ => {}
-        }
-    }
-    left
-}
-
 /// The shared world-writable places an account may have left entries in.
 pub const SHARED_DIRS: &[&str] = &["/tmp", "/private/var/tmp", "/Users/Shared"];
 
@@ -419,7 +344,7 @@ mod tests {
             assert_eq!(std::fs::metadata(t.path().join("a/b")).unwrap().st_nlink(), 3);
             std::fs::create_dir(t.path().join("e")).unwrap();
             assert!(holds_nothing(std::fs::metadata(t.path().join("e")).unwrap().st_nlink()));
-            assert_eq!(root_empty(t.path(), &|_| false), Vec::<String>::new());
+            assert_eq!(super::super::empty::root_empty(t.path(), &|_| false), vec![]);
             assert!(std::fs::read_dir(t.path()).unwrap().next().is_none());
             assert!(std::path::Path::new("/usr/bin").exists());
         }

@@ -65,6 +65,8 @@ mkdir -p "$PAYLOAD"
 for b in oarbank-agent oarbank-launcher; do
     install -m 755 "$REPO/rust/target/$TARGET/release/$b" "$PAYLOAD/$b"
 done
+# the host-session cleanup, the one program an MDM may give Full Disk Access (docs/design/host-sessions.md, D67)
+install -m 700 "$REPO/rust/target/$TARGET/release/oarbank-hostsession-wipe" "$PAYLOAD/oarbank-hostsession-wipe"
 install -m 755 "$REPO/deploy/macos/oarbank-uninstall" "$PAYLOAD/oarbank-uninstall"
 # the join window: stdlib Python the runtime below runs, readable by everyone, written by root alone
 JOIN="$WORK/root/Library/Oarbank/share/join"
@@ -124,7 +126,7 @@ xcrun swiftc -O -parse-as-library -target "$ARCH-apple-macos15.0" -framework App
 # the package's architecture, and the runtime runs from elsewhere
 uv run --no-project --python 3.12 python "$REPO/scripts/check-package.py" --build-path "$WORK" --build-path "$(uv python dir)" \
     --platform "$PLATFORM" --run "$PAYLOAD/runtime=bin/python3" "$WORK/root" "$PAYLOAD/oarbank-agent" "$PAYLOAD/oarbank-launcher" \
-    "$APP/Contents/MacOS/Oarbank Node"
+    "$PAYLOAD/oarbank-hostsession-wipe" "$APP/Contents/MacOS/Oarbank Node"
 
 ID="${OARBANK_CODESIGN_IDENTITY:--}"
 for b in oarbank-agent oarbank-launcher; do
@@ -140,6 +142,13 @@ for b in oarbank-agent oarbank-launcher; do
     [[ "$signed" == *"Identifier=dev.codonic.$b"* && "$signed" == *"Info.plist entries="* ]] \
         || { echo "$b is not signed with its Info.plist as dev.codonic.$b" >&2; exit 1; }
 done
+# the privacy profile names this program by its path and this identifier
+if [[ "$ID" == "-" ]]; then
+    codesign --force --identifier dev.codonic.oarbank-hostsession-wipe --sign - "$PAYLOAD/oarbank-hostsession-wipe"
+else
+    codesign --force --options runtime --timestamp --identifier dev.codonic.oarbank-hostsession-wipe --sign "$ID" "$PAYLOAD/oarbank-hostsession-wipe"
+fi
+codesign --verify --strict "$PAYLOAD/oarbank-hostsession-wipe"
 # every Mach-O file of the runtime, signed like the binaries; its interpreter with deploy/macos/python.entitlements
 # (library validation off, so the hardened interpreter loads the wheels modules install from PyPI, whose code is signed
 # ad hoc or by other teams; scripts/macos-codesign.sh, docs/release-signing.md "macOS code signatures")
