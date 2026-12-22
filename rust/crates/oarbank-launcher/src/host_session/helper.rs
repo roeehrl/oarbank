@@ -405,6 +405,7 @@ fn lease_loop<R: BufRead>(h: &Arc<Helper>, conn: &Arc<Conn>, r: &mut R, lease: u
     let running = Arc::new(AtomicBool::new(false));
     let ended = Arc::new(AtomicBool::new(false));
     home_watch(h.clone(), conn.clone(), lease, ended.clone());
+    let mut cpu = super::os::CpuMeter::default();
     while let Some(req) = read_line(r) {
         let op = req["op"].as_str().unwrap_or("").to_string();
         let Some(l) = h.leases.lock().unwrap().get(&lease).cloned() else { break };
@@ -468,8 +469,10 @@ fn lease_loop<R: BufRead>(h: &Arc<Helper>, conn: &Arc<Conn>, r: &mut R, lease: u
             }
             "usage" => {
                 let u = h.os.usage(&l.slot);
+                // the session's CPU time so far, exited processes included: it only grows (CpuMeter)
+                let total = if u.per_pid.is_empty() { u.cpu_s } else { cpu.total(&u.per_pid) };
                 reply(json!({"ok": true, "pids": u.pids, "procs": u.pids.len(), "footprint_bytes": u.footprint_bytes,
-                             "cpu_s": (u.cpu_s * 1000.0).round() / 1000.0}));
+                             "cpu_s": (total * 1000.0).round() / 1000.0}));
             }
             _ => reply(json!({"ok": false, "error": "bad_request", "detail": format!("unknown op {op:?}")})),
         }
