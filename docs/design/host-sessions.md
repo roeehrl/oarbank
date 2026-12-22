@@ -68,7 +68,7 @@ else is confined.
     nothing of the owner's is edited), pf enabled with a reference token (`pfctl -E`, released with `pfctl -X`), one
     `user <uid>` block per slot: `none` blocks every TCP and UDP socket of the account with a reset; `allowlist` passes
     only TCP to `127.0.0.1:<the attempt's proxy port>` and blocks the rest, and the agent's per-attempt egress proxy
-    enforces the module's `sandbox.net.allow` exactly as for its runner; `open` blocks loopback and link-local only.
+    enforces the module's `sandbox.net.allow` exactly as for its runner; `open` blocks link-local, and loopback except its ephemeral ports (49152–65535, where a listener bound to port 0 lands; 2.13.10): a session reaches its own such listeners, and so would reach any of the host's on those ports, since pf sees loopback only on the way out and by the sender's uid. Services on fixed ports stay out of reach.
   - The helper proves enforcement before it offers a mode, by difference: at start it listens on a loopback port of
     its own and has a free slot's account connect to it twice, first without a rule (the control: it must connect and
     the listener must see it) and then under that account's `none` rule (it must not connect and the listener must see
@@ -295,7 +295,7 @@ free now is never a fact: the coordinator counts the attempts that hold one. `oa
 | A module reads its own secrets through the session | The secrets file is in `.grants/` (0700 the agent's), excluded from the share; the session's environment is only what the runner passes |
 | A module persists (launch agents, cron, login items, files outside home) | Every process of the uid is killed at the end; home and per-user temporary directories are wiped; the account has no password and no shell, so nobody logs in as it; files it left in other world-writable places it could reach (beyond `/tmp`, `/private/var/tmp`, `/Users/Shared`) remain, owned by an account that never runs anything again outside a session |
 | A module escalates to root | Out of scope beyond the OS's own: a non-admin account, no sudo; a local privilege escalation in macOS is as much a risk as for any user account. Highest trust says this |
-| A module talks to the owner's local services | pf blocks the account's loopback and link-local traffic in every mode (except the attempt's proxy port in `allowlist`) |
+| A module talks to the owner's local services | pf blocks the account's loopback and link-local traffic in every mode, except the attempt's proxy port in `allowlist` and loopback's ephemeral ports (49152–65535) in `open`: a host service listening on one of those is reachable from an `open` session (accepted 22 Dec 2026, so that tests reach their own listeners without a race) |
 | Network egress beyond the grant | pf per uid, proven at start; ICMP and VM NAT traffic are not filtered (disclosed) |
 | A compromised agent | Can lease only accounts an administrator pooled, run as them and share only its own directories; it cannot add accounts, change the registry (root's) or touch other uids |
 | A compromised coordinator | Cannot sign statements (signing mode), cannot create pools, cannot override the managed key |

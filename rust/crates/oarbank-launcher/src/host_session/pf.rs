@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 
 pub const ANCHOR: &str = "com.apple/oarbank.hostsession";
 const LOCAL: &str = "{ 127.0.0.0/8, ::1, 169.254.0.0/16, fe80::/10 }";
+/// macOS's ephemeral port range (`net.inet.ip.portrange.first`..`last`): where a listener bound to port 0 lands.
+pub const EPHEMERAL: &str = "49152:65535";
 
 /// What one leased slot may reach.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,7 +19,10 @@ pub enum Net {
     None,
     /// Only TCP to the attempt's egress proxy on 127.0.0.1.
     Allowlist { proxy_port: u16 },
-    /// Anything but loopback and link-local.
+    /// Anything but link-local, and loopback only to the ephemeral ports (2.13.10): a session reaches the listeners it
+    /// binds to port 0, as tests do, while the host's services on fixed ports stay out of reach. pf sees loopback only
+    /// on the way out and by the sender's uid, so it cannot tell the session's own listeners from the host's: any
+    /// listener of the host's on an ephemeral port is reachable too (the owner's choice, 22 Dec 2026).
     Open,
 }
 
@@ -43,7 +48,12 @@ pub fn rules(slots: &BTreeMap<u32, Net>) -> String {
                 out.push_str(&format!("pass out quick on lo0 proto tcp from any to 127.0.0.1 port {proxy_port} user {uid}\n"));
                 out.push_str(&format!("block return out quick proto {{ tcp, udp }} all user {uid}\n"));
             }
-            Net::Open => out.push_str(&format!("block return out quick proto {{ tcp, udp }} from any to {LOCAL} user {uid}\n")),
+            Net::Open => {
+                // `flags any`: a TCP listener of the session's answers with its own uid, so its SYN-ACK and every later
+                // segment must match too, not only the first SYN (pf's default `flags S/SA`)
+                out.push_str(&format!("pass out quick proto {{ tcp, udp }} from any to {{ 127.0.0.0/8, ::1 }} port {EPHEMERAL} user {uid} flags any keep state\n"));
+                out.push_str(&format!("block return out quick proto {{ tcp, udp }} from any to {LOCAL} user {uid}\n"));
+            }
         }
     }
     out
@@ -119,8 +129,10 @@ mod tests {
         let allow = t.find("pass out quick on lo0 proto tcp from any to 127.0.0.1 port 50123 user 602").unwrap();
         let block = t.find("block return out quick proto { tcp, udp } all user 602").unwrap();
         assert!(allow < block, "the proxy is passed before everything else is blocked");
-        assert!(t.contains("block return out quick proto { tcp, udp } from any to { 127.0.0.0/8, ::1, 169.254.0.0/16, fe80::/10 } user 603"));
-        assert!(!t.contains("pass out quick proto"), "open passes nothing itself: the rest of the ruleset decides");
+        let own = t.find("pass out quick proto { tcp, udp } from any to { 127.0.0.0/8, ::1 } port 49152:65535 user 603 flags any keep state").unwrap();
+        let local = t.find("block return out quick proto { tcp, udp } from any to { 127.0.0.0/8, ::1, 169.254.0.0/16, fe80::/10 } user 603").unwrap();
+        assert!(own < local, "open passes loopback's ephemeral ports before the rest of loopback and link-local is blocked");
+        assert!(!t.contains("user 601 flags any") && !t.contains("49152:65535 user 602"), "none and allowlist pass no loopback of their own");
         assert_eq!(rules(&BTreeMap::new()).lines().filter(|l| !l.starts_with('#')).count(), 0);
         assert_eq!(Net::parse("allowlist", None).unwrap_err(), "network allowlist needs the attempt's proxy port");
         assert!(Net::parse("any", None).is_err());

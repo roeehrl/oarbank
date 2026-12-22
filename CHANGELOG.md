@@ -4,6 +4,17 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## 2.13.10 (2026-12-22)
+
+A release for 2.13, for the node's launcher.
+
+- **A host session in `open` network mode reaches its own loopback listeners.** `open` blocked all loopback, so a
+  test that listens on 127.0.0.1 and dials itself failed inside a session. pf on macOS sees loopback traffic only on
+  the way out and by the sender's account, so it cannot tell the session's own listeners from the host's; `open` now
+  passes loopback to the ephemeral ports (49152–65535), where a listener bound to port 0 lands, and still blocks
+  loopback's other ports and link-local. A service of the host's that listens on an ephemeral loopback port is
+  reachable from an `open` session. `none` and `allowlist` are unchanged.
+
 ## 2.13.9 (2026-12-22)
 
 A fix release for 2.13, for the node's launcher.
