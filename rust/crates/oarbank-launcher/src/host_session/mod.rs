@@ -15,6 +15,8 @@
 //!
 //! The agent stays unprivileged; a lease lives exactly as long as the agent's connection that holds it.
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub mod empty;
 pub mod exec;
 #[cfg(unix)]
 pub mod helper;

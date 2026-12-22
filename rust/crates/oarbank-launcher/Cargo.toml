@@ -3,6 +3,7 @@ name = "oarbank-launcher"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+default-run = "oarbank-launcher"
 
 [dependencies]
 anyhow.workspace = true

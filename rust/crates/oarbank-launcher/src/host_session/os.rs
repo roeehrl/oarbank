@@ -414,6 +414,55 @@ impl MacOs {
     }
 }
 
+/// Run `tool --uid <uid> <paths>` as root and as a program responsible for itself: macOS judges a child's access to
+/// guarded directories by the program responsible for it, by default its parent, so only this way does the tool act
+/// under its own Full Disk Access, and nothing else the helper starts does. `Command` has no such attribute, hence
+/// posix_spawn; the call is looked up, not linked, so a system without it only loses the tool.
+#[cfg(target_os = "macos")]
+fn run_on_its_own(tool: &Path, uid: u32, paths: &[&Path]) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = |b: &[u8]| CString::new(b).map_err(|e| e.to_string());
+    let exe = c(tool.as_os_str().as_bytes())?;
+    let mut args = vec![exe.clone(), c(b"--uid")?, c(uid.to_string().as_bytes())?];
+    for p in paths {
+        args.push(c(p.as_os_str().as_bytes())?);
+    }
+    let mut argv: Vec<*mut libc::c_char> = args.iter().map(|a| a.as_ptr() as *mut _).collect();
+    argv.push(std::ptr::null_mut());
+    let env = [std::ptr::null_mut::<libc::c_char>()];
+    let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"responsibility_spawnattrs_setdisclaim".as_ptr()) };
+    if sym.is_null() {
+        return Err("this macOS cannot start a program responsible for itself".into());
+    }
+    let disclaim: unsafe extern "C" fn(*mut libc::posix_spawnattr_t, libc::c_int) -> libc::c_int = unsafe { std::mem::transmute(sym) };
+    let mut pid: libc::pid_t = 0;
+    let err = |what: &str, n: i32| format!("{what}: {}", std::io::Error::from_raw_os_error(n));
+    unsafe {
+        let mut attr: libc::posix_spawnattr_t = std::mem::zeroed();
+        let n = libc::posix_spawnattr_init(&mut attr);
+        if n != 0 {
+            return Err(err("posix_spawnattr_init", n));
+        }
+        let mut n = disclaim(&mut attr, 1);
+        if n == 0 {
+            n = libc::posix_spawn(&mut pid, exe.as_ptr(), std::ptr::null(), &attr, argv.as_ptr(), env.as_ptr());
+        }
+        libc::posix_spawnattr_destroy(&mut attr);
+        if n != 0 {
+            return Err(err("start", n));
+        }
+    }
+    let mut st = 0;
+    while unsafe { libc::waitpid(pid, &mut st, 0) } < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(format!("waitpid: {e}"));
+        }
+    }
+    if libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0 { Ok(()) } else { Err(format!("ended with status {st:#x}")) }
+}
+
 #[cfg(target_os = "macos")]
 impl HostOs for MacOs {
     fn check_account(&self, slot: &Slot) -> Result<(), String> {
@@ -535,15 +584,30 @@ impl HostOs for MacOs {
             // what the account could not remove itself (per-user daemons' protected directories, a keychain): root's
             // pass over the home and the account's temporary and cache directories. Every process of the account is
             // dead by now (clean), so nothing races it.
-            let mut left = vec![];
-            for d in std::iter::once(slot.home.clone()).chain(self.user_dirs(slot)) {
-                let sealed = |p: &Path| {
-                    let path = p.display().to_string();
-                    matches!(self.as_account(slot, &["host-session-sealed", "--path", &path]), Ok((0, _)))
-                };
-                left.extend(super::exec::root_empty(&d, &sealed));
+            let dirs: Vec<PathBuf> = std::iter::once(slot.home.clone()).chain(self.user_dirs(slot)).collect();
+            let sealed = |p: &Path| {
+                let path = p.display().to_string();
+                matches!(self.as_account(slot, &["host-session-sealed", "--path", &path]), Ok((0, _)))
+            };
+            let pass = || dirs.iter().flat_map(|d| super::empty::root_empty(d, &sealed)).collect::<Vec<_>>();
+            let mut left = pass();
+            if !left.is_empty() {
+                // what macOS refuses root without Full Disk Access: the one program that may hold it empties exactly
+                // those paths, and this pass then judges the result as before
+                let tool = self.exe.with_file_name("oarbank-hostsession-wipe");
+                if tool.exists() {
+                    let paths: Vec<&Path> = left.iter().map(|(p, _)| p.as_path()).collect();
+                    if let Err(e) = run_on_its_own(&tool, slot.uid, &paths) {
+                        eprintln!("oarbank host-session-helper: {}: {e}", tool.display());
+                    }
+                    left = pass();
+                }
             }
-            r = if left.is_empty() { Ok(()) } else { Err(format!("wipe: left {}", left.join("; "))) };
+            r = if left.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("wipe: left {}", left.iter().map(|(p, e)| format!("{}: {e}", p.display())).collect::<Vec<_>>().join("; ")))
+            };
         }
         std::fs::create_dir_all(&slot.home).map_err(|e| format!("{home}: {e}"))?;
         std::os::unix::fs::chown(&slot.home, Some(slot.uid), Some(slot.gid)).map_err(|e| format!("{home}: {e}"))?;

@@ -4,6 +4,18 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## 2.13.11 (2026-12-22)
+
+A release for 2.13, for nodes on macOS that run host sessions.
+
+- **A host-session slot is cleaned even where macOS guards the account's directories.** An Xcode build can leave
+  something in a directory macOS lets no program without Full Disk Access read, root's included, and the slot was then
+  quarantined. A new program, `/Library/Oarbank/bin/oarbank-hostsession-wipe`, empties exactly what the cleanup was
+  refused. Give it Full Disk Access with a privacy (PPPC) profile from an MDM: `SystemPolicyAllFiles` for that path,
+  signed as `dev.codonic.oarbank-hostsession-wipe` by team `J9WSQUD2PU`. Only that program gets the access: it runs only
+  as root and only on a slot account's own directories, and the helper, the agent and the sessions do not inherit it.
+  Without the grant nothing changes.
+
 ## 2.13.10 (2026-12-22)
 
 A release for 2.13, for the node's launcher.
