@@ -113,7 +113,7 @@ pub fn may_empty(path: &Path, name: &str, uid: u32, home: &Path, owner: &dyn Fn(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))] // the paths are macOS's: not absolute on Windows
 mod tests {
     use super::*;
 
