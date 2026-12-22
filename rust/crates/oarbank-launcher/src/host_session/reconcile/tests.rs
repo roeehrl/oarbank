@@ -634,7 +634,7 @@ fn the_command_runs_in_test_mode() {
     std::fs::write(w.agent_home.join("agent.json"), json!({"node_id": "n1"}).to_string()).unwrap();
     let (key, _) = oarbank_core::owner::sign_ed25519(&OWNER, b"");
     trust(&w, oarbank_core::fleet::Trust::signed(Some("f1".into()), 1, vec![key], 0.0, "test"));
-    request(&w, &statement(2, json!({"host_session_pools": {"ci": {"slots": 2}}})), &OWNER);
+    request(&w, &statement(2, json!({"host_session_pools": {"ci": {"slots": 2, "home_max_gb": 1}}})), &OWNER);
     let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     assert_eq!(main(&args(&[])).unwrap(), 2, "--once is required");
     assert_eq!(main(&args(&["--once", "--dry-run"])).unwrap(), 0);

@@ -4,6 +4,16 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## 2.13.9 (2026-12-22)
+
+A fix release for 2.13, for the node's launcher.
+
+- **A busy host-session job no longer loses its lease.** The helper reported a session's CPU time as the highest sum
+  of its live processes, so the figure stopped growing once compilers began to exit, and the coordinator, which renews
+  an attempt's lease only while its CPU time grows, expired a job that was compiling flat out and granted a second
+  copy. The helper now counts the CPU time of the session's processes that have exited too, so the figure grows for as
+  long as the session works.
+
 ## 2.13.8 (2026-12-21)
 
 A fix release for 2.13, for the node's launcher and agent. 2.13.2 to 2.13.7 were tagged but not published; their fixes are below

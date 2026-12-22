@@ -31,7 +31,33 @@ pub struct RunSpec {
 pub struct Usage {
     pub pids: Vec<i32>,
     pub footprint_bytes: u64,
+    /// CPU seconds of the processes alive now (see `CpuMeter` for the session's total).
     pub cpu_s: f64,
+    /// Each live process's CPU seconds.
+    pub per_pid: Vec<(i32, f64)>,
+}
+
+/// The CPU time a session has used, counting processes that have exited: the live processes' sum falls whenever a
+/// compiler exits, and the coordinator renews an attempt's lease only while its CPU time grows. Monotonic.
+#[derive(Debug, Default)]
+pub struct CpuMeter {
+    last: std::collections::HashMap<i32, f64>,
+    gone: f64,
+}
+
+impl CpuMeter {
+    pub fn total(&mut self, per_pid: &[(i32, f64)]) -> f64 {
+        let now: std::collections::HashMap<i32, f64> = per_pid.iter().copied().collect();
+        // exited processes keep what they used; a pid whose time went down is a new process under a reused pid
+        for (pid, was) in self.last.iter() {
+            match now.get(pid) {
+                Some(cur) if *cur >= *was => {}
+                _ => self.gone += *was,
+            }
+        }
+        self.last = now;
+        self.gone + self.last.values().sum::<f64>()
+    }
 }
 
 pub trait HostOs: Send + Sync {
@@ -301,8 +327,10 @@ pub fn usage_of(pids: &[i32]) -> Usage {
         let mut ri: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
         let r = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, &mut ri as *mut _ as *mut libc::rusage_info_t) };
         if r == 0 {
+            let cpu = (ri.ri_user_time + ri.ri_system_time) as f64 * scale / 1e9;
             u.footprint_bytes += ri.ri_phys_footprint;
-            u.cpu_s += (ri.ri_user_time + ri.ri_system_time) as f64 * scale / 1e9;
+            u.cpu_s += cpu;
+            u.per_pid.push((pid, cpu));
         }
     }
     u
@@ -806,5 +834,17 @@ mod tests {
         assert!(pids.contains(&(std::process::id() as i32)), "this test's own process is listed by its uid");
         let u = usage_of(&[std::process::id() as i32]);
         assert!(u.footprint_bytes > 0 && u.cpu_s >= 0.0, "{u:?}");
+    }
+
+    #[test]
+    fn the_session_cpu_counts_processes_that_exited() {
+        let mut m = CpuMeter::default();
+        assert_eq!(m.total(&[(10, 5.0), (11, 1.0)]), 6.0);
+        assert_eq!(m.total(&[(10, 9.0), (11, 2.0)]), 11.0);
+        // 10 exits (a compiler done): its 9 s stay counted
+        assert_eq!(m.total(&[(11, 3.0), (12, 0.5)]), 12.5);
+        // 11 again with less time: a reused pid, a new process; the old one's 3 s stay
+        assert_eq!(m.total(&[(11, 0.2), (12, 1.0)]), 13.2);
+        assert_eq!(m.total(&[]), 13.2);
     }
 }
