@@ -4,6 +4,17 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## 2.13.13 (2026-12-23)
+
+A release for 2.13, for the coordinator.
+
+- **The periodic check of a module's certification no longer ends running jobs.** Every six hours a node runs a
+  module's golden jobs again. When they passed, the coordinator issued a new certification even if nothing had
+  changed, and ended every job started under the old one, so a long job lost its work. A check that passes on the same
+  release, module digest, platform, OS version and container setting now confirms the certification: running jobs go
+  on and their results count. A failed check, a failed doctor, a new release and a manual re-certification end or
+  replace it as before.
+
 ## 2.13.12 (2026-12-22)
 
 2.13.11 with one of its tests corrected; the programs are the same. The test checked macOS paths on Windows too, which
