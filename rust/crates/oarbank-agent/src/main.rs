@@ -24,6 +24,7 @@ mod firewall;
 mod folders;
 mod fsutil;
 mod gpuapi;
+mod guests;
 mod host;
 mod hostsession;
 mod identity;

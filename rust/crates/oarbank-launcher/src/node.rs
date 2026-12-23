@@ -710,7 +710,18 @@ pub fn host_session_row(st: &Value) -> Option<Value> {
                 p["slots"].as_i64().unwrap_or(0), if q > 0 { format!(", {q} quarantined") } else { String::new() },
                 if net.is_empty() { "none proved".to_string() } else { net.join(" ") })
     }).collect();
-    Some(json!({"row": "host_session", "ok": ok, "detail": format!("running: {}{off}", if parts.is_empty() { "no pools".into() } else { parts.join("; ") })}))
+    // macOS guests (docs/design/macos-guests.md): the images ready here; without their program none is offered
+    let images: Vec<String> = h["guests"].as_array().into_iter().flatten().map(|g| {
+        let xcode = g["xcode"].as_str().map(|x| format!(", Xcode {x}")).unwrap_or_default();
+        format!("{} (macOS {}{xcode})", g["name"].as_str().unwrap_or("?"), g["macos"].as_str().unwrap_or("?"))
+    }).collect();
+    let guests = match (images.is_empty(), h["guest_program"] == true) {
+        (true, _) => String::new(),
+        (false, true) => format!("; macOS guests {}", images.join(", ")),
+        (false, false) => format!("; macOS guests {}, none offered: oarbank-macos-guest is not installed", images.join(", ")),
+    };
+    Some(json!({"row": "host_session", "ok": ok,
+                "detail": format!("running: {}{off}{guests}", if parts.is_empty() { "no pools".into() } else { parts.join("; ") })}))
 }
 
 /// The doctor's `update` row at system scope: root's update trust beside the fleet the agent belongs to, failing when
@@ -914,6 +925,14 @@ mod tests {
             {"name": "macos-ci", "slots": 2, "free": 1, "quarantined": 0, "network": ["none", "allowlist", "open"]}]}});
         let r = super::host_session_row(&st).unwrap();
         assert_eq!(r["detail"], "running: pool macos-ci 1/2 free, network none allowlist open");
+        // the macOS guest images, and why none is offered while their program is missing
+        let mut g = st.clone();
+        g["host_session"]["guests"] = json!([{"name": "xcode", "macos": "27.3.1", "xcode": "27.2"}, {"name": "plain", "macos": "27.3.1", "xcode": null}]);
+        g["host_session"]["guest_program"] = json!(true);
+        assert!(super::host_session_row(&g).unwrap()["detail"].as_str().unwrap()
+            .ends_with("open; macOS guests xcode (macOS 27.3.1, Xcode 27.2), plain (macOS 27.3.1)"));
+        g["host_session"]["guest_program"] = json!(false);
+        assert!(super::host_session_row(&g).unwrap()["detail"].as_str().unwrap().contains("none offered: oarbank-macos-guest is not installed"));
         let mut bad = st.clone();
         bad["host_session"]["pools"][0]["quarantined"] = json!(1);
         assert_eq!(super::host_session_row(&bad).unwrap()["ok"], false);

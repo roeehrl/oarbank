@@ -10,7 +10,8 @@
 //! `host_session.run` (docs/design/host-sessions.md) runs a command in the attempt's host session: as the slot's account,
 //! through the root helper, never in this process. The broker validates the request (argv, cwd inside the work
 //! directory, env names, `share` entries inside the data directory) and streams the output into the work directory's
-//! `broker/hs-<n>.stdout|.stderr` and, with `stream: true`, onto the connection.
+//! `broker/hs-<n>.stdout|.stderr` and, with `stream: true`, onto the connection. With `guest` (docs/design/macos-guests.md)
+//! the same lease runs `oarbank-macos-guest exec`, which runs the command in the attempt's macOS virtual machine.
 
 use crate::container_runtime::{image_key, ContainerRuntime, Mount, RunResult, RunSpec};
 use crate::imageset::Verifier;
@@ -92,7 +93,34 @@ pub enum HostSession {
     #[default]
     None,
     /// The attempt's slot.
-    Leased { lease: Arc<crate::hostsession::Lease>, pool: String, network: String, accounts: i64 },
+    Leased { lease: Arc<crate::hostsession::Lease>, pool: String, network: String, accounts: i64, guests: GuestGrant },
+}
+
+/// Which macOS guests the attempt's commands may run in (docs/design/macos-guests.md, D73); the guest's memory and CPUs
+/// follow from the attempt's reservation.
+#[derive(Debug, Clone, Default)]
+pub struct GuestGrant {
+    /// The images the module's approved version names.
+    pub images: Vec<String>,
+    /// The module gave up commands on the host (`guest_only`).
+    pub only: bool,
+    /// The stage reserves `macos_guest`: without its token a third guest could start on this Mac.
+    pub held: bool,
+    /// The attempt's own egress proxy, the one its lease lets the slot's account reach.
+    pub proxy_port: Option<u16>,
+    /// When the attempt itself runs out of time: no run's backstop lies past it.
+    pub deadline: Option<Instant>,
+    pub node: crate::guests::Node,
+}
+
+impl GuestGrant {
+    /// The images a command of this attempt can run in on this node now.
+    fn ready(&self) -> Vec<Value> {
+        if !self.held {
+            return vec![];
+        }
+        self.images.iter().filter_map(|n| self.node.image(n)).map(|i| i.brief()).collect()
+    }
 }
 
 /// A runtime for a broker that serves only host sessions: every container request is refused.
@@ -397,6 +425,9 @@ struct Shared {
     /// One run at a time: each is clamped to the attempt's whole reservation, so concurrent runs would oversubscribe
     /// it (and a timed-out run is then the only container to remove).
     gate: tokio::sync::Mutex<()>,
+    /// The image of the attempt's first guest command, as it was then: later ones answer with it even when the image was
+    /// rebuilt or removed meanwhile. It stays when the guest ends, since an attempt never gets a second guest.
+    guest: std::sync::Mutex<Option<crate::guests::Image>>,
 }
 
 impl Shared {
@@ -471,11 +502,11 @@ async fn handle(sh: &Arc<Shared>, req: &Value, stream: Option<&tokio::sync::mpsc
 fn hs_status(sh: &Shared) -> Value {
     match &sh.scope.grant.host_session {
         HostSession::None => json!({"available": false, "reason": "this job's stage reserves no host session"}),
-        HostSession::Leased { lease, pool, network, accounts } => {
+        HostSession::Leased { lease, pool, network, accounts, guests } => {
             let free = crate::hostsession::helper_status().ok().and_then(|s| s["pools"].as_array()?.iter()
                 .find(|p| p["name"] == pool.as_str()).and_then(|p| p["free"].as_i64()));
             json!({"available": !lease.gone(), "pool": pool, "accounts": accounts, "free": free, "network": network,
-                   "account": lease.slot})
+                   "account": lease.slot, "guests": guests.ready(), "guest_only": guests.only})
         }
     }
 }
@@ -538,17 +569,104 @@ pub fn hs_plan(req: &Value, s: &Scope) -> Result<(Vec<String>, PathBuf, serde_js
     Ok((argv, cwd, env, timeout, stdin, shares))
 }
 
-/// Run one command in the attempt's host session (docs/design/host-sessions.md, "The broker verb").
+/// What a run in a macOS guest asks of the guest program besides its files (docs/design/macos-guests.md, "Broker").
+#[derive(Debug)]
+struct GuestPlan {
+    image: String,
+    memory_gb: i64,
+    cpus: i64,
+    /// The directory of the guest's `$OARBANK_WORK` it starts in; None: `$OARBANK_SCRATCH`.
+    cwd: Option<String>,
+    env: serde_json::Map<String, Value>,
+}
+
+/// Validate the `guest` of a `host_session.run` request that `hs_plan` accepted: None for a command on the host.
+fn guest_plan(req: &Value, s: &Scope, g: &GuestGrant, cwd: &Path, env: &serde_json::Map<String, Value>)
+              -> Result<Option<GuestPlan>, Refusal> {
+    let Some(image) = opt_str(&req["guest"], "guest")? else {
+        if g.only {
+            return Err(Refusal::new("guest_required", format!("this module runs commands in macOS guests only ([sandbox].host_session \
+                                                               guest_only): name one of its images as guest ({})", g.images.join(", "))));
+        }
+        return Ok(None);
+    };
+    if !g.images.contains(&image) {
+        return Err(Refusal::new("guest_not_granted",
+                                format!("{image:?} is not an image this module names ([sandbox].host_session guests)")));
+    }
+    if !g.held {
+        return Err(Refusal::new("guest_not_granted", "this job's stage does not reserve the macos_guest pool"));
+    }
+    if !req["share"].is_null() && req["share"].as_array().is_none_or(|a| !a.is_empty()) {
+        return Err(Refusal::new("bad_share", "a macOS guest sees the work directory only: share works for a command on the host"));
+    }
+    let cwd = if req["cwd"].is_null() {
+        None
+    } else {
+        // resolved, since the guest cannot follow a link by its path on the host; `.grants` is not in its work directory
+        let rel = cwd.strip_prefix(&s.work).ok().and_then(Path::to_str)
+            .filter(|r| !r.split('/').next().unwrap_or("").eq_ignore_ascii_case(".grants"))
+            .ok_or_else(|| Refusal::new("bad_cwd", "cwd is not a directory the guest sees"))?;
+        Some(if rel.is_empty() { ".".to_string() } else { rel.to_string() })
+    };
+    let memory_gb = crate::guests::memory_gb(s.grant.mem_gb).map_err(Refusal::bad_request)?;
+    Ok(Some(GuestPlan { image, memory_gb, cpus: crate::guests::cpus(s.grant.cpus), cwd, env: crate::guests::command_env(env) }))
+}
+
+/// The image a guest command runs on: that of the attempt's first guest command, else the node's as it is now. One
+/// attempt has one guest (it reserves one token), so another image is refused before the program is asked.
+fn guest_image(sh: &Shared, g: &GuestGrant, name: &str) -> Result<crate::guests::Image, Refusal> {
+    match sh.guest.lock().unwrap().as_ref() {
+        Some(i) if i.name == name => return Ok(i.clone()),
+        Some(i) => return Err(Refusal::new("guest_unavailable", format!("this attempt's guest is of image {}, and an attempt has one \
+                                                                         guest: {name} needs a job of its own", i.name))),
+        None => {}
+    }
+    let image = g.node.image(name).ok_or_else(|| Refusal::new("guest_image_missing",
+        format!("this node has no macOS guest image {name:?} that is complete (sudo oarbank-node macos-guest build {name})")))?;
+    if !g.node.program_ready() {
+        return Err(Refusal::new("guest_unavailable", format!("{} is not installed on this node", g.node.program.display())));
+    }
+    Ok(image)
+}
+
+/// The guest program's command line. The environment is never on it: every account of the Mac can read it (`ps`).
+fn guest_argv(g: &GuestGrant, p: &GuestPlan, image: &crate::guests::Image, network: &str, work: &Path, timeout: f64,
+              files: &crate::guests::Staging, argv: &[String]) -> Vec<String> {
+    let path = |p: &Path| p.display().to_string();
+    let mut a: Vec<String> = vec![path(&g.node.program), "exec".into(), "--image-dir".into(), path(&image.dir), "--memory-gb".into(),
+                                  p.memory_gb.to_string(), "--cpus".into(), p.cpus.to_string(), "--network".into(), network.into()];
+    if let (Some(port), "allowlist") = (g.proxy_port, network) {
+        a.extend(["--proxy-port".into(), port.to_string()]);
+    }
+    a.extend(["--work".into(), path(work)]);
+    if let Some(c) = &p.cwd {
+        a.extend(["--cwd".into(), c.clone()]);
+    }
+    a.extend(["--timeout-s".into(), timeout.to_string(), "--env-file".into(), path(&files.env), "--out".into(), path(&files.out),
+              "--out-report".into(), path(&files.report), "--".into()]);
+    a.extend(argv.iter().cloned());
+    a
+}
+
+/// Run one command in the attempt's host session (docs/design/host-sessions.md, "The broker verb"), or with `guest` in
+/// its macOS guest (docs/design/macos-guests.md, "Broker"): the same lease, gate, output and limits either way.
 async fn hs_run(sh: &Arc<Shared>, req: &Value, stream: Option<&tokio::sync::mpsc::UnboundedSender<Value>>) -> Result<Value, Refusal> {
-    let (lease, pool) = match &sh.scope.grant.host_session {
-        HostSession::Leased { lease, pool, .. } => (lease.clone(), pool.clone()),
+    let (lease, pool, network, guests) = match &sh.scope.grant.host_session {
+        HostSession::Leased { lease, pool, network, guests, .. } => (lease.clone(), pool.clone(), network.as_str(), guests),
         HostSession::None => return Err(Refusal::new(
             if crate::hostsession::platform_support(true).is_err() { "host_session_unsupported" } else { "host_session_not_granted" },
             "this job holds no host session: its module requests [sandbox].host_session and its stage reserves the host_session pool, \
              on a node the owner assigned it to (macOS)")),
     };
-    let (argv, cwd, env, timeout, stdin, shares) = hs_plan(req, &sh.scope)?;
-    let open = matches!(&sh.scope.grant.host_session, HostSession::Leased { network, .. } if network == "open");
+    // `share` of a guest command is refused before `hs_plan` makes the directories it names
+    let mut plain = req.clone();
+    if !req["guest"].is_null() {
+        plain["share"] = Value::Null;
+    }
+    let (argv, cwd, env, timeout, stdin, shares) = hs_plan(&plain, &sh.scope)?;
+    let guest = guest_plan(req, &sh.scope, guests, &cwd, &env)?;
+    let open = network == "open";
     let off = || !sh.scope.grant.open_network.load(Ordering::SeqCst);
     if lease.stopped().as_deref() == Some("network_disabled") || (open && off()) {
         lease.stop("network_disabled");
@@ -564,15 +682,29 @@ async fn hs_run(sh: &Arc<Shared>, req: &Value, stream: Option<&tokio::sync::mpsc
     if sh.closed.load(Ordering::SeqCst) {
         return Ok(cancelled());
     }
+    let image = guest.as_ref().map(|p| guest_image(sh, guests, &p.image)).transpose()?;
     let (n, mut out, mut err) = hs_outputs(sh).map_err(|e| Refusal::bad_request(format!("cannot create the output files in broker/: {e}")))?;
-    let mut run = json!({"argv": argv, "cwd": cwd, "env": env, "timeout_s": timeout});
+    let mut files = None;
+    let mut run = match (&guest, &image) {
+        (Some(p), Some(image)) => {
+            let f = crate::guests::Staging::create(&sh.scope.work, n, &p.env)
+                .map_err(|e| Refusal::bad_request(format!("cannot create the guest command's files in the work directory: {e}")))?;
+            // within what the program and the helper take (7 days): the attempt's own deadline comes long before
+            let timeout = timeout.clamp(0.001, 6.0 * 86400.0);
+            let argv = guest_argv(guests, p, image, network, &sh.scope.work, timeout, &f, &argv);
+            files = Some(f);
+            let left = guests.deadline.map_or(f64::INFINITY, |d| d.saturating_duration_since(Instant::now()).as_secs_f64().max(1.0));
+            json!({"argv": argv, "cwd": sh.scope.work, "env": {}, "timeout_s": (timeout + crate::guests::BACKSTOP_S).min(left)})
+        }
+        _ => json!({"argv": argv, "cwd": cwd, "env": env, "timeout_s": timeout}),
+    };
     if let Some(i) = &stdin {
         use base64::Engine;
         run["stdin_b64"] = json!(base64::engine::general_purpose::STANDARD.encode(i.as_bytes()));
     }
     let t0 = Instant::now();
     let mut events = lease.run(run);
-    let (mut pid, mut end) = (Value::Null, None);
+    let (mut pid, mut end, mut home_full) = (Value::Null, None, false);
     let mut watch = tokio::time::interval(Duration::from_millis(500));
     loop {
         let ev = tokio::select! {
@@ -587,6 +719,9 @@ async fn hs_run(sh: &Arc<Shared>, req: &Value, stream: Option<&tokio::sync::mpsc
         match ev["event"].as_str() {
             Some("started") => {
                 pid = ev["pid"].clone();
+                if image.is_some() {
+                    sh.guest.lock().unwrap().clone_from(&image);
+                }
                 if let Some(s) = stream {
                     let _ = s.send(json!({"event": "started", "pid": pid, "account": lease.slot}));
                 }
@@ -607,6 +742,7 @@ async fn hs_run(sh: &Arc<Shared>, req: &Value, stream: Option<&tokio::sync::mpsc
                 break;
             }
             Some("lost") => break,
+            Some("home_full") => home_full = true,
             Some(_) => {}
             None => {
                 // the helper refused the run
@@ -624,10 +760,54 @@ async fn hs_run(sh: &Arc<Shared>, req: &Value, stream: Option<&tokio::sync::mpsc
                                 format!("the host session of pool {pool} ended before the command did")));
     };
     let dur = t0.elapsed().as_secs_f64();
-    Ok(json!({"ok": true, "exit_code": end["exit_code"], "signal": end["signal"], "timed_out": end["timed_out"].as_bool() == Some(true),
-              "pid": pid, "account": lease.slot, "duration_s": (dur * 1000.0).round() / 1000.0,
+    let mut answer = json!({"ok": true, "exit_code": end["exit_code"], "signal": end["signal"],
+              "timed_out": end["timed_out"].as_bool() == Some(true), "pid": pid, "account": lease.slot, "duration_s": (dur * 1000.0).round() / 1000.0,
               "stdout_path": format!("broker/hs-{n}.stdout"), "stderr_path": format!("broker/hs-{n}.stderr"),
-              "stdout_tail": tail(Some(&out)), "stderr_tail": tail(Some(&err)), "shared": shared}))
+              "stdout_tail": tail(Some(&out)), "stderr_tail": tail(Some(&err)), "shared": shared});
+    if let (Some(image), Some(files)) = (image, files) {
+        guest_end(sh, &mut answer, home_full, files).await?;
+        answer["guest"] = image.brief();
+    }
+    Ok(answer)
+}
+
+/// How a guest command ended, put into its answer; or `guest_unavailable`. The program exits with the command's own
+/// status, so an exit 125 may be either's, and the command could print the program's message too. The report tells them
+/// apart: there is one exactly when the command ran, and nothing in the guest can reach it.
+async fn guest_end(sh: &Shared, answer: &mut Value, home_full: bool, files: crate::guests::Staging) -> Result<(), Refusal> {
+    (answer["out"], answer["out_refused"]) = (json!([]), json!([]));
+    if answer["timed_out"] == true {
+        return Ok(());                                  // the helper's backstop ended the session: no report is left
+    }
+    let Some(report) = files.read_report() else {
+        if sh.closed.load(Ordering::SeqCst) {
+            return Err(Refusal::new("cancelled", "the attempt has ended"));
+        }
+        let said = answer["stderr_tail"].as_str().unwrap_or("").lines().map(str::trim).rfind(|l| !l.is_empty())
+            .unwrap_or("its program ended without saying why");
+        return Err(Refusal::new("guest_unavailable", match answer["exit_code"].as_i64() {
+            _ if home_full => "the macOS guest ended: the session's home grew past the pool's bound (home_max_gb)".to_string(),
+            // 125 is the program's word for it; none: it was killed (the memory guard, a crash)
+            Some(125) | None => format!("the macOS guest did not start, or ended before the command did: {said}"),
+            // a command line the program refuses, or a status it should never give: never passed off as the command's
+            Some(c) => {
+                warn!(attempt = sh.scope.grant.attempt_id, exit = c, "the macOS guest program failed: {said}");
+                format!("internal error: the macOS guest program exited {c} without running the command: {said}")
+            }
+        }));
+    };
+    // as a command on the host that ran out of time or was ended by a signal: no exit code
+    let ended = !report.timed_out && report.signal.is_none();
+    answer["exit_code"] = json!(report.exit_code.filter(|_| ended));
+    answer["signal"] = json!(report.signal.filter(|_| !report.timed_out));
+    answer["timed_out"] = json!(report.timed_out);
+    let got = tokio::task::spawn_blocking(move || files.collect(report)).await
+        .map_err(|e| Refusal::new("guest_unavailable", format!("the command's files could not be collected: {e}")))?;
+    if !got.refused.is_empty() {
+        warn!(attempt = sh.scope.grant.attempt_id, refused = got.refused.len(), "guest command: files not copied to guest-out/");
+    }
+    (answer["out"], answer["out_refused"]) = (json!(got.out), json!(got.refused));
+    Ok(())
 }
 
 /// `broker/hs-<n>.stdout|.stderr`, created by the agent itself (as for `container.run`).
@@ -954,7 +1134,7 @@ impl Broker {
         let listener = listen(&bind, &scope.grant)?;
         let shared = Arc::new(Shared {
             scope, runtime, verifier, ran_images: std::sync::Mutex::new(Vec::new()), used_images: Default::default(), closed: AtomicBool::new(false), inflight: AtomicUsize::new(0), counter: AtomicU64::new(0),
-            ran: AtomicBool::new(false), gate: tokio::sync::Mutex::new(()),
+            ran: AtomicBool::new(false), gate: tokio::sync::Mutex::new(()), guest: Default::default(),
         });
         let task = tokio::spawn(accept(listener, shared.clone()));
         Ok(Broker { bind, shared, task, #[cfg(windows)] _out_dir: out_dir })
@@ -2168,6 +2348,9 @@ print(json.dumps(out))
     }
 }
 
+#[cfg(all(test, unix))]
+mod guest_tests;
+
 /// `host_session.run` through a real broker and a real lease, against a fake helper (docs/design/host-sessions.md).
 #[cfg(all(test, unix))]
 mod hs_tests {
@@ -2228,7 +2411,7 @@ mod hs_tests {
         let grant = BrokerGrant { attempt_id: 9, module: "ci".into(), approved_images: vec![], sets: vec![], job_images: vec![],
                                   gpu: false, workdir: t.path().join("work"), module_data: t.path().join("data"), network_granted: false,
                                   open_network: Arc::new(AtomicBool::new(true)), cpus: 1.0, mem_gb: 1.0,
-                                  host_session: HostSession::Leased { lease: lease.clone(), pool: "macos-ci".into(), network: "none".into(), accounts: 2 } };
+                                  host_session: HostSession::Leased { lease: lease.clone(), pool: "macos-ci".into(), network: "none".into(), accounts: 2, guests: Default::default() } };
         let b = Broker::start(t.path().join("b.sock"), grant, Arc::new(NoRuntime), Arc::new(Verifier::new(t.path().join("sets.json")).unwrap()))
             .await.unwrap();
         let ep = b.endpoint();
@@ -2288,7 +2471,7 @@ mod hs_tests {
         let grant = BrokerGrant { attempt_id: 9, module: "ci".into(), approved_images: vec![], sets: vec![], job_images: vec![],
                                   gpu: false, workdir: t.path().join("work"), module_data: t.path().join("data"), network_granted: false,
                                   open_network: open.clone(), cpus: 1.0, mem_gb: 1.0,
-                                  host_session: HostSession::Leased { lease: lease.clone(), pool: "macos-ci".into(), network: "open".into(), accounts: 1 } };
+                                  host_session: HostSession::Leased { lease: lease.clone(), pool: "macos-ci".into(), network: "open".into(), accounts: 1, guests: Default::default() } };
         let b = Broker::start(t.path().join("b.sock"), grant, Arc::new(NoRuntime), Arc::new(Verifier::new(t.path().join("s.json")).unwrap()))
             .await.unwrap();
         let mut c = tokio::net::UnixStream::connect(b.endpoint().strip_prefix("unix:").unwrap()).await.unwrap();

@@ -113,9 +113,13 @@ oarbank-macos-guest exec --image-dir DIR --memory-gb N --cpus N --network none|a
 ```
 
 It starts the guest if none runs for this account (the clone and a control socket in `$HOME/.oarbank-guest/`), runs one
-command, relays stdin, stdout and stderr, and exits with the command's status; 125 with a line on stderr when the guest
-is unavailable. `--env-file` is a JSON object, never on the command line. Memory and CPUs count only for the first
-`exec`.
+command, and relays stdin, stdout and stderr. `--env-file` is a JSON object, never on the command line. `--out` and
+`--out-report` go together. The report, `{"exit_code"?, "signal"?, "timed_out", "out": [names], "out_refused": [names]}`,
+exists exactly when the command ran, whatever its status, so its absence with exit 125 means the guest is unavailable
+and a command's own 125 is not mistaken for it. A command past `--timeout-s` (counted from its start, not the guest's)
+is ended, the program exits 124 with `timed_out`, and the guest stays. One attempt has one guest: another image is
+refused, and a guest that ended is not started again, which would silently lose `$OARBANK_SCRATCH`. A *host* command that
+runs out of time ends the whole session (D67), its guest included.
 
 **An image directory** holds `image.json` (`{"contract": 1, "name", "build", "macos", "macos_build", "xcode",
 "runtimes", "built_at", "hardwareModel", "machineIdentifier", "bytes"}`), `disk.img` and `nvram.bin`. Files 0644, the
