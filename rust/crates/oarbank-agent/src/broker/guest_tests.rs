@@ -19,13 +19,15 @@ done
 shift
 cat "$env" > "$me/env.json"
 ls -l "$env" | cut -c1-10 > "$me/env.mode"
-ended() { if [ -n "$2" ]; then echo "$2"; else echo '{}'; fi > "$report"; exit "$1"; }
+[ -e "$report" ] && exit 99
+ended() { if [ -n "$2" ]; then echo "$2"; else echo "{\"exit_code\": $1, \"timed_out\": false}"; fi > "$report"; exit "$1"; }
 case "$1" in
   echo) cat; echo "warn" >&2; ended 3;;
   unavailable) echo "noise" >&2; echo "oarbank-macos-guest: the guest did not start" >&2; exit 125;;
   own125) echo "oarbank-macos-guest: the guest did not start" >&2; ended 125;;
   die) echo half > "$out/half"; echo "partly"; kill -9 $$;;
   sleep) exec /bin/sleep 30;;
+  usage) echo "unknown argument" >&2; exit 2;;
   late) ended 124 '{"timed_out": true, "exit_code": null, "signal": null, "out": [], "out_refused": []}';;
   killed) ended 137 '{"timed_out": false, "exit_code": null, "signal": 9, "out": [], "out_refused": []}';;
   files) mkdir -p "$out/a/b"; echo "$2" > "$out/a/b/with space.txt"; echo top > "$out/top"; ended 0;;
@@ -46,6 +48,7 @@ esac
 fn helper(dir: &Path) -> PathBuf {
     let sock = dir.join("h.sock");
     let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let limit = dir.join("limit");
     std::thread::spawn(move || {
         let (s, _) = l.accept().unwrap();
         let w = Arc::new(std::sync::Mutex::new(s.try_clone().unwrap()));
@@ -66,8 +69,9 @@ fn helper(dir: &Path) -> PathBuf {
                     send(json!({"event": "started", "pid": c.id()}));
                     let _ = c.stdin.take().unwrap().write_all(&B64.decode(v["stdin_b64"].as_str().unwrap_or("")).unwrap());
                     // a guest command's time is the program's to keep; the helper's comes later, and here at once after it
+                    std::fs::write(&limit, v["timeout_s"].to_string()).unwrap();
                     let late = if argv[0].ends_with("oarbank-macos-guest") { crate::guests::BACKSTOP_S } else { 0.0 };
-                    let until = Instant::now() + Duration::from_secs_f64(v["timeout_s"].as_f64().unwrap() - late);
+                    let until = Instant::now() + Duration::from_secs_f64((v["timeout_s"].as_f64().unwrap() - late).max(0.3));
                     let (st, timed_out) = loop {
                         if let Some(st) = c.try_wait().unwrap() {
                             break (st, false);
@@ -132,7 +136,7 @@ impl World {
         image(&node, "plain", "b9");
         write(&node.join("oarbank-macos-guest"), PROGRAM, 0o755);
         let mut guests = GuestGrant { images: vec!["xcode".into(), "plain".into(), "gone".into()], only: false, held: true,
-                                      proxy_port: Some(4321), node: crate::guests::Node::at(&node) };
+                                      proxy_port: Some(4321), deadline: None, node: crate::guests::Node::at(&node) };
         let (mut cpus, mut mem_gb) = (4.0, 10.0);
         change(&mut guests, &mut cpus, &mut mem_gb);
         let want = crate::hostsession::Want { pool: "ci", module: "ci", attempt: 9, network, proxy_port: Some(4321), work: &work, data: &data };
@@ -172,6 +176,11 @@ impl World {
 
     fn work(&self) -> PathBuf {
         std::fs::canonicalize(self.t.path().join("work")).unwrap()
+    }
+
+    /// The `timeout_s` the helper was last given.
+    fn limit(&self) -> f64 {
+        std::fs::read_to_string(self.t.path().join("limit")).unwrap().parse().unwrap()
     }
 
     fn node(&self, name: &str) -> String {
@@ -270,27 +279,39 @@ async fn a_guest_that_is_gone_is_told_from_a_command_that_exits_125() {
     // the command itself exits 125 and even prints the program's words: its own result
     let v = w.ask(json!({"argv": ["own125"], "guest": "xcode"})).await;
     assert_eq!((v["ok"].as_bool(), v["exit_code"].as_i64()), (Some(true), Some(125)), "{v}");
-    // the guest dies under the command: nothing half copied is named or kept
+    // the program refuses its command line, or gives a status without a report: an internal error, never the command's
+    let v = w.ask(json!({"argv": ["usage"], "guest": "xcode"})).await;
+    assert!(v["error"] == "guest_unavailable" && v["detail"].as_str().unwrap().starts_with("internal error: "), "{v}");
+    assert!(v["detail"].as_str().unwrap().ends_with("exited 2 without running the command: unknown argument"), "{v}");
+    // out of time, or ended by a signal in the guest: as on the host, a result without an exit code
+    let v = w.ask(json!({"argv": ["late"], "guest": "xcode", "timeout_s": 7.5})).await;
+    assert_eq!((v["ok"].as_bool(), v["timed_out"].as_bool(), v["exit_code"].is_null()), (Some(true), Some(true), true), "{v}");
+    assert!(w.node("args").contains("--timeout-s\n7.5\n"));
+    let v = w.ask(json!({"argv": ["killed"], "guest": "xcode"})).await;
+    assert_eq!((v["signal"].as_i64(), v["timed_out"].as_bool(), v["exit_code"].is_null()), (Some(9), Some(false), true), "{v}");
+    // the guest dies under the command: nothing half copied is named or kept, its output so far is
     let v = w.ask(json!({"argv": ["die"], "guest": "xcode"})).await;
     assert_eq!(v["error"], "guest_unavailable", "{v}");
     assert!(!w.work().join("guest-out").exists());
-    assert_eq!(std::fs::read_to_string(w.work().join("broker/hs-3.stdout")).unwrap(), "partly\n", "its output so far stays");
-    // no guest runs now, so the broker stands in no other image's way (the real program may still refuse a second guest)
-    assert_eq!(w.ask(json!({"argv": ["echo"], "guest": "plain"})).await["guest"]["build"], "b9");
-    // out of time, or ended by a signal in the guest: as on the host, a result without an exit code. The guest stays
-    let v = w.ask(json!({"argv": ["late"], "guest": "plain", "timeout_s": 7.5})).await;
+    assert_eq!(std::fs::read_to_string(w.work().join("broker/hs-6.stdout")).unwrap(), "partly\n");
+    // an attempt never gets a second guest, so another image stays refused once the first one's guest is gone
+    assert_eq!(w.code(json!({"argv": ["echo"], "guest": "plain"})).await, "guest_unavailable");
+    // a program that hangs past the command's time: the helper's backstop, a result as on the host
+    let v = w.ask(json!({"argv": ["sleep"], "guest": "xcode", "timeout_s": 0.3})).await;
     assert_eq!((v["ok"].as_bool(), v["timed_out"].as_bool(), v["exit_code"].is_null()), (Some(true), Some(true), true), "{v}");
-    assert!(w.node("args").contains("--timeout-s\n7.5\n"));
-    let v = w.ask(json!({"argv": ["killed"], "guest": "plain"})).await;
-    assert_eq!((v["signal"].as_i64(), v["timed_out"].as_bool(), v["exit_code"].is_null()), (Some(9), Some(false), true), "{v}");
-    assert_eq!(w.code(json!({"argv": ["echo"], "guest": "xcode"})).await, "guest_unavailable", "its guest still runs");
-    // a program that hangs past it: the helper ends the session's processes, the guest's too
-    let v = w.ask(json!({"argv": ["sleep"], "guest": "plain", "timeout_s": 0.3})).await;
-    assert_eq!((v["ok"].as_bool(), v["timed_out"].as_bool(), v["exit_code"].is_null()), (Some(true), Some(true), true), "{v}");
-    assert_eq!(w.ask(json!({"argv": ["echo"], "guest": "xcode"})).await["ok"], true);
-    // so does a command on the host that runs out of time
-    assert_eq!(w.ask(json!({"argv": ["/bin/sleep", "30"], "timeout_s": 0.3})).await["timed_out"], true);
-    assert_eq!(w.ask(json!({"argv": ["echo"], "guest": "plain"})).await["ok"], true);
+    assert_eq!(v["out"], json!([]));
+}
+
+/// The helper's own limit for a guest command leaves the program its time, and never lies past the attempt's deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_backstop_ends_with_the_attempt() {
+    let w = World::new("none", |_, _, _| {}).await;
+    w.ask(json!({"argv": ["echo"], "guest": "xcode", "timeout_s": 60})).await;
+    assert_eq!(w.limit(), 60.0 + 240.0 + 10.0 + 1800.0);
+    let w = World::new("none", |g, _, _| g.deadline = Some(Instant::now() + Duration::from_secs(500))).await;
+    w.ask(json!({"argv": ["echo"], "guest": "xcode", "timeout_s": 60})).await;
+    assert!(w.limit() > 400.0 && w.limit() <= 500.0, "{}", w.limit());
+    assert!(w.node("args").contains("--timeout-s\n60\n"), "the command's own time is untouched");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -334,9 +355,9 @@ async fn only_plain_files_reach_guest_out() {
     let v = w.ask(json!({"argv": ["files", "four"], "guest": "xcode"})).await;
     assert_eq!(v["out"], json!([]), "{v}");
     assert_eq!(std::fs::read_dir(&secret).unwrap().count(), 1, "nothing arrived where the links lead");
-    // a fifo where the report goes does not hold the broker
+    // a fifo where the report goes does not hold the broker: it is no report
     let v = tokio::time::timeout(Duration::from_secs(10), w.ask(json!({"argv": ["fiforeport"], "guest": "xcode"}))).await.unwrap();
-    assert_eq!(v["exit_code"], 0, "{v}");
+    assert_eq!(v["error"], "guest_unavailable", "{v}");
 }
 
 /// D70: a guest with open network ends with its session when the owner turns open network off.

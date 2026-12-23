@@ -490,7 +490,7 @@ async fn execute(ctx: &Ctx, grant: &Value, ws: &Path, hard_deadline: Option<Inst
                 let guests = crate::broker::GuestGrant {
                     images: strings(&hs_req["guests"]), only: hs_req["guest_only"].as_bool() == Some(true),
                     held: spec["resources"]["pools"][crate::guests::POOL].as_i64().unwrap_or(0) > 0,
-                    proxy_port: proxy.as_ref().map(|p| p.port), node: Default::default(),
+                    proxy_port: proxy.as_ref().map(|p| p.port), deadline: hard_deadline, node: Default::default(),
                 };
                 crate::broker::HostSession::Leased { lease, pool, network, accounts, guests }
             }

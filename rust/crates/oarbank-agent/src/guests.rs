@@ -25,10 +25,10 @@ const MAX_JSON: u64 = 1 << 20;
 /// Of a stage's declared memory: what runs the guest (D77), and the least a macOS guest starts with.
 const OVERHEAD_GB: f64 = 2.0;
 const MIN_GB: f64 = 4.0;
-/// How long after a command's own time the helper ends the whole session. The program ends a late command itself and the
-/// guest stays, with its scratch directory; this catches a program that hangs, and leaves room for the guest's start and
-/// for its files.
-pub const BACKSTOP_S: f64 = 300.0;
+/// How long after a command's own time the helper ends the whole session, which no guest survives. The program keeps the
+/// command's time itself, from the command's start, and the guest stays; so this leaves it room for the guest's start
+/// (240 s), for a late command's end (10 s) and for the copy of its files (30 minutes), and only catches one that hangs.
+pub const BACKSTOP_S: f64 = 240.0 + 10.0 + 1800.0;
 /// Where a guest command's files land in the work directory.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub const OUT_DIR: &str = "guest-out";
@@ -42,7 +42,8 @@ pub struct Image {
     macos: String,
     xcode: Option<String>,
     runtimes: Vec<String>,
-    built_at: Value,
+    /// Seconds since 1970.
+    built_at: Option<i64>,
     bytes: u64,
 }
 
@@ -113,8 +114,8 @@ impl Node {
         false
     }
 
-    /// The images that are ready, by name. Anything else in the directory (one being built, a leftover, junk) is passed
-    /// over: the inventory never fails.
+    /// The images that are ready, by name. Anything else in the directory (the builder's `.lock`, `.build-<name>` and
+    /// `.old-<name>-<pid>`, junk) is passed over: the inventory never fails.
     pub fn images(&self) -> Vec<Image> {
         if !std::fs::symlink_metadata(&self.dir).is_ok_and(|m| m.is_dir() && self.ours(&m)) {
             return vec![];
@@ -151,7 +152,7 @@ impl Node {
         Some(Image {
             name: name.into(), dir, build: text(&v["build"])?, macos: text(&v["macos"])?, xcode: text(&v["xcode"]),
             runtimes: v["runtimes"].as_array().into_iter().flatten().filter_map(text).take(32).collect(),
-            built_at: if v["built_at"].is_number() { v["built_at"].clone() } else { json!(text(&v["built_at"])) },
+            built_at: v["built_at"].as_i64(),
             bytes: v["bytes"].as_u64().unwrap_or(0),
         })
     }
@@ -177,13 +178,13 @@ pub fn cpus(declared: f64) -> i64 {
     (declared.floor() as i64).max(2)
 }
 
-/// What the program reports (`--out-report`) once the command in the guest ended, whatever its status; without a report
-/// the command did not run to its end.
+/// What the program reports (`--out-report`): there is a report exactly when the command ran in the guest, and it, not
+/// the program's own exit status, says how the command ended.
 #[derive(Debug, Default, PartialEq)]
 pub struct Report {
-    pub timed_out: bool,
-    /// The signal that ended the command in the guest: the program's own status can only be a number for it.
+    pub exit_code: Option<i64>,
     pub signal: Option<i64>,
+    pub timed_out: bool,
     /// What the program itself refused to copy.
     pub refused: Vec<String>,
 }
@@ -362,7 +363,7 @@ mod staging {
             let mut b = vec![];
             f.take(MAX_REPORT).read_to_end(&mut b).ok()?;
             let v: Value = serde_json::from_slice(&b).ok().filter(Value::is_object)?;
-            Some(Report { timed_out: v["timed_out"] == true, signal: v["signal"].as_i64(),
+            Some(Report { exit_code: v["exit_code"].as_i64(), signal: v["signal"].as_i64(), timed_out: v["timed_out"] == true,
                           refused: v["out_refused"].as_array().into_iter().flatten().filter_map(Value::as_str).take(MAX_REFUSED)
                               .map(shown).collect() })
         }
@@ -505,6 +506,11 @@ mod tests {
             std::fs::remove_file(make(&n, name, &meta(name).to_string()).join(gone)).unwrap();
         }
         put(&n.dir.join("file"), "x");
+        // what the builder keeps beside them, complete or not
+        put(&n.dir.join(".lock"), "");
+        for name in [".build-xcode", ".old-xcode-123"] {
+            make(&n, name, &meta(name).to_string());
+        }
         // what another account could change, or that leads elsewhere
         let open = |p: PathBuf| std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o777)).unwrap();
         open(make(&n, "opendir", &meta("opendir").to_string()));

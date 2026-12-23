@@ -108,6 +108,8 @@ pub struct GuestGrant {
     pub held: bool,
     /// The attempt's own egress proxy, the one its lease lets the slot's account reach.
     pub proxy_port: Option<u16>,
+    /// When the attempt itself runs out of time: no run's backstop lies past it.
+    pub deadline: Option<Instant>,
     pub node: crate::guests::Node,
 }
 
@@ -423,8 +425,8 @@ struct Shared {
     /// One run at a time: each is clamped to the attempt's whole reservation, so concurrent runs would oversubscribe
     /// it (and a timed-out run is then the only container to remove).
     gate: tokio::sync::Mutex<()>,
-    /// The image the attempt's guest was cloned from, as it was then: a later command answers with it even when the image
-    /// was rebuilt or removed meanwhile. None while no guest runs.
+    /// The image of the attempt's first guest command, as it was then: later ones answer with it even when the image was
+    /// rebuilt or removed meanwhile. It stays when the guest ends, since an attempt never gets a second guest.
     guest: std::sync::Mutex<Option<crate::guests::Image>>,
 }
 
@@ -611,13 +613,12 @@ fn guest_plan(req: &Value, s: &Scope, g: &GuestGrant, cwd: &Path, env: &serde_js
     Ok(Some(GuestPlan { image, memory_gb, cpus: crate::guests::cpus(s.grant.cpus), cwd, env: crate::guests::command_env(env) }))
 }
 
-/// The image a guest command runs on: that of the attempt's guest while one runs, else the node's as it is now. One
-/// attempt has one guest (it reserves one token, and the program keeps one per account), so a second image is refused
-/// rather than run in the guest of the first.
+/// The image a guest command runs on: that of the attempt's first guest command, else the node's as it is now. One
+/// attempt has one guest (it reserves one token), so another image is refused before the program is asked.
 fn guest_image(sh: &Shared, g: &GuestGrant, name: &str) -> Result<crate::guests::Image, Refusal> {
     match sh.guest.lock().unwrap().as_ref() {
         Some(i) if i.name == name => return Ok(i.clone()),
-        Some(i) => return Err(Refusal::new("guest_unavailable", format!("this attempt's guest runs image {}, and an attempt has one \
+        Some(i) => return Err(Refusal::new("guest_unavailable", format!("this attempt's guest is of image {}, and an attempt has one \
                                                                          guest: {name} needs a job of its own", i.name))),
         None => {}
     }
@@ -692,7 +693,8 @@ async fn hs_run(sh: &Arc<Shared>, req: &Value, stream: Option<&tokio::sync::mpsc
             let timeout = timeout.clamp(0.001, 6.0 * 86400.0);
             let argv = guest_argv(guests, p, image, network, &sh.scope.work, timeout, &f, &argv);
             files = Some(f);
-            json!({"argv": argv, "cwd": sh.scope.work, "env": {}, "timeout_s": timeout + crate::guests::BACKSTOP_S})
+            let left = guests.deadline.map_or(f64::INFINITY, |d| d.saturating_duration_since(Instant::now()).as_secs_f64().max(1.0));
+            json!({"argv": argv, "cwd": sh.scope.work, "env": {}, "timeout_s": (timeout + crate::guests::BACKSTOP_S).min(left)})
         }
         _ => json!({"argv": argv, "cwd": cwd, "env": env, "timeout_s": timeout}),
     };
@@ -762,11 +764,6 @@ async fn hs_run(sh: &Arc<Shared>, req: &Value, stream: Option<&tokio::sync::mpsc
               "timed_out": end["timed_out"].as_bool() == Some(true), "pid": pid, "account": lease.slot, "duration_s": (dur * 1000.0).round() / 1000.0,
               "stdout_path": format!("broker/hs-{n}.stdout"), "stderr_path": format!("broker/hs-{n}.stderr"),
               "stdout_tail": tail(Some(&out)), "stderr_tail": tail(Some(&err)), "shared": shared});
-    if home_full || answer["timed_out"] == true {
-        // the helper killed every process of the session, a guest that an earlier command started included: no
-        // guest runs now, and whether the attempt gets another is the program's to say
-        *sh.guest.lock().unwrap() = None;
-    }
     if let (Some(image), Some(files)) = (image, files) {
         guest_end(sh, &mut answer, home_full, files).await?;
         answer["guest"] = image.brief();
@@ -776,38 +773,34 @@ async fn hs_run(sh: &Arc<Shared>, req: &Value, stream: Option<&tokio::sync::mpsc
 
 /// How a guest command ended, put into its answer; or `guest_unavailable`. The program exits with the command's own
 /// status, so an exit 125 may be either's, and the command could print the program's message too. The report tells them
-/// apart: the program writes it once the command ended, whatever its status, and nothing in the guest can reach it.
+/// apart: there is one exactly when the command ran, and nothing in the guest can reach it.
 async fn guest_end(sh: &Shared, answer: &mut Value, home_full: bool, files: crate::guests::Staging) -> Result<(), Refusal> {
     (answer["out"], answer["out_refused"]) = (json!([]), json!([]));
     if answer["timed_out"] == true {
-        return Ok(());                                  // the helper's backstop: no guest and no report are left
+        return Ok(());                                  // the helper's backstop ended the session: no report is left
     }
-    let report = files.read_report();
-    // killed by a signal (the home's bound, the memory guard, a crash) or 125, and no report: the guest is gone
-    if report.is_none() && answer["exit_code"].as_i64().is_none_or(|c| c == 125) {
-        *sh.guest.lock().unwrap() = None;
+    let Some(report) = files.read_report() else {
         if sh.closed.load(Ordering::SeqCst) {
             return Err(Refusal::new("cancelled", "the attempt has ended"));
         }
-        let why = if home_full {
-            "the session's home grew past the pool's bound (home_max_gb)"
-        } else {
-            answer["stderr_tail"].as_str().unwrap_or("").lines().map(str::trim).rfind(|l| !l.is_empty())
-                .unwrap_or("its program ended without saying why")
-        };
-        return Err(Refusal::new("guest_unavailable", format!("the macOS guest did not start, or ended before the command did: {why}")));
-    }
-    if report.is_none() {
-        // the program says the command ended with this status, and nothing speaks against it
-        warn!(attempt = sh.scope.grant.attempt_id, "guest command: its program left no report");
-    }
-    let report = report.unwrap_or_default();
+        let said = answer["stderr_tail"].as_str().unwrap_or("").lines().map(str::trim).rfind(|l| !l.is_empty())
+            .unwrap_or("its program ended without saying why");
+        return Err(Refusal::new("guest_unavailable", match answer["exit_code"].as_i64() {
+            _ if home_full => "the macOS guest ended: the session's home grew past the pool's bound (home_max_gb)".to_string(),
+            // 125 is the program's word for it; none: it was killed (the memory guard, a crash)
+            Some(125) | None => format!("the macOS guest did not start, or ended before the command did: {said}"),
+            // a command line the program refuses, or a status it should never give: never passed off as the command's
+            Some(c) => {
+                warn!(attempt = sh.scope.grant.attempt_id, exit = c, "the macOS guest program failed: {said}");
+                format!("internal error: the macOS guest program exited {c} without running the command: {said}")
+            }
+        }));
+    };
     // as a command on the host that ran out of time or was ended by a signal: no exit code
-    if report.timed_out {
-        (answer["timed_out"], answer["exit_code"]) = (json!(true), Value::Null);
-    } else if let Some(s) = report.signal {
-        (answer["signal"], answer["exit_code"]) = (json!(s), Value::Null);
-    }
+    let ended = !report.timed_out && report.signal.is_none();
+    answer["exit_code"] = json!(report.exit_code.filter(|_| ended));
+    answer["signal"] = json!(report.signal.filter(|_| !report.timed_out));
+    answer["timed_out"] = json!(report.timed_out);
     let got = tokio::task::spawn_blocking(move || files.collect(report)).await
         .map_err(|e| Refusal::new("guest_unavailable", format!("the command's files could not be collected: {e}")))?;
     if !got.refused.is_empty() {
