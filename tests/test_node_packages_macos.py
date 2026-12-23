@@ -918,6 +918,43 @@ def test_the_package_builds_the_helper_for_the_app_it_signed():
     assert 'codesign --verify --strict -R="$requirement" "$APP"' in text
 
 
+def test_the_package_has_the_guest_program_on_apple_silicon_only():
+    text = PACKAGE.read_text(encoding="utf-8")
+    build = text.index('"$REPO/scripts/build-macos-guest.sh" build "$PAYLOAD"')
+    assert text.rindex('if [[ "$ARCH" == arm64 ]]; then', 0, build) < build < text.index('"$REPO/scripts/check-package.py" --build-path')
+    # checked with the other binaries, signed with the hardened runtime under its identifier, ad hoc too
+    assert '"$APP/Contents/MacOS/Oarbank Node" ${GUEST[@]+"${GUEST[@]}"}' in text
+    assert 'SIGN=(--identifier "dev.codonic.$b")' in text and 'codesign --force --options runtime "${SIGN[@]}" --sign - "$program"' in text
+    assert 'codesign --force --options runtime --timestamp "${SIGN[@]}" --sign "$ID" "$program"' in text
+    with open(MACOS / "guest" / "virtualization.entitlements", "rb") as f:
+        assert plistlib.load(f) == {"com.apple.security.virtualization": True}
+    ci = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "run: scripts/build-macos-guest.sh test" in ci
+
+
+def test_the_uninstaller_keeps_the_images_of_guests_unless_it_purges():
+    text = UNINSTALL.read_text(encoding="utf-8")
+    start = text.index('    guests="/Library/Application Support/Oarbank/guests"')
+    block = text[start:text.index("    esac\n", start) + len("    esac\n")]
+
+    def run(tmp: Path, *args: str) -> tuple[bool, str]:
+        images = tmp / "guests"
+        (images / "xcode").mkdir(parents=True, exist_ok=True)
+        script = block.replace("/Library/Application Support/Oarbank/guests", str(images))
+        r = subprocess.run(["sh", "-eu", "-c", script, "sh", *args], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        return images.exists(), r.stdout
+
+    if sys.platform == "win32":
+        return
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        kept, said = run(Path(d))
+        assert kept and "stay in" in said
+        assert run(Path(d), "--purge", "--dry-run") == (True, "")
+        assert run(Path(d), "--purge") == (False, "")
+
+
 @pytest.mark.skipif(not os.environ.get("OARBANK_NODE_PKG"),
                     reason="set OARBANK_NODE_PKG to a pkg scripts/package-macos.sh built to inspect it")
 def test_a_built_node_package_holds_the_app_the_join_window_and_the_policy_job(tmp_path):
@@ -953,6 +990,14 @@ def test_a_built_node_package_holds_the_app_the_join_window_and_the_policy_job(t
     requirement = subprocess.run([str(helper), "requirement"], capture_output=True, text=True, check=True).stdout.strip()
     assert 'identifier "dev.codonic.oarbank.node"' in requirement
     assert subprocess.run(["codesign", "--verify", "--strict", f"-R={requirement}", str(app)]).returncode == 0
+    # the guest program on Apple silicon only, with its entitlement
+    guest = comp / "Payload/Library/Oarbank/bin/oarbank-macos-guest"
+    arm = "arm64" in subprocess.run(["lipo", "-archs", str(helper)], capture_output=True, text=True, check=True).stdout
+    assert guest.exists() == arm and guest.with_name("oarbank-guest-agent").exists() == arm
+    if arm:
+        info = subprocess.run(["codesign", "-dv", "--entitlements", "-", "--xml", str(guest)], capture_output=True, text=True)
+        assert "Identifier=dev.codonic.oarbank-macos-guest" in info.stderr and "runtime" in info.stderr
+        assert plistlib.loads(info.stdout.encode()) == {"com.apple.security.virtualization": True}
     # the runtime's interpreter carries exactly the library-validation entitlement and, signed as shipped, loads a
     # native wheel from PyPI that the build did not sign (needs PyPI)
     runtime = comp / "Payload/Library/Oarbank/bin/runtime"

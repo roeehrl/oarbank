@@ -355,15 +355,104 @@ pub fn group_pids(_pgid: i32) -> Vec<i32> {
     vec![]
 }
 
-fn dir_bytes(root: &Path) -> u64 {
+fn allocated(m: &std::fs::Metadata) -> u64 {
     #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
-    walk(root, false).iter().map(|(_, m)| {
-        #[cfg(unix)]
-        return m.blocks() * 512;
-        #[cfg(not(unix))]
-        return m.len();
+    return std::os::unix::fs::MetadataExt::blocks(m) * 512;
+    #[cfg(not(unix))]
+    m.len()
+}
+
+/// The images an administrator built (macos_guest.rs): root's, one directory each.
+pub const GUEST_IMAGES: &str = "/Library/Application Support/Oarbank/guests";
+
+/// The disk of a slot's macOS guest, below its home (deploy/macos/guest/Control.swift makes it).
+pub const GUEST_DISK: &str = ".oarbank-guest/disk.img";
+
+/// What a slot's home counts against its bound: what its files occupy, except that the guest's disk, a clone of an
+/// image installed in `images`, counts only as far as it is no longer that image's (docs/design/macos-guests.md, D74).
+/// The unchanged part occupies nothing: the file system stores it once, in the image.
+fn home_bytes_in(home: &Path, images: &Path) -> u64 {
+    let disk = home.join(GUEST_DISK);
+    walk(home, false).iter().map(|(p, m)| {
+        #[cfg(target_os = "macos")]
+        if *p == disk {
+            return clone::changed_bytes(p, m, images).unwrap_or_else(|| allocated(m));
+        }
+        let _ = (&disk, p, images);
+        allocated(m)
     }).sum()
+}
+
+/// APFS clones: whether a file is one of an installed image's disk, and how much of it is its own.
+#[cfg(target_os = "macos")]
+mod clone {
+    use std::fs::{File, Metadata, OpenOptions};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
+    use std::path::Path;
+
+    fn open(p: &Path) -> Option<File> {
+        // the account may put anything there: neither a link is followed nor a pipe waited for
+        let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p).ok()?;
+        f.metadata().ok()?.is_file().then_some(f)
+    }
+
+    /// The bytes of `file` (seen as `m`) that are not the image's: None when it is no clone of an image in `images`,
+    /// so that any other file of that name counts in full.
+    pub fn changed_bytes(file: &Path, m: &Metadata, images: &Path) -> Option<u64> {
+        let f = open(file)?;
+        let now = f.metadata().ok()?;
+        if (now.dev(), now.ino()) != (m.dev(), m.ino()) {
+            return None;
+        }
+        // every directory in there, a replaced image that a guest still runs from included
+        let image = std::fs::read_dir(images).ok()?.flatten().filter_map(|e| open(&e.path().join("disk.img")))
+            .find(|i| i.metadata().is_ok_and(|x| x.dev() == now.dev()) && shares_blocks(&f, i))?;
+        // its own blocks, and never less than what it occupies beyond the image: blocks it shares with another file
+        // than the image are not the image's
+        let beyond = super::allocated(&now).saturating_sub(super::allocated(&image.metadata().ok()?));
+        Some(private_bytes(&f)?.max(beyond).min(super::allocated(&now)))
+    }
+
+    /// What would be freed if the file were deleted (getattrlist(2), ATTR_CMNEXT_PRIVATESIZE).
+    fn private_bytes(f: &File) -> Option<u64> {
+        const ATTR_CMNEXT_PRIVATESIZE: u32 = 0x8;
+        const FSOPT_ATTR_CMN_EXTENDED: u32 = 0x20;
+        #[repr(C, packed(4))]
+        struct Answer {
+            length: u32,
+            private: i64,
+        }
+        let mut want: libc::attrlist = unsafe { std::mem::zeroed() };
+        want.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+        want.forkattr = ATTR_CMNEXT_PRIVATESIZE;
+        let mut a = Answer { length: 0, private: -1 };
+        let r = unsafe {
+            libc::fgetattrlist(f.as_raw_fd(), &mut want as *mut _ as *mut libc::c_void, &mut a as *mut _ as *mut libc::c_void,
+                               std::mem::size_of::<Answer>(), FSOPT_ATTR_CMN_EXTENDED)
+        };
+        let private = a.private;
+        (r == 0 && a.length as usize == std::mem::size_of::<Answer>()).then(|| u64::try_from(private).ok()).flatten()
+    }
+
+    /// Whether some block of the image is also the file's, at the same place: looked for at 256 places over the image's
+    /// data. A guest rewrites little of its system, so a clone shares nearly all of them; a file made any other way
+    /// has blocks of its own everywhere.
+    fn shares_blocks(f: &File, image: &File) -> bool {
+        let size = image.metadata().map(|m| m.len() as i64).unwrap_or(0);
+        (0..256).any(|i| {
+            let at = unsafe { libc::lseek(image.as_raw_fd(), size / 256 * i, libc::SEEK_DATA) };
+            at >= 0 && device_offset(image, at).is_some_and(|d| device_offset(f, at) == Some(d))
+        })
+    }
+
+    /// Where the block at `at` lies on the device (fcntl(2), F_LOG2PHYS_EXT).
+    fn device_offset(f: &File, at: i64) -> Option<i64> {
+        let mut l = libc::log2phys { l2p_flags: 0, l2p_contigbytes: 1, l2p_devoffset: at };
+        let r = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_LOG2PHYS_EXT, &mut l) };
+        let d = l.l2p_devoffset;
+        (r >= 0 && d > 0).then_some(d)
+    }
 }
 
 // ------------------------------------------------------------------ macOS, as root
@@ -616,7 +705,7 @@ impl HostOs for MacOs {
     }
 
     fn home_bytes(&self, slot: &Slot) -> u64 {
-        dir_bytes(&slot.home)
+        home_bytes_in(&slot.home, Path::new(GUEST_IMAGES))
     }
 
     fn net_set(&self, rules: &BTreeMap<u32, Net>) -> Result<(), String> {
@@ -778,7 +867,7 @@ impl HostOs for TestOs {
     }
 
     fn home_bytes(&self, slot: &Slot) -> u64 {
-        dir_bytes(&slot.home)
+        home_bytes_in(&slot.home, Path::new(GUEST_IMAGES))
     }
 
     fn net_set(&self, _: &BTreeMap<u32, Net>) -> Result<(), String> {
@@ -898,6 +987,62 @@ mod tests {
         assert!(pids.contains(&(std::process::id() as i32)), "this test's own process is listed by its uid");
         let u = usage_of(&[std::process::id() as i32]);
         assert!(u.footprint_bytes > 0 && u.cpu_s >= 0.0, "{u:?}");
+    }
+
+    /// A guest's disk counts only as far as it left its image; a file that is no clone of one counts in full.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_guests_unchanged_disk_does_not_fill_its_home() {
+        use std::io::{Seek, SeekFrom, Write};
+        const MB: u64 = 1 << 20;
+        let t = tempfile::Builder::new().prefix("obhs-clone-").tempdir().unwrap();
+        let (home, images) = (t.path().join("home"), t.path().join("guests"));
+        let disk = home.join(GUEST_DISK);
+        std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(images.join("xcode")).unwrap();
+        let write = |p: &Path, at: u64, mb: u64, byte: u8| {
+            let mut f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(p).unwrap();
+            f.seek(SeekFrom::Start(at * MB)).unwrap();
+            f.write_all(&vec![byte; (mb * MB) as usize]).unwrap();
+            f.sync_all().unwrap();
+        };
+        let clone = |a: &Path, b: &Path| {
+            let _ = std::fs::remove_file(b);
+            let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::clonefile(c(a).as_ptr(), c(b).as_ptr(), 0) }, 0, "{}", std::io::Error::last_os_error());
+        };
+        let image = images.join("xcode/disk.img");
+        write(&image, 0, 32, 1);
+        std::fs::OpenOptions::new().write(true).open(&image).unwrap().set_len(256 * MB).unwrap();
+        let used = || home_bytes_in(&home, &images);
+
+        clone(&image, &disk);
+        assert!(used() < MB, "an unchanged clone: {}", used());
+        write(&disk, 4, 3, 2);                    // over what was the image's
+        write(&disk, 100, 5, 2);                  // where the image has nothing
+        assert!((8 * MB..9 * MB).contains(&used()), "what it changed and added: {}", used());
+        write(&home.join("other"), 0, 2, 3);
+        assert!((10 * MB..11 * MB).contains(&used()), "beside the rest of the home: {}", used());
+        std::fs::remove_file(home.join("other")).unwrap();
+        // the guest's own blocks do not vanish by cloning them again
+        clone(&disk, &home.join("twin"));
+        assert!(used() >= 40 * MB, "a second copy counts in full: {}", used());
+        std::fs::remove_file(home.join("twin")).unwrap();
+        // the same bytes written, not cloned
+        std::fs::remove_file(&disk).unwrap();
+        write(&disk, 0, 32, 1);
+        assert!(used() >= 32 * MB, "a file that is no clone: {}", used());
+        clone(&disk, &t.path().join("elsewhere"));
+        assert!(used() >= 32 * MB, "a clone of something else: {}", used());
+        // and nothing is measured through a link or a pipe
+        std::fs::remove_file(&disk).unwrap();
+        std::os::unix::fs::symlink(&image, &disk).unwrap();
+        assert!(used() < MB);
+        clone(&image, &t.path().join("c"));
+        std::fs::remove_file(&disk).unwrap();
+        std::fs::rename(t.path().join("c"), &disk).unwrap();
+        std::fs::remove_dir_all(images.join("xcode")).unwrap();
+        assert!(used() >= 32 * MB, "a clone whose image is gone: {}", used());
     }
 
     #[test]

@@ -104,6 +104,8 @@ jobs:
           scripts/build-node-runtime.sh "$RUNNER_TEMP/runtime" "$platform"
           scripts/macos-codesign.sh tree - "$RUNNER_TEMP/runtime"
           OARBANK_NODE_RUNTIME="$RUNNER_TEMP/runtime" uv run pytest -q -p no:cacheprovider tests/test_node_packages_macos.py tests/test_packaging.py -k node_runtime
+      - name: the macOS guest program, what of it needs no virtual machine (docs/design/macos-guests.md)
+        run: scripts/build-macos-guest.sh test
       - run: cargo test --workspace --locked
         working-directory: rust
       - run: uv run pytest -q -p no:cacheprovider --durations=25 tests/rust

@@ -409,9 +409,22 @@ you do all three:
 
 `oarbank host-session list` shows every node's pools and assignments. The `host_sessions` setting off (Settings,
 Network; a managed policy can force it) ends every session on the node. After each attempt every process of the
-account is killed and its home is wiped. A session has no GUI login: the Simulator's window and UI tests need a
-logged-in session, and Virtualization-framework VMs of macOS guests probably do too; only an account set to log in
-automatically has one (one per Mac).
+account is killed and its home is wiped. A session has no GUI login: tests hosted by a Mac app and UI tests need a
+macOS guest.
+
+**macOS guests** ([design/macos-guests.md](design/macos-guests.md)) are virtual machines in which a module's host-session
+commands run with a graphical login, from an image you build once on the Mac that uses it (Apple silicon, macOS 27 or
+later, a system install, Xcode, 50 GB free and 20 GB more for each simulator; most of an hour, with nobody at the
+screen):
+
+```sh
+sudo oarbank-node macos-guest build xcode --runtime ios    # from Apple's restore image and this Mac's Xcode
+oarbank-node macos-guest list
+sudo oarbank-node macos-guest remove xcode                 # refused while a guest runs from it
+```
+
+After an update of Xcode, build the image again under the same name: the new one takes the old one's place once it is
+complete. Removing the node keeps the images; `oarbank-uninstall --purge` deletes them.
 
 ## Updating
 
