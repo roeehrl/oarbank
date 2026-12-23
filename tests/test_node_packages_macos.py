@@ -936,7 +936,7 @@ def test_the_package_has_the_guest_program_on_apple_silicon_only():
 def test_the_uninstaller_keeps_the_images_of_guests_unless_it_purges(tmp_path):
     text = UNINSTALL.read_text(encoding="utf-8")
     start, end = text.index("    guests=/Library/Oarbank/guests\n"), text.index("    /usr/sbin/pkgutil --forget")
-    assert text.count("rm -rf /Library/Oarbank") == 2 and "rm -rf /Library/Oarbank" not in text[:start] + text[end:]
+    assert "rm -rf /Library/Oarbank" not in text
     assert '/bin/launchctl bootout "system/$BUILD"' in text[:start]
     launcher = REPO / "rust/crates/oarbank-launcher/src"
     label = re.search(r'LABEL: &str = "(.+)";', (launcher / "guest_job.rs").read_text(encoding="utf-8"))[1]
@@ -956,6 +956,8 @@ def test_the_uninstaller_keeps_the_images_of_guests_unless_it_purges(tmp_path):
     assert run("--purge", "--dry-run")[0] == ["guests"]
     assert run("--purge") == ([], "")
     assert run(images=False) == ([], "")
+    (top / "Coordinator/current").mkdir(parents=True)                             # this Mac runs the coordinator too
+    assert run()[0] == ["Coordinator", "guests"] and run("--purge")[0] == ["Coordinator"]
 
 
 def test_an_upgrade_leaves_the_images_of_guests_alone():

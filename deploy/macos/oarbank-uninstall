@@ -54,11 +54,15 @@ if [ -n "$root" ]; then
         *" --purge "*) case " $* " in *" --dry-run "*) keep=yes ;; esac ;;
         *) keep=yes ;;
     esac
-    if [ -n "$keep" ] && [ -d "$guests" ]; then
-        /usr/bin/find /Library/Oarbank -mindepth 1 -maxdepth 1 ! -name guests -exec /bin/rm -rf {} +
-        echo "The images of macOS guests stay in $guests; delete them with: sudo rm -rf /Library/Oarbank"
-    else
-        /bin/rm -rf /Library/Oarbank
+    # the images stay unless --purge; the coordinator's programs, when this Mac runs one too, are never the node's
+    if [ -d /Library/Oarbank ]; then
+        if [ -n "$keep" ] && [ -d "$guests" ]; then
+            /usr/bin/find /Library/Oarbank -mindepth 1 -maxdepth 1 ! -name guests ! -name Coordinator -exec /bin/rm -rf {} +
+            echo "The images of macOS guests stay in $guests; delete them with: sudo rm -rf $guests"
+        else
+            /usr/bin/find /Library/Oarbank -mindepth 1 -maxdepth 1 ! -name Coordinator -exec /bin/rm -rf {} +
+        fi
+        /bin/rmdir /Library/Oarbank 2>/dev/null || true
     fi
     /usr/sbin/pkgutil --forget dev.codonic.oarbank.agent >/dev/null 2>&1 || true
 else
