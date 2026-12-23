@@ -64,6 +64,7 @@ Safety (must hold after every committed transaction):
       duty record names an attempt whose stage (at the attempt's module version) is run-to-completion, and every
       `attempt_rtc_stopped` record's attempts ended within a minute (from the decision journal; reads the catalogue's
       manifests; docs/design/run-to-completion.md)
+  S34 no more than two live attempts on a node reserve a macOS guest, the most macOS runs at once (docs/design/macos-guests.md)
 Liveness (checked by the simulator at the end of a run under bounded faults):
   L1  every job reaches done, cancelled, quarantined or failed
 """
@@ -503,6 +504,15 @@ def s33_run_to_completion_never_slowed(db: DB, since: float = 0.0, now: float | 
     return out
 
 
+def s34_two_guests_a_node(db: DB):
+    """S34: the live attempts on a node reserve at most two macOS guests together (D77)."""
+    from .hostsessions import GUEST_POOL, MAX_GUESTS_LIVE
+    rows = db.q("SELECT a.node_id, SUM(json_extract(j.resources_json, ?)) n FROM attempts a JOIN jobs j ON j.job_id=a.job_id "
+                "WHERE a.state='live' GROUP BY a.node_id", (f"$.pools.{GUEST_POOL}",))
+    return [f"S34 node {r['node_id']}: live attempts reserve {r['n']} macOS guests, at most {MAX_GUESTS_LIVE} run at once"
+            for r in rows if (r["n"] or 0) > MAX_GUESTS_LIVE]
+
+
 def s20_units_stay_in_their_class(db: DB):
     bound = {r["unit"]: r for r in db.q("SELECT unit, parent, mix, class FROM placement_bindings")}
 
@@ -648,7 +658,7 @@ SAFETY = [s1_single_canonical, s2_done_has_canonical, s3_canonical_current_gener
           s22_bootstrap_results_are_pinned, s23_resume_from_own_checkpoint, s24_listeners_granted_and_assigned,
           s25_immediate_phases_pause_at_once, s26_single_seat,
           s28_gpu_duty_within_ceiling_and_enforced, s27_site_uplink_budget, s29_rollout_cap,
-          s30_no_node_ahead_of_coordinator, s31_go_only_when_eligible, s33_run_to_completion_never_slowed]
+          s30_no_node_ahead_of_coordinator, s31_go_only_when_eligible, s33_run_to_completion_never_slowed, s34_two_guests_a_node]
 
 
 def check_all(db: DB) -> list[str]:

@@ -409,9 +409,18 @@ you do all three:
 
 `oarbank host-session list` shows every node's pools and assignments. The `host_sessions` setting off (Settings,
 Network; a managed policy can force it) ends every session on the node. After each attempt every process of the
-account is killed and its home is wiped. A session has no GUI login: the Simulator's window and UI tests need a
-logged-in session, and Virtualization-framework VMs of macOS guests probably do too; only an account set to log in
-automatically has one (one per Mac).
+account is killed and its home is wiped. A session has no GUI login: Mac tests hosted by an app and UI tests run in a
+macOS guest instead.
+
+#### macOS guests
+
+A module may name **macOS guest images** in the same request ([design/macos-guests.md](design/macos-guests.md)): its
+commands may then run in a fresh macOS virtual machine with its own desktop, cloned from an image for the attempt and
+deleted with it. It needs Apple silicon and macOS 27 or later. Build each image the module names on every Mac that should
+run it, as an administrator: `sudo oarbank-node macos-guest build <name>` (`list` and `remove <name>` too). The approval
+names the images, and says "in fresh macOS virtual machines only" for a module that runs nothing on the pool's accounts.
+`oarbank host-session list`, `oarbank node show <node>` and the node page show each node's images; a job waits with
+`MACOS_GUEST_IMAGE_MISSING` where one is missing. A Mac runs at most two guests at a time.
 
 ## Updating
 

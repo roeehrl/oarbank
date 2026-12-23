@@ -1,4 +1,5 @@
-"""Host sessions on the coordinator side (docs/design/host-sessions.md; PLAN D64-D69, invariant S32).
+"""Host sessions on the coordinator side (docs/design/host-sessions.md; PLAN D64-D69, invariant S32), and the macOS
+guests their commands may run in (docs/design/macos-guests.md; D73-D77, invariant S34).
 
 A module version may request `[sandbox].host_session = {pool, network}`: its stages that reserve the core pool
 `host_session` hold one slot of an account pool an administrator made on a node, and their runner runs commands there,
@@ -25,6 +26,12 @@ Since 2.13 the owner may also declare the pools themselves in the signed stateme
 (T2) and `release_quarantine` (T1), each pool's state from the statement and the root job's report (pool_rows), and
 HOST_SESSION_POOL_APPLYING / HOST_SESSION_POOL_FAILED / HOST_SESSION_POOLS_FORBIDDEN / HOST_SESSION_POOLS_UNSIGNED in
 place of HOST_SESSION_POOL_MISSING for a declared pool the node has not made yet.
+
+macOS guests (core 2.14): the request may name guest images (`guests`, `guest_only`), and a stage then reserves the core
+pool `macos_guest` beside `host_session`. The facts gain `guests: [{name, build, macos, xcode, runtimes, built_at,
+bytes}]`, untrusted and bounded by clean_guests; a node with an image offers two `macos_guest` tokens (never more counted,
+core._node_pools). A job that reserves one goes only where every image named by the module version the node runs is
+present (guest_images), else MACOS_GUEST_IMAGE_MISSING.
 """
 import json
 import re
@@ -35,6 +42,8 @@ STATE = "host_session_assignments"          # {node_id: {module: {"pool": pool}}
 POOL = "host_session"                       # the core pool a stage reserves
 PREFIX = POOL + ":"                         # + the account pool's name: the node pool a job's reservation names
 NETWORKS = ("none", "allowlist", "open")
+GUEST_POOL = "macos_guest"                  # the core pool a stage that uses a macOS guest reserves
+MAX_GUESTS_LIVE = 2                         # macOS runs at most two macOS guests at once (D77)
 CODES = ("HOST_SESSION_DISABLED", "HOST_SESSION_NOT_ASSIGNED", "HOST_SESSION_UNSUPPORTED", "HOST_SESSION_POOL_MISSING",
          "HOST_SESSION_NETWORK_UNENFORCED", "HOST_SESSION_OPEN_NETWORK_OFF", "HOST_SESSION_BUSY")
 
@@ -55,9 +64,13 @@ def pool_of(key: str) -> str | None:
 
 
 def request_of(manifest) -> dict | None:
-    """The version's host-session request, {pool, network}, or None."""
+    """The version's host-session request, {pool, network} and, when it names guest images, {guests, guest_only}; or
+    None. The approval's requests and the release entry carry exactly this, so a request without guests keeps its bytes."""
     hs = getattr(getattr(manifest, "sandbox", None), "host_session", None)
-    return {"pool": hs.pool, "network": hs.network} if hs is not None else None
+    if hs is None:
+        return None
+    return {"pool": hs.pool, "network": hs.network,
+            **({"guests": sorted(hs.guests), "guest_only": hs.guest_only} if hs.guests else {})}
 
 
 def translate(resources: dict, manifest) -> dict:
@@ -332,7 +345,81 @@ def declared_reason(row: dict | None, pool: str):
 def facts(node: dict) -> dict:
     """The node's `host_session` facts ({} from an agent before core 2.12)."""
     f = (jl(node.get("facts_json"), {}) or {}).get("host_session")
-    return f if isinstance(f, dict) else {}
+    return clean_facts(f) if isinstance(f, dict) else {}
+
+
+IMAGE_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")   # a guest image's name, as the manifest and the node's own command allow it
+MAX_IMAGES, MAX_RUNTIMES, MAX_IMAGE_BYTES = 16, 16, 1 << 50
+
+
+def _word(v, limit: int = 64) -> str:
+    """A version or build a node reports, as text to show: a short printable string, else ""."""
+    return v if isinstance(v, str) and len(v) <= limit and v.isprintable() else ""
+
+
+def clean_guests(v) -> list[dict]:
+    """A node's report of its guest images (each image's `image.json`), bounded: at most MAX_IMAGES entries with a valid
+    name, each once, and only the fields of the contract, "" or None where a value is not what it should be."""
+    out: dict = {}
+    for g in v if isinstance(v, list) else []:
+        name = g.get("name") if isinstance(g, dict) else None
+        if not isinstance(name, str) or not IMAGE_RE.fullmatch(name) or name in out:
+            continue
+        at, size, rt = g.get("built_at"), g.get("bytes"), g.get("runtimes")
+        number = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+        out[name] = {"name": name, "build": _word(g.get("build")), "macos": _word(g.get("macos")), "xcode": _word(g.get("xcode")),
+                     "runtimes": [w for w in map(_word, rt[:MAX_RUNTIMES]) if w] if isinstance(rt, list) else [],
+                     "built_at": at if number(at) and 0 <= at < 1e11 else (_word(at) or None),
+                     "bytes": int(size) if number(size) and 0 <= size <= MAX_IMAGE_BYTES else None}
+        if len(out) == MAX_IMAGES:
+            break
+    return list(out.values())
+
+
+def clean_facts(f: dict) -> dict:
+    """The `host_session` facts with `guests` bounded (hello stores them so; facts() reads any row so)."""
+    return {**f, "guests": clean_guests(f["guests"])} if "guests" in f else f
+
+
+def guests(node: dict) -> list[dict]:
+    """The macOS guest images on the node, by name."""
+    return sorted(facts(node).get("guests") or [], key=lambda g: g["name"])
+
+
+def guest_text(g: dict) -> str:
+    """One image as the console and the CLI show it: its versions, simulator runtimes, build and size."""
+    parts = [f"macOS {g['macos'] or '?'}", f"Xcode {g['xcode']}" if g["xcode"] else "no Xcode"]
+    if g["runtimes"]:
+        parts.append(f"simulators {', '.join(g['runtimes'])}")
+    if g["build"]:
+        parts.append(f"build {g['build']}")
+    if g["bytes"] is not None:
+        parts.append(f"{g['bytes'] / 1e9:.0f} GB")
+    return ", ".join(parts)
+
+
+def guest_rows(node: dict) -> list[dict]:
+    return [{**g, "text": guest_text(g)} for g in guests(node)]
+
+
+def guest_images(db: DB, node: dict, module: str) -> tuple[list[str], list[str]]:
+    """(the images the module version this node runs names, those of them the node does not have)."""
+    _, req = _version_request(db, node["node_id"], module)
+    return missing_images(node, req)
+
+
+def missing_images(node: dict, req: dict | None) -> tuple[list[str], list[str]]:
+    want, have = (req or {}).get("guests") or [], {g["name"] for g in guests(node)}
+    return want, [i for i in want if i not in have]
+
+
+def reserves_guest(resources: dict | None) -> bool:
+    return GUEST_POOL in ((resources or {}).get("pools") or {})
+
+
+def guests_fit(db: DB, node: dict, module: str, resources: dict | None) -> bool:
+    """Whether the node has every image a job with these resources needs (true for one that reserves no guest)."""
+    return not reserves_guest(resources) or not guest_images(db, node, module)[1]
 
 
 def enabled(node: dict) -> bool:
@@ -391,17 +478,19 @@ def describe_node(node: dict) -> str:
                       + (f", {p['quarantined']} quarantined" if p.get("quarantined") else "")
                       + f" (network {' '.join(p.get('network') or []) or 'none enforced'})"
                       for p in f.get("pools") or [] if isinstance(p, dict))
-    return f"helper {f.get('helper') or 'absent'}" + (f"; {pools}" if pools else "; no pools")
+    images = ", ".join(g["name"] for g in guests(node))
+    return f"helper {f.get('helper') or 'absent'}" + (f"; {pools}" if pools else "; no pools") \
+        + (f"; macOS guest images {images}" if images else "")
 
 
 def node_doc(db: DB, node: dict) -> dict:
     """A node's host sessions as the console and `oarbank host-session list` show them: its report, the owner's
     assignments and which of them its statement carries, and every pool declared next to actual (pool_rows; `managed`:
-    "coordinator" once the owner declared pools for the node, else "node")."""
+    "coordinator" once the owner declared pools for the node, else "node"), and its macOS guest images (guest_rows)."""
     stmt = statement_host_sessions(db, node["node_id"])
     f = facts(node)
     return {"node_id": node["node_id"], "hostname": node["hostname"], "enabled": enabled(node), "report": f,
-            "summary": describe_node(node), "pools": pool_rows(db, node),
+            "summary": describe_node(node), "pools": pool_rows(db, node), "guests": guest_rows(node),
             "managed": "node" if declared(db, node["node_id"]) is None else "coordinator",
             "pools_forbidden": pools_forbidden(node), "releases": releases(db, node["node_id"]),
             "assignments": [{"module": m, "pool": e.get("pool"), "in_statement": m in stmt,
@@ -410,10 +499,10 @@ def node_doc(db: DB, node: dict) -> dict:
 
 
 def fleet_doc(db: DB, node: str | None = None) -> dict:
-    """Every node that reports host sessions or has an assignment (or one node)."""
+    """Every node that reports host sessions or guest images or has an assignment (or one node)."""
     rows = db.q("SELECT * FROM nodes WHERE lifecycle!='retired'" + (" AND (node_id=? OR hostname=?)" if node else "")
                 + " ORDER BY hostname", (node, node) if node else ())
     a, dec = assignments(db), db.get_state(POOLS, {}) or {}
     from . import config as C
     return {"signing": bool(C.RELEASE_SIGNING), "nodes": [node_doc(db, n) for n in rows
-                      if node or facts(n).get("pools") or a.get(n["node_id"]) or dec.get(n["node_id"])]}
+                      if node or facts(n).get("pools") or guests(n) or a.get(n["node_id"]) or dec.get(n["node_id"])]}

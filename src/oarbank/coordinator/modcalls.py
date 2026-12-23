@@ -608,7 +608,7 @@ def stage_secrets(name: str, stage: str | None) -> list[str]:
 
 
 def host_session_request(name: str) -> dict | None:
-    """The module's host-session request, {pool, network} (docs/design/host-sessions.md), or None."""
+    """The module's host-session request, {pool, network[, guests, guest_only]} (docs/design/host-sessions.md), or None."""
     from . import hostsessions
     i = CATALOG.get(name)
     return hostsessions.request_of(i.manifest) if i else None

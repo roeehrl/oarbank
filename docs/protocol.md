@@ -959,6 +959,12 @@ docs/design/host-sessions.md is the full contract; in short:
   [modules], "pools": [{"name", "slots", "quarantined", "network": [modes proved], "modules", "home_max_gb"}]}`; the
   node offers the pool `host_session:<pool>` with one token per slot that is not quarantined, none while the policy's
   `host_sessions` is false. A stage's `host_session` reservation is stored on the job as `host_session:<pool>`.
+- **macOS guests** (core 2.14; docs/design/macos-guests.md): the facts gain `"guests": [{"name", "build", "macos",
+  "xcode", "runtimes": [], "built_at", "bytes"}]`, the node's complete images, and such a node offers the pool
+  `macos_guest: 2`. oarbankd keeps at most 16 images with valid names and only these fields, and never counts more than
+  two tokens. The release's `sandbox.host_session` of a module version that names images is `{"pool", "network",
+  "guests": [names], "guest_only"}` (without images, `{"pool", "network"}`). A job whose stage reserves `macos_guest` is
+  granted only to a node that has every image named by the module version the node runs (`MACOS_GUEST_IMAGE_MISSING`).
 - **Statement**: `host_sessions` (above). The agent leases a slot for an attempt only for an assigned module, with the
   policy's `host_sessions` not false; else, or when the helper gives it none, it releases the attempt with
   `host_session_unavailable` (requeued, charged to nobody).

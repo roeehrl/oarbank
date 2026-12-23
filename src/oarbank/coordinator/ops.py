@@ -942,8 +942,11 @@ def _approve_impact(db, r):
             "containers": [f"{c['image']} ({c['platform']})" for c in st["requests"].get("containers") or []],
             # host sessions (docs/design/host-sessions.md): commands outside the sandbox, the highest trust
             **({"host_session": st["requests"]["host_session"], "trust": "highest",
-                "host_session_note": "Commands run outside the module sandbox as a pooled local account on nodes you "
-                                     "assign (hostsessions.assign); every process of the account ends with the job."}
+                "host_session_note": ("Commands run outside the module sandbox, in fresh macOS virtual machines only, on "
+                                      "nodes you assign (hostsessions.assign); each is deleted with its job."
+                                      if st["requests"]["host_session"].get("guest_only") else
+                                      "Commands run outside the module sandbox as a pooled local account on nodes you "
+                                      "assign (hostsessions.assign); every process of the account ends with the job.")}
                if st["requests"].get("host_session") else {}),
             **({"network_open": st["requests"]["network_open"]} if st["requests"].get("network_open") else {}),
             "already_approved": bool(st["approval"] and st["approved"]),
@@ -2254,12 +2257,18 @@ def _hs_assign_impact(db, r):
     req, ver = hostsessions.check_assign(db, node, module, (r.params or {}).get("pool"))
     approved = hostsessions.granted(db, node["node_id"], module) is not None
     pool = hostsessions.node_pool(node, req["pool"])
+    want, missing = hostsessions.missing_images(node, req)
     return {"node": f"{node['hostname']} ({node['node_id']})", "module": f"{module} {ver}", "trust": "highest",
             "pool": req["pool"], "network": req["network"],
+            **({"guest_images": ", ".join(want) + (f" (not on this node: {', '.join(missing)}; an administrator builds one "
+                                                   "with sudo oarbank-node macos-guest build <name>)" if missing else "")}
+               if want else {}),
             "node_pool": (f"{pool.get('slots', 0)} slots, network {' '.join(pool.get('network') or []) or 'none enforced'}"
                           if pool else f"none yet: an administrator creates it on the node (sudo oarbank-node "
                                        f"host-session-pool create {req['pool']} --slots N)"),
-            "means": "Its jobs on this node run commands as a pooled local account, outside the module sandbox, with the "
+            "means": "Its jobs on this node run commands in fresh macOS virtual machines only, outside the module sandbox, "
+                     "with the work directory to read; each is deleted with its job." if req.get("guest_only") else
+                     "Its jobs on this node run commands as a pooled local account, outside the module sandbox, with the "
                      "work directory and the data paths they share; every process of the account ends with the job.",
             "then": ("the node gets a new statement with this assignment"
                      + (f"; sign the node statement (oarbank node sign {node['hostname']}) before the node applies it"
