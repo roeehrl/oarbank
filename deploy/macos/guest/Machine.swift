@@ -26,7 +26,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
     /// Called once, when the guest shuts itself down (nil) or fails.
     var onStop: ((Error?) -> Void)?
 
-    init(_ files: MachineFiles, memoryGB: Double, cpus: Int, network: NetworkDevice, work: String?) throws {
+    init(_ files: MachineFiles, memoryGB: Double, cpus: Int, network: NetworkDevice, throwaway: Bool) throws {
         guard let model = VZMacHardwareModel(dataRepresentation: files.hardwareModel), model.isSupported,
               let id = VZMacMachineIdentifier(dataRepresentation: files.machineIdentifier) else {
             throw WireError("this Mac cannot run the image's hardware model")
@@ -39,10 +39,10 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         c.bootLoader = VZMacOSBootLoader()
         c.cpuCount = min(max(cpus, VZVirtualMachineConfiguration.minimumAllowedCPUCount), VZVirtualMachineConfiguration.maximumAllowedCPUCount)
         c.memorySize = UInt64(memoryGB * 1024) << 20
-        // the clone is thrown away with the attempt: nothing is gained by flushing it to the disk on the guest's word
+        // an attempt's clone is thrown away with it: nothing is gained by flushing it to the disk on the guest's word
         c.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: try VZDiskImageStorageDeviceAttachment(
             url: URL(fileURLWithPath: files.disk), readOnly: false, cachingMode: .automatic,
-            synchronizationMode: work == nil ? .fsync : .none))]
+            synchronizationMode: throwaway ? .none : .fsync))]
         let g = VZMacGraphicsDeviceConfiguration()
         g.displays = [VZMacGraphicsDisplayConfiguration(widthInPixels: 1920, heightInPixels: 1200, pixelsPerInch: 80)]
         c.graphicsDevices = [g]
@@ -50,11 +50,6 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         c.pointingDevices = [VZMacTrackpadConfiguration()]
         c.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
         c.socketDevices = [VZVirtioSocketDeviceConfiguration()]
-        if let w = work {
-            let share = VZVirtioFileSystemDeviceConfiguration(tag: Wire.workTag)
-            share.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: URL(fileURLWithPath: w), readOnly: true))
-            c.directorySharingDevices = [share]
-        }
         switch network {
         case .none: break
         case .dead:
@@ -161,8 +156,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
                 _ = try GuestClient(c.fd)
                 return
             } catch {
-                // an agent of another protocol will not change its mind
-                if "\(error)".contains("build the image again") { throw error }
+                if error is OldImage { throw error }
                 if Date() > until { throw WireError("the guest did not answer within \(Int(limit)) s") }
             }
             usleep(500_000)

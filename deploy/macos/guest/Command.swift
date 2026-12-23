@@ -24,9 +24,15 @@ struct Account {
 }
 
 struct CommandServer {
-    var paths = GuestPaths()
+    let paths: GuestPaths
+    let copy: WorkCopy
     /// Root's part of `prepare` (Agent.swift runs it through sudo); throws what went wrong.
     var prepare: (Prepare) throws -> Void
+
+    init(paths: GuestPaths = GuestPaths(), prepare: @escaping (Prepare) throws -> Void) {
+        (self.paths, self.prepare) = (paths, prepare)
+        copy = WorkCopy(paths.work)
+    }
 
     static let defaultPath = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin"
     static let proxyURL = "http://127.0.0.1:\(Wire.proxyPort)"
@@ -38,11 +44,16 @@ struct CommandServer {
             guard let first = try c.receive(), first.kind == .hello else { return }
             let hello = try JSONDecoder().decode(Hello.self, from: first.data)
             guard hello.version == Wire.version else {
-                c.send(.fail, Data("the image's agent speaks protocol \(Wire.version), this Oarbank \(hello.version): build the image again".utf8))
+                c.send(.fail, Data("the image's agent speaks protocol \(Wire.version), this Oarbank \(hello.version)".utf8))
                 return
             }
             c.send(.ok)
-            guard let f = try c.receive() else { return }
+            guard var f = try c.receive() else { return }
+            if f.kind == .sync {
+                try copy.receive(c)
+                guard let next = try c.receive() else { return }
+                f = next
+            }
             switch f.kind {
             case .prepare:
                 do {
@@ -62,8 +73,7 @@ struct CommandServer {
         e.merge(r.env) { $1 }
         // the guest's own names always win: a caller's HOME or TMPDIR is a path of the host
         e.merge(["HOME": account.home, "USER": account.name, "LOGNAME": account.name, "TMPDIR": tmp,
-                 "OARBANK_SCRATCH": paths.scratch, "OARBANK_OUT": out]) { $1 }
-        e["OARBANK_WORK"] = r.work ? paths.work : nil
+                 "OARBANK_WORK": paths.work, "OARBANK_SCRATCH": paths.scratch, "OARBANK_OUT": out]) { $1 }
         if r.proxy {
             // tools read one case or the other (curl only the lower-case http_proxy); a proxy the caller names is
             // the host's, on a port that does not exist here

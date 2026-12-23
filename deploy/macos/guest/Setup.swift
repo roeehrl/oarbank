@@ -22,7 +22,7 @@ enum Setup {
         """
 
     /// The one thing the user may do as root in a finished image: Agent.swift's `prepare`, spelled out.
-    static let sudoers = Network.allCases.flatMap { n in ["yes", "no"].map { "\(user) ALL=(root) NOPASSWD: \(agent) prepare \(n.rawValue) \($0)" } }
+    static let sudoers = Network.allCases.map { "\(user) ALL=(root) NOPASSWD: \(agent) prepare \($0.rawValue)" }
         .joined(separator: "\n") + "\n"
 
     /// Over the first login (ssh), as the user: standard input is the password's line, then a tar of `root.sh`, the
@@ -40,8 +40,8 @@ enum Setup {
     static let root = """
         set -eu
         id=$(/usr/bin/id -u \(user))
-        /usr/bin/install -d -m 755 -o root -g wheel /usr/local/bin /opt/oarbank /opt/oarbank/work
-        /usr/bin/install -d -m 700 -o \(user) -g staff /opt/oarbank/scratch /opt/oarbank/out
+        /usr/bin/install -d -m 755 -o root -g wheel /usr/local/bin /opt/oarbank
+        /usr/bin/install -d -m 700 -o \(user) -g staff /opt/oarbank/work /opt/oarbank/scratch /opt/oarbank/out
         /usr/bin/install -m 755 -o root -g wheel "$1/agent" \(agent)
         /usr/bin/install -m 644 -o root -g wheel "$1/agent.plist" /Library/LaunchAgents/\(label).plist
         printf '%s\\n' '\(user) ALL=(root) NOPASSWD: ALL' > /etc/sudoers.d/oarbank
@@ -97,12 +97,12 @@ enum Setup {
         """
 
     /// $1: a runtime's identifier, $2: a device type for it, $3: that type's name, $4: a device Xcode made already, or
-    /// empty. One whole start, which builds what the runtime builds once (minutes) and is why the image is warmed: a
+    /// empty for one that is made for this and deleted again. One whole start, which builds what the runtime builds once (minutes) and is why the image is warmed: a
     /// job's test would time out over it.
     static let warm = """
         set -eu
         id=$4
-        [ -n "$id" ] || id=$(/usr/bin/xcrun simctl create "$3" "$2" "$1")
+        [ -n "$id" ] || { id=$(/usr/bin/xcrun simctl create "$3" "$2" "$1"); trap '/usr/bin/xcrun simctl delete "$id"' EXIT; }
         /usr/bin/xcrun simctl bootstatus "$id" -b
         /usr/bin/xcrun simctl shutdown "$id"
         """
@@ -173,28 +173,47 @@ enum Setup {
         return best?.ip
     }
 
-    struct Runtime: Equatable { let identifier, name, deviceType, deviceName: String }
+    struct Runtime: Equatable {
+        struct Kind: Equatable { let family, name, identifier: String }
+        let identifier, name: String
+        let kinds: [Kind]
+    }
 
-    /// The usable simulator runtimes of `simctl list runtimes -j`, each with a device type to start once: an iPhone
-    /// for iOS, else the first it supports.
+    /// The usable simulator runtimes of `simctl list runtimes -j`.
     static func runtimes(_ json: Data) throws -> [Runtime] {
         struct Kind: Decodable { let name, identifier: String; let productFamily: String? }
         struct Item: Decodable { let name, identifier: String; let isAvailable: Bool; let supportedDeviceTypes: [Kind] }
         struct List: Decodable { let runtimes: [Item] }
-        return try JSONDecoder().decode(List.self, from: json).runtimes.filter(\.isAvailable).compactMap { r in
-            guard let d = r.supportedDeviceTypes.first(where: { $0.productFamily == "iPhone" }) ?? r.supportedDeviceTypes.first else {
-                return nil
-            }
-            return Runtime(identifier: r.identifier, name: r.name, deviceType: d.identifier, deviceName: d.name)
+        return try JSONDecoder().decode(List.self, from: json).runtimes.filter(\.isAvailable).map { r in
+            Runtime(identifier: r.identifier, name: r.name,
+                    kinds: r.supportedDeviceTypes.map { Runtime.Kind(family: $0.productFamily ?? "", name: $0.name, identifier: $0.identifier) })
         }
     }
 
-    /// The device Xcode made for a runtime and device type (`simctl list devices -j`), if it did: a second one of the
-    /// same name would leave a job's `-destination name=…` ambiguous.
-    static func device(_ json: Data, for r: Runtime) throws -> String? {
-        struct Item: Decodable { let udid: String; let deviceTypeIdentifier: String?; let isAvailable: Bool? }
+    /// Their names, each once: one version may come as several runtimes, for different devices.
+    static func names(_ runtimes: [Runtime]) -> [String] {
+        runtimes.reduce(into: []) { if !$0.contains($1.name) { $0.append($1.name) } }
+    }
+
+    struct WarmUp: Equatable { let runtimeID, runtime, type, name: String; let udid: String? }
+
+    /// One device to start of each product family a runtime has (an iPhone and an iPad for iOS): the first of the
+    /// family's that Xcode made (`simctl list devices -j`), whose own first start is then over too, else one of its
+    /// first type.
+    static func warmUps(_ r: Runtime, devices json: Data) throws -> [WarmUp] {
+        struct Item: Decodable { let name, udid: String; let deviceTypeIdentifier: String?; let isAvailable: Bool? }
         struct List: Decodable { let devices: [String: [Item]] }
-        return try JSONDecoder().decode(List.self, from: json).devices[r.identifier]?
-            .first { $0.deviceTypeIdentifier == r.deviceType && $0.isAvailable != false }?.udid
+        let made = try JSONDecoder().decode(List.self, from: json).devices[r.identifier]?.filter { $0.isAvailable != false } ?? []
+        var families = [String]()
+        for k in r.kinds where !families.contains(k.family) { families.append(k.family) }
+        return families.map { family in
+            let kinds = r.kinds.filter { $0.family == family }
+            for d in made {
+                if let k = kinds.first(where: { $0.identifier == d.deviceTypeIdentifier }) {
+                    return WarmUp(runtimeID: r.identifier, runtime: r.name, type: k.identifier, name: d.name, udid: d.udid)
+                }
+            }
+            return WarmUp(runtimeID: r.identifier, runtime: r.name, type: kinds[0].identifier, name: kinds[0].name, udid: nil)
+        }
     }
 }

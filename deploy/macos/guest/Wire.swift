@@ -8,10 +8,9 @@ import Foundation
 enum Wire {
     /// The protocol both ends speak. An image keeps the agent it was built with, so a host program that changes the
     /// protocol says "build the image again" instead of misreading an old agent.
-    static let version = 1
+    static let version = 2
     static let agentPort: UInt32 = 5000        // the agent listens here, inside the guest
     static let proxyPort: UInt32 = 3128        // the host listens here (allowlist); the guest's loopback port too
-    static let workTag = "oarbank-work"        // the virtiofs share of the work directory
     static let maxPayload = 1 << 20
     static let chunk = 256 << 10
     /// How much standard input may be on its way: the agent never stops reading its connection to wait for a command
@@ -22,8 +21,9 @@ enum Wire {
 enum FrameKind: UInt8 {
     // host to agent
     case hello = 1, prepare, run, stdin, stdinEnd, cancel
+    case sync, list, listEnd, file, fileData, fileEnd, absent, syncEnd
     // agent to host
-    case ok = 32, fail, window, stdout, stderr, exit, entry, entryData, entryEnd, end
+    case ok = 32, fail, window, stdout, stderr, exit, entry, entryData, entryEnd, end, want
     // exec to serve, over the control socket (answered with ok or fail)
     case attach = 64
 }
@@ -37,6 +37,9 @@ struct WireError: Error, CustomStringConvertible {
     let description: String
     init(_ d: String) { description = d }
 }
+
+/// The other end's own `fail`, as against a connection that did not work.
+struct Refusal: Error, CustomStringConvertible { let description: String }
 
 /// Frames out of a stream of bytes that arrives in any pieces.
 struct FrameParser {
@@ -98,6 +101,7 @@ func writeAll(_ fd: Int32, _ data: Data) -> Bool {
 final class Channel {
     let fd: Int32
     private var parser = FrameParser()
+    private var waiting = Data()
     private let lock = NSLock()
 
     init(_ fd: Int32) { self.fd = fd }
@@ -106,7 +110,38 @@ final class Channel {
     func send(_ kind: FrameKind, _ data: Data = Data()) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return writeAll(fd, FrameParser.encode(kind, data))
+        return flush() && writeAll(fd, FrameParser.encode(kind, data))
+    }
+
+    private func flush() -> Bool {
+        if waiting.isEmpty { return true }
+        defer { waiting.removeAll(keepingCapacity: true) }
+        return writeAll(fd, waiting)
+    }
+
+    /// Send as part of a long run of frames: small ones are gathered, so that thousands of small files do not take
+    /// three writes each. The frames that end a run (those another side answers to) send what is gathered.
+    func must(_ kind: FrameKind, _ data: Data = Data()) throws {
+        lock.lock()
+        waiting.append(FrameParser.encode(kind, data))
+        let gathers = [.list, .file, .fileData, .fileEnd, .absent].contains(kind) && waiting.count < Wire.chunk
+        let sent = gathers || flush()
+        lock.unlock()
+        if !sent { throw failure("the connection ended") }
+    }
+
+    func must<T: Encodable>(_ kind: FrameKind, json: T) throws {
+        let d = try JSONEncoder().encode(json)
+        guard d.count <= Wire.maxPayload else { throw WireError("a message of \(d.count) bytes") }
+        try must(kind, d)
+    }
+
+    /// Why the other end hung up, if it said so before.
+    func failure(_ otherwise: String) -> WireError {
+        while let f = try? receive() {
+            if f.kind == .fail { return WireError(String(decoding: f.data.prefix(2000), as: UTF8.self)) }
+        }
+        return WireError(otherwise)
     }
 
     @discardableResult
@@ -145,7 +180,7 @@ final class Channel {
         guard let f = try receive() else { throw WireError("the connection ended") }
         switch f.kind {
         case .ok: return f.data
-        case .fail: throw WireError(String(decoding: f.data.prefix(2000), as: UTF8.self))
+        case .fail: throw Refusal(description: String(decoding: f.data.prefix(2000), as: UTF8.self))
         default: throw WireError("an unexpected answer (\(f.kind))")
         }
     }
@@ -161,17 +196,16 @@ struct Hello: Codable { var version: Int }
 /// What the guest sets up once, as root, before its first command.
 struct Prepare: Codable {
     var network: Network
-    var work: Bool
 }
 
 enum Network: String, Codable, CaseIterable { case none, allowlist, open }
 
-/// One command (the kinds that follow: stdin, stdinEnd, cancel).
+/// One command (the kinds that follow: stdin, stdinEnd, cancel). A copy of the work directory may come before it on
+/// the same connection (sync).
 struct Run: Codable {
     var argv: [String]
     var env: [String: String]
     var cwd: String?                 // a path below the work directory; none: the scratch directory
-    var work: Bool                   // whether the work directory is there ($OARBANK_WORK)
     var proxy: Bool                  // allowlist: the proxy variables
     var out: Bool                    // send $OARBANK_OUT after the command
 }
@@ -198,3 +232,60 @@ struct Attach: Codable, Equatable {
     var proxyPort: UInt16?
     var work: String
 }
+
+// ------------------------------------------------------------------ the work directory's copy
+
+/// One entry of the host's work directory. Two that are equal are the same file with the same contents: the change
+/// time and the inode are in it, which nothing but a change of the file moves.
+struct WorkEntry: Codable, Equatable {
+    enum Kind: String, Codable {
+        case file, dir, link
+
+        init?(_ mode: mode_t) {
+            switch mode & S_IFMT {
+            case S_IFREG: self = .file
+            case S_IFDIR: self = .dir
+            case S_IFLNK: self = .link
+            default: return nil                          // sockets, pipes and devices stay where they are
+            }
+        }
+    }
+
+    var path: String
+    var type: Kind
+    var size: Int64
+    var mtime: Int64                 // nanoseconds
+    var mode: UInt16                 // permission bits
+    var target: String?              // a link's, as it is written
+    var inode: UInt64
+    var ctime: Int64
+
+    init?(_ path: String, _ st: stat) {
+        guard let t = Kind(st.st_mode) else { return nil }
+        (self.path, type) = (path, t)
+        size = Int64(st.st_size)
+        mtime = Int64(st.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(st.st_mtimespec.tv_nsec)
+        mode = UInt16(st.st_mode & 0o777)
+        inode = UInt64(st.st_ino)
+        ctime = Self.changed(st)
+    }
+
+    static func changed(_ st: stat) -> Int64 { Int64(st.st_ctimespec.tv_sec) * 1_000_000_000 + Int64(st.st_ctimespec.tv_nsec) }
+
+    static func time(_ ns: Int64) -> timespec {
+        let s = ns >= 0 ? ns / 1_000_000_000 : (ns - 999_999_999) / 1_000_000_000
+        return timespec(tv_sec: Int(s), tv_nsec: Int(ns - s * 1_000_000_000))
+    }
+}
+
+/// A file about to be sent, as it is when it is opened.
+struct WorkFile: Codable {
+    static let signaturePrefix = "com.apple.cs."
+    var index: Int
+    var entry: WorkEntry
+    var signature: [String: Data]?   // extended attributes that are part of a code signature
+}
+
+/// How a file's contents ended: whole; to be sent again, since it changed meanwhile; or as good as it gets, since it
+/// changed again.
+enum FileEnd: String, Codable { case whole, again, changing }

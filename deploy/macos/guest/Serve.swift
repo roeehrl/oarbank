@@ -44,7 +44,7 @@ enum Serve {
         // an address of its own: two open guests share the Mac's NAT network
         case .open: device = .nat(.randomLocallyAdministered())
         }
-        let m = try Machine(files, memoryGB: g.memoryGB, cpus: g.cpus, network: device, work: g.work)
+        let m = try Machine(files, memoryGB: g.memoryGB, cpus: g.cpus, network: device, throwaway: true)
         // the connections end with this process, so a running command learns of it at once; the image stays held till then
         m.onStop = { e in
             withExtendedLifetime(image) {
@@ -57,7 +57,7 @@ enum Serve {
         try m.waitForAgent(240)
         let c = try m.connect()
         defer { c.close() }
-        try GuestClient(c.fd).prepare(Prepare(network: g.network, work: true))
+        try GuestClient(c.fd).prepare(Prepare(network: g.network))
         return m
     }
 }

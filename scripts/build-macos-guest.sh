@@ -11,7 +11,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="$REPO/deploy/macos/guest"
 SHARED=("$SRC/Wire.swift" "$SRC/Bridge.swift")
-HOST=("$SRC/Arguments.swift" "$SRC/Client.swift" "$SRC/Control.swift" "$SRC/OutFiles.swift" "$SRC/Setup.swift")
+HOST=("$SRC/Arguments.swift" "$SRC/Client.swift" "$SRC/Control.swift" "$SRC/OutFiles.swift" "$SRC/Setup.swift" "$SRC/WorkSource.swift")
 SDK=()
 [[ "$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1)" -lt 27 ]] || SDK=(-D OARBANK_SDK_27)
 
@@ -24,7 +24,7 @@ compile() { # OUT ARCH FILE...
 both() {
     compile "$1/oarbank-macos-guest" arm64 -framework Virtualization "${SHARED[@]}" "${HOST[@]}" "$SRC/Machine.swift" \
         "$SRC/Serve.swift" "$SRC/Build.swift" "$SRC/Main.swift"
-    compile "$1/oarbank-guest-agent" arm64 "${SHARED[@]}" "$SRC/Command.swift" "$SRC/Agent.swift"
+    compile "$1/oarbank-guest-agent" arm64 "${SHARED[@]}" "$SRC/Command.swift" "$SRC/WorkCopy.swift" "$SRC/Agent.swift"
 }
 
 case "${1:-}" in
@@ -38,7 +38,8 @@ case "${1:-}" in
         mkdir "$T/tmp"
         export TMPDIR="$T/tmp"          # swiftc's driver leaves a TemporaryDirectory.* behind
         both "$T"
-        compile "$T/tests" "$(uname -m)" "${SHARED[@]}" "${HOST[@]}" "$SRC/Command.swift" "$SRC/Tests.swift"
+        compile "$T/tests" "$(uname -m)" "${SHARED[@]}" "${HOST[@]}" "$SRC/Command.swift" "$SRC/WorkCopy.swift" \
+            "$SRC/Tests.swift"
         "$T/tests"
         # the real program, whose guest cannot start: exec starts the owner, is told why and says 125
         if [[ "$(uname -m)" == arm64 ]]; then

@@ -34,6 +34,9 @@ logged in, with a small program of our own on Virtualization.framework:
 - **An image with nobody at the screen.** Download, install and account in 10 minutes. Automation Mode asks for a
   password in a window in general, but not on the guest's first start, right after macOS made its account; set then, it
   carries into every clone.
+- **No shared folder.** macOS counts a virtiofs mount as a network volume and asks a person before a program may read
+  one. In a guest nobody watches, the first access waits for ever, and only an MDM profile in the guest could answer
+  beforehand. The work directory is copied instead (D74).
 - The account that runs a guest must own its files, and a clone counts in full against the slot's `home_max_gb`.
 
 ## Decisions
@@ -49,16 +52,20 @@ logged in, with a small program of our own on Virtualization.framework:
   slot's account. Its first `exec` clones the image into the session's home and starts the guest, which stays for the
   attempt; each `exec` runs one command and has its output and exit status. Ending the lease kills the account's
   processes and wipes its home (D67), so the guest and its clone end with it. The helper learns nothing about guests but
-  one rule: the clone's unchanged size does not count against `home_max_gb`.
+  one rule: the clone's unchanged size does not count against `home_max_gb`. Before each command, `exec` brings a copy of
+  the work directory on the guest's own disk up to date over the virtio socket: it lists the directory, the guest
+  answers what it lacks or no longer has as it was sent, and only that is read and sent. The guest's disk, and with it
+  the slot's home, grows by the size of the copy.
 - **D75, the network is the guest's hardware.** `none`: no network device. `allowlist`: a device whose every frame ends
   in our program, which answers only the lookup of a made-up router, so that macOS considers itself connected; the
   system proxy and the proxy variables name a port on the guest's loopback, forwarded over the virtio socket to the
   attempt's egress proxy. `open`: a NAT device, under the open network grant (D70). Commands, output and files never use
   the network. With `guest_only` this is exact; without it, the limits D66 discloses for the account still apply.
 - **D76, images are built on the Mac that uses them.** `sudo oarbank-node macos-guest build <name>` makes one from
-  Apple's restore image and the Mac's Xcode, with named simulator runtimes, warmed once. Root-owned, under
-  `/Library/Oarbank/guests/<name>/`. They are never uploaded or copied between Macs: they hold
-  Apple's software. The result records the image's build id and its macOS and Xcode versions.
+  Apple's restore image and the Mac's Xcode, with named simulator runtimes, each warmed by one start of a device of
+  each kind it has (an iPhone and an iPad). Root-owned, under `/Library/Oarbank/guests/<name>/`. They are never
+  uploaded or copied between Macs: they hold Apple's software. The result records the image's build id and its macOS
+  and Xcode versions.
 - **D77, limits.** The framework runs at most two macOS guests at once: a node with an image offers the pool
   `macos_guest` with two tokens, and a stage that uses a guest reserves one beside its host session. The stage's
   declared memory includes the guest and 2 GB for what runs it. A guest cannot be paused, so its stage is
@@ -85,9 +92,12 @@ requires.pools = { host_session = 1, macos_guest = 1 }
 
 **Broker**, `host_session.run` gains `guest`: an image name from `guests`. Then:
 - `argv` runs in the guest's graphical session as its user, looked up in the guest's `PATH`;
-- the guest sees the work directory read-only at `$OARBANK_WORK` (without `.grants/`). A command starts in
-  `$OARBANK_SCRATCH`, a directory on the guest's own disk that lasts for the attempt, or, with `cwd` (a PortablePath), in
-  that directory of `$OARBANK_WORK`;
+- `$OARBANK_WORK` is a copy of the work directory, made the same as the host's before each command: contents, permission
+  bits, modification times, links as links, code signatures. A command may write in it; nothing comes back from there,
+  and the next command finds the host's state again. Never copied: `.grants/`, `guest-out/`, `broker/` and `.guest-*` at
+  its top, sockets, pipes, devices, and what the session's account cannot read, which is named on standard error;
+- a command starts in `$OARBANK_SCRATCH`, a directory that lasts for the attempt, or, with `cwd` (a PortablePath), in that
+  directory of `$OARBANK_WORK`;
 - files left in `$OARBANK_OUT` are copied, after the command, to `guest-out/` in the work directory. Absolute paths,
   `..`, links and special files are refused and named in the answer's `out_refused`;
 - `env`, `timeout_s`, `stdin`, `stream` as before; `share` is refused (`bad_share`).
@@ -112,14 +122,16 @@ oarbank-macos-guest exec --image-dir DIR --memory-gb N --cpus N --network none|a
                          --work DIR [--cwd REL] [--timeout-s N] [--env-file F] [--out DIR --out-report F] -- ARGV...
 ```
 
-It starts the guest if none runs for this account (the clone and a control socket in `$HOME/.oarbank-guest/`), runs one
-command, and relays stdin, stdout and stderr. `--env-file` is a JSON object, never on the command line. `--out` and
-`--out-report` go together. The report, `{"exit_code"?, "signal"?, "timed_out", "out": [names], "out_refused": [names]}`,
-exists exactly when the command ran, whatever its status, so its absence with exit 125 means the guest is unavailable
-and a command's own 125 is not mistaken for it. A command past `--timeout-s` (counted from its start, not the guest's)
-is ended, the program exits 124 with `timed_out`, and the guest stays. One attempt has one guest: another image is
-refused, and a guest that ended is not started again, which would silently lose `$OARBANK_SCRATCH`. A *host* command that
-runs out of time ends the whole session (D67), its guest included.
+It starts the guest if none runs for this account (the clone and a control socket in `$HOME/.oarbank-guest/`), runs
+one command, and relays stdin, stdout and stderr. `--env-file` is a JSON object, never on the command line. `--out`
+and `--out-report` go together. The report, `{"exit_code"?, "signal"?, "timed_out", "out": [names], "out_refused":
+[names]}`, exists exactly when the command ran, whatever its status, so its absence with exit 125 means the guest is
+unavailable and a command's own 125 is not mistaken for it. A command past `--timeout-s` (counted from its start, not
+the guest's) is ended, the program exits 124 with `timed_out`, and the guest stays. One attempt has one guest: another
+image is refused, and a guest that ended is not started again, which would silently lose `$OARBANK_SCRATCH`. The copy
+of the work directory comes before that time starts. An image whose agent speaks another protocol than the program is
+refused with 125 and "rebuild the image". A *host* command that runs out of time ends the whole session (D67), its
+guest included.
 
 **An image directory** holds `image.json` (`{"contract": 1, "name", "build", "macos", "macos_build", "xcode",
 "runtimes", "built_at", "hardwareModel", "machineIdentifier", "bytes"}`), `disk.img` and `nvram.bin`. Files 0644, the
@@ -134,6 +146,7 @@ directory 0755, root's; written beside and renamed into place, `image.json` last
 |---|---|
 | A guest escapes the network mode | no route out of the guest in `none` and `allowlist`: it has no device, or one that ends in our program |
 | A module changes the image | the image is root's and read-only; an attempt writes its own clone |
+| A guest changes the host's work directory | it has a copy, from which nothing comes back |
 | One job sees another's data | a clone per attempt, deleted with the slot's home |
 | A guest outlives its job | the helper kills every process of the account and quarantines the slot if one stays |
 | Guest output overwrites host files | copied into `guest-out/` of the work directory only, links, special files and escaping names refused |
