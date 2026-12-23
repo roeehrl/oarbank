@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
 /// Where an administrator's `macos-guest build` leaves the images, root's.
-pub const DIR: &str = "/Library/Application Support/Oarbank/guests";
+pub const DIR: &str = "/Library/Oarbank/guests";
 /// The program that clones an image, runs the guest and executes commands in it.
 pub const PROGRAM: &str = "/Library/Oarbank/bin/oarbank-macos-guest";
 /// Tests: a directory holding `guests/<name>/` and the program `oarbank-macos-guest`, both the test's own account's.
