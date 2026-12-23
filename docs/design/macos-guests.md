@@ -57,7 +57,7 @@ logged in, with a small program of our own on Virtualization.framework:
   the network. With `guest_only` this is exact; without it, the limits D66 discloses for the account still apply.
 - **D76, images are built on the Mac that uses them.** `sudo oarbank-node macos-guest build <name>` makes one from
   Apple's restore image and the Mac's Xcode, with named simulator runtimes, warmed once. Root-owned, under
-  `/Library/Application Support/Oarbank/guests/<name>/`. They are never uploaded or copied between Macs: they hold
+  `/Library/Oarbank/guests/<name>/`. They are never uploaded or copied between Macs: they hold
   Apple's software. The result records the image's build id and its macOS and Xcode versions.
 - **D77, limits.** The framework runs at most two macOS guests at once: a node with an image offers the pool
   `macos_guest` with two tokens, and a stage that uses a guest reserves one beside its host session. The stage's
@@ -113,9 +113,13 @@ oarbank-macos-guest exec --image-dir DIR --memory-gb N --cpus N --network none|a
 ```
 
 It starts the guest if none runs for this account (the clone and a control socket in `$HOME/.oarbank-guest/`), runs one
-command, relays stdin, stdout and stderr, and exits with the command's status; 125 with a line on stderr when the guest
-is unavailable. `--env-file` is a JSON object, never on the command line. Memory and CPUs count only for the first
-`exec`.
+command, and relays stdin, stdout and stderr. `--env-file` is a JSON object, never on the command line. `--out` and
+`--out-report` go together. The report, `{"exit_code"?, "signal"?, "timed_out", "out": [names], "out_refused": [names]}`,
+exists exactly when the command ran, whatever its status, so its absence with exit 125 means the guest is unavailable
+and a command's own 125 is not mistaken for it. A command past `--timeout-s` (counted from its start, not the guest's)
+is ended, the program exits 124 with `timed_out`, and the guest stays. One attempt has one guest: another image is
+refused, and a guest that ended is not started again, which would silently lose `$OARBANK_SCRATCH`. A *host* command that
+runs out of time ends the whole session (D67), its guest included.
 
 **An image directory** holds `image.json` (`{"contract": 1, "name", "build", "macos", "macos_build", "xcode",
 "runtimes", "built_at", "hardwareModel", "machineIdentifier", "bytes"}`), `disk.img` and `nvram.bin`. Files 0644, the
