@@ -485,7 +485,14 @@ async fn execute(ctx: &Ctx, grant: &Value, ws: &Path, hard_deadline: Option<Inst
                 }
                 let accounts = crate::hostsession::helper_status().ok().and_then(|s| s["pools"].as_array()?.iter()
                     .find(|p| p["name"] == pool.as_str()).and_then(|p| p["slots"].as_i64())).unwrap_or(0);
-                crate::broker::HostSession::Leased { lease, pool, network, accounts }
+                // macOS guests (docs/design/macos-guests.md): the images the approved version names, usable only with
+                // the stage's own macos_guest token
+                let guests = crate::broker::GuestGrant {
+                    images: strings(&hs_req["guests"]), only: hs_req["guest_only"].as_bool() == Some(true),
+                    held: spec["resources"]["pools"][crate::guests::POOL].as_i64().unwrap_or(0) > 0,
+                    proxy_port: proxy.as_ref().map(|p| p.port), node: Default::default(),
+                };
+                crate::broker::HostSession::Leased { lease, pool, network, accounts, guests }
             }
             Err((code, detail)) => {
                 warn!(attempt = aid, code = %code, "no host-session slot: {detail}");

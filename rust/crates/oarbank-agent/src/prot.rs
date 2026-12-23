@@ -468,8 +468,12 @@ impl Protection {
     }
 
     pub fn processes(&mut self, table: &Table) -> Option<Value> {
-        let mut pids: HashSet<i32> = table.lock().unwrap().values().filter_map(|j| j.pgid)
-            .flat_map(|pg| procs::group_pids(pg).into_iter().chain([pg])).collect();
+        let mut pids: HashSet<i32> = HashSet::new();
+        for j in table.lock().unwrap().values() {
+            pids.extend(j.pgid.into_iter().flat_map(|pg| procs::group_pids(pg).into_iter().chain([pg])));
+            // a host session's, a macOS guest's virtual machine among them: fleet work here too, as on the tick (D69)
+            pids.extend(j.host_session.iter().flat_map(|l| l.pids()));
+        }
         pids.extend(self.workload_pids.iter().copied());
         self.ctrl.process_summary(crate::doctor::now(), &pids).map(|rows| serde_json::to_value(rows).unwrap_or(json!([])))
     }
@@ -884,6 +888,29 @@ mod e2e {
         let mut personal = Protection::new(&l, false);
         personal.tick(&d, &Table::default(), &json!({"cpu": {"logical": 4}}));
         assert!(personal.telemetry["protection"].get("session_helpers").is_none() && personal.session_helpers().is_none());
+    }
+
+    /// The processes offered to the owner as theirs never include a host session's (D69): a macOS guest's virtual
+    /// machine, the largest process on the node, would head the list.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_host_sessions_processes_are_not_listed_as_the_owners() {
+        let tmp = crate::scratch("prot-hs");
+        let l = Layout::new(tmp.path().to_path_buf());
+        l.ensure().unwrap();
+        let lease = crate::hostsession::Lease::of_uid(crate::sys::uid());
+        let table = Table::default();
+        table.lock().unwrap().insert(1, JobState { host_session: Some(lease.clone()), pgid: None, ..state(1, 0, &[]) });
+        let before = lease.pids();
+        let listed = |t: &Table| -> Vec<i64> {
+            let rows = Protection::new(&l, false).processes(t).expect("the first summary is due");
+            rows.as_array().unwrap().iter().filter_map(|r| r["pid"].as_i64()).collect()
+        };
+        let (pids, without) = (listed(&table), listed(&Table::default()));
+        let after = lease.pids();
+        let stayed: Vec<i64> = before.iter().filter(|p| after.contains(p)).map(|p| *p as i64).collect();
+        assert!(without.iter().any(|p| stayed.contains(p)), "without the attempt this account's processes are the owner's");
+        assert!(!pids.iter().any(|p| stayed.contains(p)), "{pids:?}");
     }
 
     /// The site's hold (docs/design/sites.md): a network-heavy attempt that can pause is paused (here cooperatively)
