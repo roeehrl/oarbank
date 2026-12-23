@@ -484,7 +484,8 @@ def test_the_uninstaller_removes_the_app_the_policy_job_and_oarbank_node():
     assert text.index("bootout") < text.index("oarbank-launcher\" remove")
     assert '[ "$(/usr/bin/readlink /usr/local/bin/oarbank-node 2>/dev/null)" = "$BIN/oarbank-launcher" ] && /bin/rm -f /usr/local/bin/oarbank-node' in text
     assert '/bin/rm -rf "/Library/Application Support/Oarbank/status"' in text
-    assert "/bin/rm -rf /Library/Oarbank" in text and "pkgutil --forget dev.codonic.oarbank.agent" in text
+    assert "/usr/bin/find /Library/Oarbank -mindepth 1 -maxdepth 1 ! -name Coordinator -exec /bin/rm -rf {} +" in text
+    assert "pkgutil --forget dev.codonic.oarbank.agent" in text
 
 
 # ---------------------------------------------------------------------------------------------------------------------
