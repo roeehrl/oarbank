@@ -479,7 +479,7 @@ def test_the_uninstaller_removes_the_app_the_policy_job_and_oarbank_node():
     assert "POOLS=dev.codonic.oarbank.agent.pools" in text
     assert '/bin/launchctl bootout "system/$POOLS"' in text and '/bin/rm -f "/Library/LaunchDaemons/$POOLS.plist"' in text
     assert text.index('bootout "system/$POOLS"') < text.index("oarbank-launcher\" remove")
-    assert text.index("remove-rights") < text.index("/bin/rm -rf /Library/Oarbank")
+    assert text.index("remove-rights") < text.index("/usr/bin/find /Library/Oarbank")
     # the policy job goes before the node's removal, so no profile joins it again on the way out
     assert text.index("bootout") < text.index("oarbank-launcher\" remove")
     assert '[ "$(/usr/bin/readlink /usr/local/bin/oarbank-node 2>/dev/null)" = "$BIN/oarbank-launcher" ] && /bin/rm -f /usr/local/bin/oarbank-node' in text
