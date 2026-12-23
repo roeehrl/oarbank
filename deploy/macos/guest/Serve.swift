@@ -30,6 +30,42 @@ enum Serve {
         }
     }
 
+    /// Virtualization makes the guest's identity a key in the account's keychain, and a pool's account, which never
+    /// logged in, has none: the guest then does not start ("Unable to access security information"). So a session
+    /// without a login keychain gets one: empty, its random password kept nowhere, unlocked, and gone with the home. One
+    /// that the module made is left alone. `security` reads its commands from a pipe, so the password
+    /// is in no process's arguments.
+    private static func haveLoginKeychain(home: String) throws {
+        if try security(["login-keychain"]).status == 0 { return }
+        let dir = home + "/Library/Keychains", name = dir + "/login.keychain"      // macOS knows it by this name
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let password = (0 ..< 32).map { _ in String(format: "%02x", UInt8.random(in: 0 ... 255)) }.joined()
+        let made = try security(["-i"], """
+            create-keychain -p \(password) "\(name)"
+            set-keychain-settings "\(name)"
+            unlock-keychain -p \(password) "\(name)"
+
+            """)
+        guard try security(["login-keychain"]).status == 0 else {
+            throw WireError("the session has no login keychain and none can be made: \(made.said.prefix(300))")
+        }
+    }
+
+    private static func security(_ args: [String], _ commands: String = "") throws -> (status: Int32, said: String) {
+        let p = Process(), input = Pipe(), said = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        p.arguments = args
+        p.standardInput = input
+        p.standardOutput = said
+        p.standardError = said
+        try p.run()
+        input.fileHandleForWriting.write(Data(commands.utf8))
+        try? input.fileHandleForWriting.close()
+        let out = String(decoding: said.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        return (p.terminationStatus, out)
+    }
+
     private static func boot(_ g: GuestOptions, _ home: GuestHome) throws -> Machine {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: g.work, isDirectory: &isDir), isDir.boolValue else {
@@ -44,6 +80,7 @@ enum Serve {
         // an address of its own: two open guests share the Mac's NAT network
         case .open: device = .nat(.randomLocallyAdministered())
         }
+        try haveLoginKeychain(home: ProcessInfo.processInfo.environment["HOME"] ?? "")
         let m = try Machine(files, memoryGB: g.memoryGB, cpus: g.cpus, network: device, throwaway: true)
         // the connections end with this process, so a running command learns of it at once; the image stays held till then
         m.onStop = { e in
