@@ -57,7 +57,9 @@ enum Setup {
             n=$((n + 1)); [ $n -lt 180 ] || { echo 'no graphical session' >&2; exit 1; }
             /bin/sleep 1
         done
-        /bin/launchctl bootstrap "gui/$id" /Library/LaunchAgents/\(label).plist
+        # a session that came up after the plist did has started it already, and then refuses it with an I/O error
+        /bin/launchctl bootstrap "gui/$id" /Library/LaunchAgents/\(label).plist 2>/dev/null \\
+            || /bin/launchctl print "gui/$id/\(label)" >/dev/null
         """
 
     /// Automation Mode without a password. Only on the guest's first start, right after macOS made its account, does
