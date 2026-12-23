@@ -31,7 +31,8 @@ func put(_ path: String, _ s: String) { FileManager.default.createFile(atPath: p
 
 // ------------------------------------------------------------------ the parts this binary plays
 
-/// The owner of a guest that is the agent's code in this process, below $GUEST_ROOT. $GUEST_FAILS: it does not start.
+/// The owner of a guest that is the agent's code in this process, below $GUEST_ROOT. $GUEST_FAILS: it does not start;
+/// $GUEST_OLD: its image is from before.
 func playOwner(_ args: [String]) -> Never {
     let env = ProcessInfo.processInfo.environment, home = try! GuestHome(home: env["HOME"]!)
     let g = try! Arguments.serve(args)
@@ -46,14 +47,22 @@ func playOwner(_ args: [String]) -> Never {
         exit(1)
     }
     let server = CommandServer(paths: GuestPaths(root: env["GUEST_ROOT"]!)) { _ in }
+    let old = env["GUEST_OLD"] != nil
     put(home.started, "")
     owner.ready {
         var s: [Int32] = [-1, -1]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &s) == 0 else { throw WireError("socketpair") }
-        for fd in s { _ = fcntl(fd, F_SETFD, FD_CLOEXEC) }
+        for fd in s { _ = fcntl(fd, F_SETFD, FD_CLOEXEC); roomy(fd) }
         let theirs = s[1], ours = s[0]
         Thread.detachNewThread {
-            server.serve(theirs)
+            if old {
+                // what the agent of protocol 1 says to any other
+                let c = Channel(theirs)
+                _ = try? c.receive()
+                c.send(.fail, Data("the image's agent speaks protocol 1, this Oarbank 2: build the image again".utf8))
+            } else {
+                server.serve(theirs)
+            }
             close(theirs)
         }
         return GuestConnection(fd: ours) { close(ours) }
@@ -82,7 +91,6 @@ final class Session {
         home = fresh(name + "/h")
         work = fresh(name + "/w")
         root = fresh(name + "/r")
-        symlink(work, root + "/work")
         env = ["HOME": home, "GUEST_ROOT": root, "TMPDIR": NSTemporaryDirectory()]
     }
 
@@ -346,16 +354,22 @@ func testSetup() {
     let runtimes = Data(#"""
         {"runtimes": [
           {"name": "iOS 27.2", "identifier": "r.iOS-27-2", "isAvailable": true, "supportedDeviceTypes": [
-            {"name": "iPad", "identifier": "t.iPad", "productFamily": "iPad"}, {"name": "iPhone 18", "identifier": "t.iPhone", "productFamily": "iPhone"}]},
+            {"name": "iPad", "identifier": "t.iPad", "productFamily": "iPad"}, {"name": "iPad mini", "identifier": "t.mini", "productFamily": "iPad"}, {"name": "iPhone 18", "identifier": "t.iPhone", "productFamily": "iPhone"}]},
+          {"name": "iOS 27.2", "identifier": "r.duo", "isAvailable": true, "supportedDeviceTypes": [{"name": "Duo", "identifier": "t.duo", "productFamily": "iPhone"}]},
           {"name": "iOS 26.0", "identifier": "r.old", "isAvailable": false, "supportedDeviceTypes": []},
           {"name": "watchOS 27.2", "identifier": "r.watch", "isAvailable": true, "supportedDeviceTypes": [{"name": "Watch", "identifier": "t.w"}]}]}
         """#.utf8)
     let r = try! Setup.runtimes(runtimes)
-    check(r.map(\.name) == ["iOS 27.2", "watchOS 27.2"] && r.map(\.deviceType) == ["t.iPhone", "t.w"], "runtimes")
+    check(r.map(\.identifier) == ["r.iOS-27-2", "r.duo", "r.watch"] && Setup.names(r) == ["iOS 27.2", "watchOS 27.2"], "runtimes, each name once")
     let devices = Data(#"""
-        {"devices": {"r.iOS-27-2": [{"udid": "A", "deviceTypeIdentifier": "t.iPad", "isAvailable": true}, {"udid": "B", "deviceTypeIdentifier": "t.iPhone", "isAvailable": true}]}}
+        {"devices": {"r.iOS-27-2": [{"name": "Gone", "udid": "X", "deviceTypeIdentifier": "t.iPad", "isAvailable": false},
+          {"name": "iPad mini", "udid": "A", "deviceTypeIdentifier": "t.mini", "isAvailable": true},
+          {"name": "iPad", "udid": "B", "deviceTypeIdentifier": "t.iPad", "isAvailable": true}], "r.duo": []}}
         """#.utf8)
-    check(try Setup.device(devices, for: r[0]) == "B" && Setup.device(devices, for: r[1]) == nil, "the device Xcode made")
+    let warm = try! r.flatMap { try Setup.warmUps($0, devices: devices) }
+    check(warm.map(\.runtimeID) == ["r.iOS-27-2", "r.iOS-27-2", "r.duo", "r.watch"], "one of each family of each runtime: \(warm)")
+    check(warm.map(\.name) == ["iPad mini", "iPhone 18", "Duo", "Watch"] && warm.map(\.udid) == ["A", nil, nil, nil], "one Xcode made, where it did")
+    check(Setup.warm.contains("trap '/usr/bin/xcrun simctl delete \"$id\"' EXIT"), "one made for it is deleted")
 
     func ok(_ tool: String, _ args: [String], _ content: String) -> Bool {
         let f = fresh("scripts") + "/f"
@@ -374,13 +388,13 @@ func testSetup() {
     }
     check(ok("/usr/bin/plutil", ["-lint", "-s"], Setup.launchAgent), "the LaunchAgent")
     check(ok("/usr/sbin/visudo", ["-cqf"], Setup.sudoers), "the finished image's sudoers")
-    check(!Setup.sudoers.contains("NOPASSWD: ALL") && Setup.sudoers.split(separator: "\n").count == 6, "nothing but prepare")
+    check(!Setup.sudoers.contains("NOPASSWD: ALL") && Setup.sudoers.split(separator: "\n").count == 3, "nothing but prepare")
 }
 
 func testEnvironment() {
     let s = CommandServer(paths: GuestPaths(root: "/g")) { _ in }, a = Account(name: "u", home: "/h", shell: "/bin/zsh")
     var r = Run(argv: ["x"], env: ["HOME": "/host", "TMPDIR": "/host/tmp", "A": "1", "HTTPS_PROXY": "http://127.0.0.1:9", "OARBANK_WORK": "/host"],
-                cwd: nil, work: true, proxy: true, out: false)
+                cwd: nil, proxy: true, out: false)
     var e = s.environment(r, out: "/g/out/1", account: a, tmp: "/t/")
     check(e["HOME"] == "/h" && e["USER"] == "u" && e["LOGNAME"] == "u" && e["TMPDIR"] == "/t/" && e["A"] == "1", "the guest's own session")
     check(e["OARBANK_WORK"] == "/g/work" && e["OARBANK_SCRATCH"] == "/g/scratch" && e["OARBANK_OUT"] == "/g/out/1", "the three directories")
@@ -390,6 +404,203 @@ func testEnvironment() {
     r.env = ["PATH": "/x"]
     e = s.environment(r, out: "", account: a, tmp: "")
     check(e["http_proxy"] == nil && e["PATH"] == "/x", "no proxy without one; the caller's PATH")
+}
+
+/// Both ends of a copy, in this process: what the host said and what each end failed with.
+func copy(_ from: String, _ to: WorkCopy, during: (() -> Void)? = nil) -> (said: [String], source: WorkSource?, error: String?) {
+    var s: [Int32] = [-1, -1]
+    socketpair(AF_UNIX, SOCK_STREAM, 0, &s)
+    let done = DispatchSemaphore(value: 0)
+    Thread.detachNewThread {
+        let c = Channel(s[1])
+        do {
+            _ = try c.receive()                                  // sync
+            try to.receive(c)
+        } catch { c.send(.fail, Data("\(error)".utf8)) }
+        close(s[1])
+        done.signal()
+    }
+    var said = [String](), source: WorkSource?, error: String?
+    during?()
+    do {
+        source = try WorkSource(from)
+        try source!.send(Channel(s[0])) { said.append($0) }
+    } catch let e { error = "\(e)" }
+    close(s[0])
+    done.wait()
+    return (said, source, error)
+}
+
+func command(_ argv: [String]) -> (status: Int32, out: String) {
+    let p = Process(), o = Pipe()
+    p.executableURL = URL(fileURLWithPath: argv[0])
+    p.arguments = Array(argv.dropFirst())
+    (p.standardOutput, p.standardError) = (o, o)
+    try! p.run()
+    let d = o.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return (p.terminationStatus, String(decoding: d, as: UTF8.self))
+}
+
+func testCopy() {
+    let host = fresh("copy/h"), guest = top + "/copy/g", to = WorkCopy(guest)
+    var st = stat(), gst = stat()
+    func link(_ p: String) -> String? { try? FileManager.default.destinationOfSymbolicLink(atPath: p) }
+    for d in ["a/b", "empty", "ro", ".grants", "guest-out", "broker", ".guest-3-ab", "a/broker"] {
+        try! FileManager.default.createDirectory(atPath: host + "/" + d, withIntermediateDirectories: true)
+        put(host + "/" + d + "/f", d)
+    }
+    unlink(host + "/empty/f")
+    var big = Data(count: 9 << 20)
+    big.withUnsafeMutableBytes { arc4random_buf($0.baseAddress!, $0.count) }
+    try! big.write(to: URL(fileURLWithPath: host + "/a/big"))
+    put(host + "/run", "#!/bin/sh")
+    chmod(host + "/run", 0o755)
+    put(host + "/none", "")
+    put(host + "/Icon\r", "a name with a line's end")
+    var t = [timespec(tv_sec: 1_600_000_000, tv_nsec: 123_456_789), timespec(tv_sec: 1_600_000_000, tv_nsec: 123_456_789)]
+    utimensat(AT_FDCWD, host + "/run", &t, 0)
+    utimensat(AT_FDCWD, host + "/a/b", &t, 0)
+    symlink("a/big", host + "/rel")
+    symlink("/etc/passwd", host + "/abs")
+    symlink("nowhere", host + "/dangling")
+    mkfifo(host + "/pipe", 0o644)
+    chmod(host + "/ro/f", 0o444)
+    chmod(host + "/ro", 0o555)
+    put(host + "/secret", "x")
+    chmod(host + "/secret", 0)
+
+    var r = copy(host, to)
+    check(r.error == nil && r.said == ["not copied to the guest: secret (Permission denied)"], "\(r.said) \(r.error ?? "")")
+    let there = Set((try! FileManager.default.subpathsOfDirectory(atPath: guest)))
+    check(there == ["a", "a/b", "a/b/f", "a/big", "a/broker", "a/broker/f", "empty", "ro", "ro/f", "run", "none", "Icon\r", "rel", "abs", "dangling"], "what is there: \(there)")
+    check((try? Data(contentsOf: URL(fileURLWithPath: guest + "/a/big"))) == big && text(guest + "/a/b/f") == "a/b", "contents")
+    check(link(guest + "/rel") == "a/big" && link(guest + "/abs") == "/etc/passwd" && link(guest + "/dangling") == "nowhere", "links as links")
+    for p in ["run", "a/b", "ro", "ro/f", "a/big", "none"] {
+        lstat(host + "/" + p, &st)
+        lstat(guest + "/" + p, &gst)
+        check(st.st_mode == gst.st_mode && st.st_mtimespec.tv_sec == gst.st_mtimespec.tv_sec && st.st_mtimespec.tv_nsec == gst.st_mtimespec.tv_nsec, "mode and time of \(p)")
+    }
+
+    // nothing changed: nothing is sent
+    chmod(host + "/secret", 0o600)
+    unlink(host + "/secret")
+    r = copy(host, to)
+    check(r.error == nil && r.source?.files == 0 && r.said.isEmpty, "nothing twice: \(r.source?.files ?? -1)")
+
+    // what a command did to the copy is undone, however it hid it
+    lstat(guest + "/a/b/f", &st)
+    put(guest + "/a/b/f", "A/B")                                 // the same size ...
+    var back = [st.st_atimespec, st.st_mtimespec]
+    utimensat(AT_FDCWD, guest + "/a/b/f", &back, 0)              // ... and time
+    unlink(guest + "/run")
+    removeTree(guest + "/a/broker")
+    symlink("/tmp", guest + "/a/broker")
+    unlink(guest + "/rel")
+    put(guest + "/rel", "x")
+    removeTree(guest + "/empty")
+    put(guest + "/empty", "a file")
+    put(guest + "/new", "x")
+    lchflags(guest + "/new", UInt32(UF_IMMUTABLE))
+    mkdir(guest + "/locked", 0o700)
+    put(guest + "/locked/x", "x")
+    chmod(guest + "/locked", 0)
+    // and the host's own changes: deleted, renamed, a file that became a directory, new contents under an old time
+    unlink(host + "/abs")
+    rename(host + "/a/big", host + "/a/bigger")
+    unlink(host + "/none")
+    mkdir(host + "/none", 0o755)
+    put(host + "/none/x", "x")
+    put(host + "/run", "#!/bin/zs")
+    utimensat(AT_FDCWD, host + "/run", &t, 0)
+    r = copy(host, to)
+    check(r.error == nil && r.source?.files == 5, "only what differs: \(r.source?.files ?? -1) \(r.error ?? "")")
+    let diff = command(["/usr/bin/diff", "-r", "-x", "pipe", "-x", ".grants", "-x", "guest-out", "-x", ".guest-3-ab", host + "/a", guest + "/a"])
+    check(diff.status == 0, "the host's state again: \(diff.out)")
+    check(text(guest + "/run") == "#!/bin/zs" && text(guest + "/none/x") == "x" && link(guest + "/rel") == "a/big", "files, directories and links")
+    for gone in ["new", "locked", "abs", "a/big"] { check(lstat(guest + "/" + gone, &st) != 0, "\(gone) is gone") }
+    check(text("/tmp/f") == nil && lstat(guest + "/a/broker", &st) == 0 && st.st_mode & S_IFMT == S_IFDIR, "a planted link is replaced, not written through")
+    r = copy(host, WorkCopy(guest))
+    check(r.error == nil && r.source?.files == 7, "an agent that restarted asks for every file: \(r.source?.files ?? -1)")
+
+    // a file that is written all the while
+    let stop = DispatchSemaphore(value: 0), stopped = DispatchSemaphore(value: 0)
+    r = copy(host, to) {
+        Thread.detachNewThread {
+            let fd = open(host + "/log", O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+            var n = 0
+            while stop.wait(timeout: .now()) != .success {
+                writeAll(fd, Data(repeating: 97, count: 100_000))
+                n += 1
+                if n % 7 == 0 { ftruncate(fd, 10) }
+            }
+            close(fd)
+            stopped.signal()
+        }
+        usleep(50_000)
+    }
+    stop.signal()
+    stopped.wait()
+    check(r.error == nil && text(guest + "/a/b/f") == "a/b" && text(guest + "/none/x") == "x", "a changing file harms nothing beside it: \(r.error ?? "")")
+    r = copy(host, to)
+    check(r.error == nil && FileManager.default.contentsEqual(atPath: host + "/log", andPath: guest + "/log"), "and is right once it rests")
+
+    // the guest refuses what would lead out, from a host that is wrong
+    func offer(_ paths: [(String, WorkEntry.Kind)]) -> String? {
+        var s: [Int32] = [-1, -1]
+        socketpair(AF_UNIX, SOCK_STREAM, 0, &s)
+        defer { s.forEach { close($0) } }
+        lstat(host, &st)
+        let list = paths.map { p -> WorkEntry in
+            var e = WorkEntry("x", st)!
+            (e.path, e.type, e.target) = (p.0, p.1, p.1 == .link ? "/tmp" : nil)
+            return e
+        }
+        let c = Channel(s[0])
+        try! c.must(.list, json: list)
+        try! c.must(.listEnd)
+        shutdown(s[0], SHUT_WR)
+        return throwsError { try WorkCopy(fresh("copy/refuse")).receive(Channel(s[1])) }
+    }
+    for bad in ["/etc/x", "../x", "a/../../x", "", "a//b", ".", "x\u{0}y"] { check(offer([(bad, .file)])?.contains("outside the work directory") == true, "refused: \(bad)") }
+    check(offer([("l", .link), ("l/x", .file)])?.contains("outside") == true, "through a link")
+    check(offer([("nowhere/x", .file)])?.contains("outside") == true, "in a directory it did not name")
+    chmod(host + "/ro", 0o755)
+    chmod(guest + "/ro", 0o755)
+}
+
+func testSignature() {
+    // an app as Xcode leaves it: a framework with its relative links, a script signed in its attributes, sealed resources
+    let host = fresh("signed/h"), app = host + "/T.app/Contents", fw = app + "/Frameworks/F.framework"
+    for d in [app + "/MacOS", app + "/Resources/en.lproj", app + "/Helpers", fw + "/Versions/A/Resources"] {
+        try! FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true)
+    }
+    func info(_ exe: String, _ kind: String) -> String {
+        """
+        <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict><key>CFBundleExecutable</key><string>\(exe)</string><key>CFBundleIdentifier</key><string>test.\(exe)</string>
+        <key>CFBundlePackageType</key><string>\(kind)</string></dict></plist>
+        """
+    }
+    try! FileManager.default.copyItem(atPath: me, toPath: app + "/MacOS/T")
+    try! FileManager.default.copyItem(atPath: me, toPath: fw + "/Versions/A/F")
+    put(app + "/Info.plist", info("T", "APPL"))
+    put(fw + "/Versions/A/Resources/Info.plist", info("F", "FMWK"))
+    put(app + "/Resources/en.lproj/x.strings", "x")
+    put(app + "/Helpers/tool", "#!/bin/sh\n")
+    chmod(app + "/Helpers/tool", 0o755)
+    for (to, at) in [("A", "/Versions/Current"), ("Versions/Current/F", "/F"), ("Versions/Current/Resources", "/Resources")] { symlink(to, fw + at) }
+    for p in [app + "/Helpers/tool", fw, host + "/T.app"] {
+        let r = command(["/usr/bin/codesign", "--force", "--sign", "-", p])
+        check(r.status == 0, "sign: \(r.out)")
+    }
+    func verify(_ p: String) -> (status: Int32, out: String) { command(["/usr/bin/codesign", "--verify", "--deep", "--strict", p]) }
+    check(verify(host + "/T.app").status == 0, "signed: \(verify(host + "/T.app").out)")
+    check(listxattr(app + "/Helpers/tool", nil, 0, 0) > 0, "a script's signature is in its attributes")
+    let guest = top + "/signed/g", r = copy(host, WorkCopy(guest))
+    check(r.error == nil && verify(guest + "/T.app").status == 0, "the copy's signature holds: \(verify(guest + "/T.app").out)")
+    put(guest + "/T.app/Contents/Resources/en.lproj/x.strings", "y")
+    check(verify(guest + "/T.app").status != 0, "and would not, had it changed")
 }
 
 func testExec() {
@@ -422,8 +633,12 @@ func testExec() {
     x = s.sh("pwd -P; cat \"$OARBANK_WORK/data\"; echo kept > f")
     check(x.out == "\(s.root)/scratch\nfrom the host", "it starts in the scratch directory: \(x)")
     check(s.sh("cat \"$OARBANK_SCRATCH/f\"").out == "kept\n", "which lasts from command to command")
-    check(s.sh("pwd -P", ["--cwd", "sub"]).out == s.work + "/sub\n" && s.sh("pwd -P", ["--cwd", "."]).out == s.work + "\n", "or in the work directory")
+    check(s.sh("pwd -P", ["--cwd", "sub"]).out == s.root + "/work/sub\n" && s.sh("pwd -P", ["--cwd", "."]).out == s.root + "/work\n", "or in the work directory's copy")
     check(s.sh("true", ["--cwd", "nowhere"]).status == 126, "a directory that is not there")
+    x = s.sh("echo mine > \"$OARBANK_WORK/data\" && rm -r \"$OARBANK_WORK/sub\" && echo ok")
+    check(x.out == "ok\n" && text(s.work + "/data") == "from the host" && access(s.work + "/sub", F_OK) == 0, "a command writes in its copy only")
+    put(s.work + "/later", "built since")
+    check(s.sh("cat data later; ls -d sub", ["--cwd", "."]).out == "from the hostbuilt sincesub\n", "the next one finds the host's state")
     put(s.work + "/env.json", #"{"GREETING": "hi there"}"#)
     check(s.sh("echo \"$GREETING\"; echo \"${GUEST_ROOT-none}\"", ["--env-file", s.work + "/env.json"]).out == "hi there\nnone\n", "its environment, nothing of ours")
 
@@ -476,6 +691,11 @@ func testFailedStart() {
     check(both.allSatisfy { $0.0 == 125 && $0.2.contains("no guest today") }, "everyone who waits is told why: \(both)")
     s.env["GUEST_FAILS"] = nil
     check(s.run(["true"]).status == 0, "the next command tries again")
+    let old = Session("old")
+    defer { old.end() }
+    old.env["GUEST_OLD"] = "1"
+    let was = old.run(["true"])
+    check(was.status == 125 && was.err.contains("rebuild the image") && was.err.contains("protocol 1"), "an image from before: \(was)")
     let peer = Session("ends")
     defer { peer.end() }
     check(peer.run(["true"]).status == 0, "a guest")
@@ -494,7 +714,7 @@ enum Tests {
         if args.first == "owner" { playOwner(Array(args.dropFirst())) }
         if args.first == "exec" { playExec(Array(args.dropFirst())) }
         for (name, t) in [("frames", testFrames), ("dead network", testDeadNetwork), ("arguments", testArguments), ("out files", testOutFiles),
-                          ("setup", testSetup), ("environment", testEnvironment), ("exec", testExec), ("failed starts", testFailedStart)] {
+                          ("setup", testSetup), ("work directory", testCopy), ("signatures", testSignature), ("environment", testEnvironment), ("exec", testExec), ("failed starts", testFailedStart)] {
             let before = failures
             t()
             print("\(failures == before ? "ok  " : "FAIL") \(name)")

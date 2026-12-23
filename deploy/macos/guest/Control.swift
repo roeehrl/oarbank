@@ -46,6 +46,13 @@ struct GuestHome {
     }
 }
 
+/// Room for whole pieces in a local socket: the system's 8 KB would cut a work directory's gigabytes small.
+func roomy(_ fd: Int32) {
+    var size: Int32 = 1 << 20
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, 4)
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, 4)
+}
+
 private func unixSocket(_ path: String, _ call: (Int32, UnsafePointer<sockaddr>, socklen_t) -> Int32) throws -> Int32? {
     var a = sockaddr_un()
     let bytes = Array(path.utf8)
@@ -56,6 +63,7 @@ private func unixSocket(_ path: String, _ call: (Int32, UnsafePointer<sockaddr>,
     withUnsafeMutableBytes(of: &a.sun_path) { $0.copyBytes(from: bytes) }
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
     _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+    roomy(fd)
     let r = withUnsafePointer(to: &a) {
         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { call(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
     }
@@ -106,6 +114,7 @@ final class Owner {
                 let c = accept(self.listener, nil, nil)
                 if c < 0 { usleep(10_000); continue }
                 _ = fcntl(c, F_SETFD, FD_CLOEXEC)
+                roomy(c)
                 Thread.detachNewThread {
                     self.handle(c)
                     close(c)
@@ -222,8 +231,10 @@ func runExec(_ e: ExecOptions, connect: () throws -> Int32) -> Int32 {
         let files = try e.out.map { try OutFiles($0) }
         let fd = try connect()
         defer { close(fd) }
-        let run = Run(argv: e.argv, env: env, cwd: e.cwd, work: true, proxy: e.guest.network == .allowlist, out: files != nil)
-        let end = try GuestClient(fd).run(run, stdin: 0, timeout: e.timeout, files: files) { isError, data in
+        let run = Run(argv: e.argv, env: env, cwd: e.cwd, proxy: e.guest.network == .allowlist, out: files != nil)
+        let client = try GuestClient(fd)
+        try client.sync(WorkSource(e.guest.work)) { FileHandle.standardError.write(Data("oarbank-macos-guest: \($0)\n".utf8)) }
+        let end = try client.run(run, stdin: 0, timeout: e.timeout, files: files) { isError, data in
             guard writeAll(isError ? 2 : 1, data) else { throw WireError("the output's reader is gone") }
         }
         if let report = e.report, let files = files {

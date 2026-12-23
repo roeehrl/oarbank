@@ -4,8 +4,8 @@
 // build installs it; one image keeps the agent it was built with.
 //
 //   oarbank-guest-agent                               serve (the LaunchAgent)
-//   oarbank-guest-agent prepare NETWORK yes|no        root's part, once per guest: mount the work directory (yes) and
-//                                                     set the network up. The one thing the user's sudo allows.
+//   oarbank-guest-agent prepare NETWORK               root's part, once per guest: set the network up. The one thing
+//                                                     the user's sudo allows.
 import Darwin
 import Foundation
 
@@ -74,8 +74,8 @@ enum Agent {
     static func main() {
         signal(SIGPIPE, SIG_IGN)
         let args = CommandLine.arguments
-        if args.count == 4, args[1] == "prepare", let n = Network(rawValue: args[2]), ["yes", "no"].contains(args[3]) {
-            do { try Root.prepare(n, work: args[3] == "yes") } catch {
+        if args.count == 3, args[1] == "prepare", let n = Network(rawValue: args[2]) {
+            do { try Root.prepare(n) } catch {
                 FileHandle.standardError.write(Data("\(error)\n".utf8))
                 exit(1)
             }
@@ -91,7 +91,7 @@ enum Agent {
             exit(1)
         }
         let server = CommandServer { p in
-            let r = tool(["/usr/bin/sudo", "-n", CommandLine.arguments[0], "prepare", p.network.rawValue, p.work ? "yes" : "no"])
+            let r = tool(["/usr/bin/sudo", "-n", CommandLine.arguments[0], "prepare", p.network.rawValue])
             guard r.status == 0 else {
                 throw WireError("the guest's set-up: \(r.output.trimmingCharacters(in: .whitespacesAndNewlines))")
             }
@@ -125,9 +125,8 @@ func tool(_ argv: [String]) -> (status: Int32, output: String) {
 
 /// What needs root in the guest. Fixed commands only: the user's sudo may start nothing else.
 enum Root {
-    static func prepare(_ network: Network, work: Bool) throws {
+    static func prepare(_ network: Network) throws {
         guard geteuid() == 0 else { throw WireError("prepare is root's") }
-        if work { try mountWork(GuestPaths().work) }
         switch network {
         case .none: break
         case .allowlist: try deadNetwork()
@@ -141,16 +140,6 @@ enum Root {
         if r.status != 0 || r.output.contains("** Error") || r.output.contains("is not a recognized") {
             throw WireError("\(argv.joined(separator: " ")): \(r.output.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
-    }
-
-    /// The work directory at a path of its own: the automatic mount point of macOS has spaces in it.
-    static func mountWork(_ dir: String) throws {
-        var fs = statfs()
-        let mounted = { statfs(dir, &fs) == 0 && withUnsafeBytes(of: fs.f_mntonname) {
-            String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }.hasSuffix(dir) }
-        if mounted() { return }
-        try must(["/sbin/mount_virtiofs", "-r", Wire.workTag, dir])
-        guard mounted() else { throw WireError("\(dir) is not mounted") }
     }
 
     /// The network device that leads nowhere (DeadNetwork.swift): a fixed address and a router that answers its lookup

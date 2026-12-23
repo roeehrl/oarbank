@@ -8,6 +8,12 @@ struct Outcome {
     var timedOut = false
 }
 
+/// The agent in the image is another protocol's: no waiting changes that.
+struct OldImage: Error, CustomStringConvertible {
+    let why: String
+    var description: String { "rebuild the image (sudo oarbank-node macos-guest build <name>): \(why)" }
+}
+
 final class GuestClient {
     private let channel: Channel
     private let lock = NSCondition()
@@ -21,8 +27,11 @@ final class GuestClient {
     /// `fd` is connected to a guest's agent; the greeting is made here.
     init(_ fd: Int32) throws {
         channel = Channel(fd)
-        _ = try channel.ask(.hello, Hello(version: Wire.version))
+        do { _ = try channel.ask(.hello, Hello(version: Wire.version)) } catch let e as Refusal { throw OldImage(why: e.description) }
     }
+
+    /// Bring the guest's copy of the work directory up to date, before `run` on the same connection.
+    func sync(_ work: WorkSource, say: (String) -> Void) throws { try work.send(channel, say: say) }
 
     func prepare(_ p: Prepare) throws { _ = try channel.ask(.prepare, p) }
 

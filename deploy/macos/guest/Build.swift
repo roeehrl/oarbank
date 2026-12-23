@@ -228,7 +228,7 @@ final class Build {
     /// The build's machine: on the Mac's NAT network, for the first login and what Xcode downloads.
     private func start(_ files: MachineFiles, _ options: VZMacOSVirtualMachineStartOptions?) throws -> Machine {
         let cpus = max(4, ProcessInfo.processInfo.activeProcessorCount / 2)
-        let m = try Machine(files, memoryGB: 8, cpus: cpus, network: .nat(VZMACAddress(string: DeadNetwork.hardware)!), work: nil)
+        let m = try Machine(files, memoryGB: 8, cpus: cpus, network: .nat(VZMACAddress(string: DeadNetwork.hardware)!), throwaway: false)
         machine = m
         if let o = options { try m.start(o) }
         return m
@@ -278,7 +278,7 @@ final class Build {
         let c = try machine!.connect()
         defer { c.close() }
         var out = Data(), tail = Data()
-        let run = Run(argv: ["/bin/sh", "-c", script, "sh"] + args, env: [:], cwd: nil, work: false, proxy: false, out: false)
+        let run = Run(argv: ["/bin/sh", "-c", script, "sh"] + args, env: [:], cwd: nil, proxy: false, out: false)
         let end = try GuestClient(c.fd).run(run, stdin: stdin, timeout: limit) { isError, d in
             if !isError && out.count < 16 << 20 { out.append(d) }
             tail = (tail + d).suffix(4000)
@@ -327,12 +327,12 @@ final class Build {
         for p in o.platforms where !found.contains(where: { $0.name.hasPrefix(p.xcode) }) {
             throw WireError("no usable \(p.xcode) simulator after its download")
         }
-        for r in found {
-            say("starting \(r.deviceName) with \(r.name) once")
-            let device = try Setup.device(Data(guest("exec /usr/bin/xcrun simctl list devices -j", 300, quiet: true).utf8), for: r)
-            try guest(Setup.warm, 3600, [r.identifier, r.deviceType, r.deviceName, device ?? ""], quiet: true)
+        let devices = try Data(guest("exec /usr/bin/xcrun simctl list devices -j", 300, quiet: true).utf8)
+        for d in try found.flatMap({ try Setup.warmUps($0, devices: devices) }) {
+            say("starting \(d.name) with \(d.runtime) once")
+            try guest(Setup.warm, 3600, [d.runtimeID, d.type, d.name, d.udid ?? ""], quiet: true)
         }
-        return found.map(\.name)
+        return Setup.names(found)
     }
 
     // ---------------------------------------------------------------- the end
@@ -348,17 +348,17 @@ final class Build {
                 throw WireError("clone: \(String(cString: strerror(errno)))")
             }
         }
-        let m = try Machine(clone, memoryGB: 8, cpus: 4, network: .none, work: nil)
+        let m = try Machine(clone, memoryGB: 8, cpus: 4, network: .none, throwaway: true)
         machine = m
         try m.start()
         try m.waitForAgent(240)
         let c = try m.connect()
         defer { c.close() }
-        try GuestClient(c.fd).prepare(Prepare(network: .none, work: false))
+        try GuestClient(c.fd).prepare(Prepare(network: .none))
         try guest(Setup.check, 120)
         if !runtimes.isEmpty {
-            let found = try Setup.runtimes(Data(guest("exec /usr/bin/xcrun simctl list runtimes -j", 300, quiet: true).utf8)).map(\.name)
-            guard Set(found) == Set(runtimes) else {
+            let found = try Setup.names(Setup.runtimes(Data(guest("exec /usr/bin/xcrun simctl list runtimes -j", 300, quiet: true).utf8)))
+            guard found == runtimes else {
                 throw WireError("a clone has the simulators \(found), not \(runtimes)")
             }
         }

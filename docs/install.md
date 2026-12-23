@@ -426,10 +426,12 @@ oarbank-node macos-guest list
 sudo oarbank-node macos-guest remove xcode                 # refused while a guest runs from it
 ```
 
-The images are in `/Library/Oarbank/guests`. The build runs as a system job for as long as its command does: Ctrl-C, or
-a closed terminal, ends it and deletes what it had made. After an update of Xcode, build the image again under the same
-name: the new one takes the old one's place once it is complete. Removing the node keeps the images;
-`oarbank-uninstall --purge` deletes them.
+The images are in `/Library/Oarbank/guests`. The build runs as a system job for as long as its command does: Ctrl-C,
+or a closed terminal, ends it and deletes what it had made. After an update of Xcode, build the image again under the
+same name: the new one takes the old one's place once it is complete. An update of Oarbank may ask for the same: a
+command then fails with "rebuild the image". A guest gets a copy of the job's work directory on its own disk, which
+counts towards the pool's `--home-max-gb`. Removing the node keeps the images; `oarbank-uninstall --purge` deletes
+them.
 
 `oarbank host-session list`, `oarbank node show <node>` and the node page show each node's images; a job waits with
 `MACOS_GUEST_IMAGE_MISSING` where one is missing. A Mac runs at most two guests at a time.

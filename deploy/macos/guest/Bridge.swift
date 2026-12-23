@@ -70,13 +70,20 @@ func networkService(_ order: String, present: Set<String>) -> String? {
     return nil
 }
 
-/// Remove a directory a command may have made hard to remove (directories without write permission).
+/// Remove a directory a command may have made hard to remove (directories without write permission, locked files).
 func removeTree(_ top: String) {
     if (try? FileManager.default.removeItem(atPath: top)) != nil { return }
+    var own = stat()
+    if lstat(top, &own) == 0 {
+        if own.st_flags != 0 { lchflags(top, 0) }
+        if own.st_mode & S_IFMT == S_IFDIR { chmod(top, 0o700) }
+    }
     if let walk = FileManager.default.enumerator(atPath: top) {
         while let p = walk.nextObject() as? String {
             var st = stat()
-            if lstat(top + "/" + p, &st) == 0 && st.st_mode & S_IFMT == S_IFDIR { chmod(top + "/" + p, 0o700) }
+            guard lstat(top + "/" + p, &st) == 0 else { continue }
+            if st.st_flags != 0 { lchflags(top + "/" + p, 0) }
+            if st.st_mode & S_IFMT == S_IFDIR { chmod(top + "/" + p, 0o700) }
         }
     }
     try? FileManager.default.removeItem(atPath: top)
