@@ -294,7 +294,7 @@ def host_sessions_card(r, n: dict, nv: dict, manifest_for) -> dict:
         doc = hostsessions.node_doc(r, n)
     except Exception:                            # noqa: BLE001 (a module's grants that cannot be read: show the report)
         doc = {"report": hostsessions.facts(n), "summary": hostsessions.describe_node(n), "assignments": [],
-               "enabled": hostsessions.enabled(n)}
+               "enabled": hostsessions.enabled(n), "guests": hostsessions.guest_rows(n)}
     assigned = {x["module"] for x in doc["assignments"]}
     choices = []
     enabled = {x["name"] for x in r.q("SELECT name FROM module_channels WHERE current IS NOT NULL")}
@@ -304,13 +304,17 @@ def host_sessions_card(r, n: dict, nv: dict, manifest_for) -> dict:
             choices.append({"module": m, **req})
     # slots held now: the live attempts that reserve each pool here
     in_use: dict = {}
+    guests_live = 0
     for a in r.q("SELECT j.resources_json FROM attempts a JOIN jobs j ON j.job_id=a.job_id WHERE a.node_id=? AND a.state='live'",
                  (n["node_id"],)):
         for p, k in ((jl(a["resources_json"], {}) or {}).get("pools") or {}).items():
             pool = hostsessions.pool_of(p)
             if pool:
                 in_use[pool] = in_use.get(pool, 0) + int(k)
+            elif p == hostsessions.GUEST_POOL:
+                guests_live += int(k)
     return {**doc, "choices": choices, "in_use": in_use, "pool_rows": pool_rows(doc, in_use),
+            "guests_live": guests_live, "guests_max": hostsessions.MAX_GUESTS_LIVE,
             "pools_managed": isinstance(doc.get("pools"), list)}
 
 

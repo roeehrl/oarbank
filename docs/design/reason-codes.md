@@ -28,6 +28,7 @@ Generated from `oarbank.contracts.reason_codes`. Module codes use `<module-short
 | `HOST_SESSION_NETWORK_UNENFORCED` | This node cannot enforce the host-session network {network} for pool {pool} (its packet filter did not prove it): the job runs only where it can | P1 | – | – | – |
 | `HOST_SESSION_OPEN_NETWORK_OFF` | Open network is off on this node (the owner's kill switch or the open_network setting): its open host sessions run elsewhere | P1 | – | `network.resume_open`, `settings.apply` | – |
 | `HOST_SESSION_BUSY` | Every slot of host-session pool {pool} is in use ({free} free): the job waits | P1 | – | – | – |
+| `MACOS_GUEST_IMAGE_MISSING` | Module {module} runs commands in macOS guests, and an image it names is missing: {images}; an administrator builds it on the Mac (sudo oarbank-node macos-guest build <name>) | P1 | – | – | – |
 | `INSUFFICIENT_CPU` | Needs {need} cores, {free} allocatable | P1 | – | – | – |
 | `INSUFFICIENT_MEM` | Needs {need} GB, {free} GB allocatable | P1 | – | – | – |
 | `USER_CAP_BINDING` | Owner cap {cap} is binding | P1 | – | `settings.apply` | – |

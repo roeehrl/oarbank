@@ -479,12 +479,13 @@ def test_the_uninstaller_removes_the_app_the_policy_job_and_oarbank_node():
     assert "POOLS=dev.codonic.oarbank.agent.pools" in text
     assert '/bin/launchctl bootout "system/$POOLS"' in text and '/bin/rm -f "/Library/LaunchDaemons/$POOLS.plist"' in text
     assert text.index('bootout "system/$POOLS"') < text.index("oarbank-launcher\" remove")
-    assert text.index("remove-rights") < text.index("/bin/rm -rf /Library/Oarbank")
+    assert text.index("remove-rights") < text.index("/usr/bin/find /Library/Oarbank")
     # the policy job goes before the node's removal, so no profile joins it again on the way out
     assert text.index("bootout") < text.index("oarbank-launcher\" remove")
     assert '[ "$(/usr/bin/readlink /usr/local/bin/oarbank-node 2>/dev/null)" = "$BIN/oarbank-launcher" ] && /bin/rm -f /usr/local/bin/oarbank-node' in text
     assert '/bin/rm -rf "/Library/Application Support/Oarbank/status"' in text
-    assert "/bin/rm -rf /Library/Oarbank" in text and "pkgutil --forget dev.codonic.oarbank.agent" in text
+    assert "/usr/bin/find /Library/Oarbank -mindepth 1 -maxdepth 1 ! -name Coordinator -exec /bin/rm -rf {} +" in text
+    assert "pkgutil --forget dev.codonic.oarbank.agent" in text
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -918,6 +919,56 @@ def test_the_package_builds_the_helper_for_the_app_it_signed():
     assert 'codesign --verify --strict -R="$requirement" "$APP"' in text
 
 
+def test_the_package_has_the_guest_program_on_apple_silicon_only():
+    text = PACKAGE.read_text(encoding="utf-8")
+    build = text.index('"$REPO/scripts/build-macos-guest.sh" build "$PAYLOAD"')
+    assert text.rindex('if [[ "$ARCH" == arm64 ]]; then', 0, build) < build < text.index('"$REPO/scripts/check-package.py" --build-path')
+    # checked with the other binaries, signed with the hardened runtime under its identifier, ad hoc too
+    assert '"$APP/Contents/MacOS/Oarbank Node" ${GUEST[@]+"${GUEST[@]}"}' in text
+    assert 'SIGN=(--identifier "dev.codonic.$b")' in text and 'codesign --force --options runtime "${SIGN[@]}" --sign - "$program"' in text
+    assert 'codesign --force --options runtime --timestamp "${SIGN[@]}" --sign "$ID" "$program"' in text
+    with open(MACOS / "guest" / "virtualization.entitlements", "rb") as f:
+        assert plistlib.load(f) == {"com.apple.security.virtualization": True}
+    ci = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "run: scripts/build-macos-guest.sh test" in ci
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a macOS shell script")
+def test_the_uninstaller_keeps_the_images_of_guests_unless_it_purges(tmp_path):
+    text = UNINSTALL.read_text(encoding="utf-8")
+    start, end = text.index("    guests=/Library/Oarbank/guests\n"), text.index("    /usr/sbin/pkgutil --forget")
+    assert "rm -rf /Library/Oarbank" not in text
+    assert '/bin/launchctl bootout "system/$BUILD"' in text[:start]
+    launcher = REPO / "rust/crates/oarbank-launcher/src"
+    label = re.search(r'LABEL: &str = "(.+)";', (launcher / "guest_job.rs").read_text(encoding="utf-8"))[1]
+    assert f"BUILD={label}\n" in text
+    assert 'GUEST_IMAGES: &str = "/Library/Oarbank/guests";' in (launcher / "host_session/os.rs").read_text(encoding="utf-8")
+    top = tmp_path / "Oarbank"
+
+    def run(*args: str, images: bool = True) -> tuple[list[str], str]:
+        for d in ("bin/runtime", "share", *(["guests/xcode"] if images else [])):
+            (top / d).mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(["sh", "-eu", "-c", text[start:end].replace("/Library/Oarbank", str(top)), "sh", *args], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        return sorted(p.name for p in top.iterdir()) if top.exists() else [], r.stdout
+
+    kept, said = run()
+    assert kept == ["guests"] and (top / "guests/xcode").is_dir() and "stay in" in said
+    assert run("--purge", "--dry-run")[0] == ["guests"]
+    assert run("--purge") == ([], "")
+    assert run(images=False) == ([], "")
+    (top / "Coordinator/current").mkdir(parents=True)                             # this Mac runs the coordinator too
+    assert run()[0] == ["Coordinator", "guests"] and run("--purge")[0] == ["Coordinator"]
+
+
+def test_an_upgrade_leaves_the_images_of_guests_alone():
+    # Installer removes only what the previous package's bill of materials lists; nothing of ours may do more
+    for f in (POSTINSTALL, PACKAGE, REPO / "rust/crates/oarbank-launcher/src/update.rs"):
+        assert "Oarbank/guests" not in f.read_text(encoding="utf-8"), f
+    assert not re.search(r"rm\b.*Oarbank", POSTINSTALL.read_text(encoding="utf-8"))
+    assert "/Library/Oarbank" not in (REPO / "rust/crates/oarbank-launcher/src/update.rs").read_text(encoding="utf-8")
+
+
 @pytest.mark.skipif(not os.environ.get("OARBANK_NODE_PKG"),
                     reason="set OARBANK_NODE_PKG to a pkg scripts/package-macos.sh built to inspect it")
 def test_a_built_node_package_holds_the_app_the_join_window_and_the_policy_job(tmp_path):
@@ -933,6 +984,7 @@ def test_a_built_node_package_holds_the_app_the_join_window_and_the_policy_job(t
               "./Library/LaunchDaemons/dev.codonic.oarbank.agent.helper.plist", "./Library/Oarbank/bin/oarbank-node-helper"):
         assert f in files, f
     assert not any("/Library/Oarbank/etc" in f or "/._" in f for f in files)
+    assert not any(f.startswith("./Library/Oarbank/guests") for f in files)       # the administrator's, not the package's
     subprocess.run(["pkgutil", "--expand-full", str(pkg), str(tmp_path / "x")], check=True)
     comp = next((tmp_path / "x").glob("*.pkg"))
     bom = subprocess.run(["lsbom", str(comp / "Bom")], capture_output=True, text=True, check=True).stdout
@@ -953,6 +1005,14 @@ def test_a_built_node_package_holds_the_app_the_join_window_and_the_policy_job(t
     requirement = subprocess.run([str(helper), "requirement"], capture_output=True, text=True, check=True).stdout.strip()
     assert 'identifier "dev.codonic.oarbank.node"' in requirement
     assert subprocess.run(["codesign", "--verify", "--strict", f"-R={requirement}", str(app)]).returncode == 0
+    # the guest program on Apple silicon only, with its entitlement
+    guest = comp / "Payload/Library/Oarbank/bin/oarbank-macos-guest"
+    arm = "arm64" in subprocess.run(["lipo", "-archs", str(helper)], capture_output=True, text=True, check=True).stdout
+    assert guest.exists() == arm and guest.with_name("oarbank-guest-agent").exists() == arm
+    if arm:
+        info = subprocess.run(["codesign", "-dv", "--entitlements", "-", "--xml", str(guest)], capture_output=True, text=True)
+        assert "Identifier=dev.codonic.oarbank-macos-guest" in info.stderr and "runtime" in info.stderr
+        assert plistlib.loads(info.stdout.encode()) == {"com.apple.security.virtualization": True}
     # the runtime's interpreter carries exactly the library-validation entitlement and, signed as shipped, loads a
     # native wheel from PyPI that the build did not sign (needs PyPI)
     runtime = comp / "Payload/Library/Oarbank/bin/runtime"

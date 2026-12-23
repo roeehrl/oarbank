@@ -1,13 +1,14 @@
 {# The node page's Host sessions card (docs/design/host-sessions.md): the node's root helper, its account pools with
    their slots and the network modes its packet filter proved, the owner's assignments (hostsessions.assign /
    hostsessions.unassign) and whether the node applied each. Pools are declared here (hostsessions.pool_set, pool_remove, pool_adopt,
-   release_quarantine; docs/design/host-session-pools.md) or made on the node by an administrator. `host_sessions` is console/views.py host_sessions_card. #}
+   release_quarantine; docs/design/host-session-pools.md) or made on the node by an administrator. The macOS guest images
+   an administrator built on the node are listed too (docs/design/macos-guests.md). `host_sessions` is console/views.py host_sessions_card. #}
 {% import "_macros.html" as m with context %}
 {% set H = host_sessions %}
 {% set R = H.report or {} %}
 {% set back = "/nodes/" ~ n.node_id ~ "#host-sessions" %}
 {% set can_pools = 'hostsessions.pool_set' in OPS %}
-{% if R.pools or H.assignments or H.choices or H.pool_rows or (can_pools and R.supported) %}
+{% if R.pools or H.guests or H.assignments or H.choices or H.pool_rows or (can_pools and R.supported) %}
 <h2 id="host-sessions">Host sessions <span class="small mut">(commands outside the sandbox, as a pooled local account: the highest trust)</span></h2>
 <div class="card wide">
   <div class="row small">
@@ -59,6 +60,15 @@
     <label>home size limit, GB <input name="p.home_max_gb" type="number" min="1" step="any" class="mono" placeholder="the Mac's default"></label>
     <span class="mut">Up to 4 pools of 8 slots on a Mac. Applying needs the owner's signature on the node's statement.</span>
   {% endcall %}</details>{% endif %}
+  {% if H.guests %}<h3 id="macos-guests">macOS guest images</h3>
+  <p class="small mut">Built on this Mac (<span class="mono">sudo oarbank-node macos-guest build &lt;name&gt;</span>). A module approved for an image may run
+    commands in a fresh virtual machine cloned from it, deleted with its job. {{ H.guests_live }} of {{ H.guests_max }} guests reserved now.</p>
+  <table class="small"><caption class="sr-only">macOS guest images on this node</caption>
+  <tr><th>image</th><th>macOS</th><th>Xcode</th><th>simulators</th><th>build</th><th class="num">size</th></tr>
+  {% for g in H.guests %}<tr id="guest-{{ g.name }}"><td class="mono">{{ g.name }}</td><td>{{ g.macos or 'not reported' }}</td><td>{{ g.xcode or 'none' }}</td>
+    <td>{{ g.runtimes | join(', ') or 'none' }}</td><td class="mono">{{ g.build or '–' }}</td>
+    <td class="num">{% if g.bytes is not none %}{{ '%.0f' | format(g.bytes / 1e9) }} GB{% else %}–{% endif %}</td></tr>{% endfor %}
+  </table>{% endif %}
   <table class="small"><caption class="sr-only">Modules assigned host sessions on this node</caption>
   <tr><th>module</th><th>pool</th><th>state</th><th class="actions"><span class="sr-only">actions</span></th></tr>
   {% for x in H.assignments %}<tr><td class="mono">{{ x.module }}</td><td class="mono">{{ x.pool }}</td>
@@ -67,7 +77,7 @@
   {% endfor %}
   </table>
   {% if H.choices %}{% call m.op_form("hostsessions.assign", n.node_id, "Assign…", cls="pri", return_to=back) %}
-    <label>module <select name="p.module" aria-label="module to assign host sessions">{% for c in H.choices %}<option value="{{ c.module }}">{{ c.module }} (pool {{ c.pool }}, network {{ c.network }})</option>{% endfor %}</select></label>
+    <label>module <select name="p.module" aria-label="module to assign host sessions">{% for c in H.choices %}<option value="{{ c.module }}">{{ c.module }} (pool {{ c.pool }}, network {{ c.network }}{% if c.guests %}, {{ 'only ' if c.guest_only }}macOS guests {{ c.guests | join(', ') }}{% endif %})</option>{% endfor %}</select></label>
   {% endcall %}{% endif %}
 </div>
 {% endif %}

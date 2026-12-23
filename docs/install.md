@@ -41,7 +41,7 @@ x86_64 package builds on Apple silicon with the `x86_64-apple-darwin` Rust targe
 ## 1. The coordinator
 
 Download the native coordinator installer for your computer from the
-[2.13.13 release](https://github.com/roeehrl/oarbank/releases/tag/v2.13.13) and verify it against its `SHA256SUMS` file.
+[2.14.0 release](https://github.com/roeehrl/oarbank/releases/tag/v2.14.0) and verify it against its `SHA256SUMS` file.
 On macOS, double-click the `.pkg` and follow Installer, then open **Oarbank Coordinator** in Applications.
 On Linux, install the `.deb` or `.rpm` with your package manager, then launch **Oarbank Coordinator** from the
 application menu or run `oarbank-coordinator`. On Windows, run the `.msi`, then open **Oarbank Coordinator** from Start.
@@ -409,9 +409,32 @@ you do all three:
 
 `oarbank host-session list` shows every node's pools and assignments. The `host_sessions` setting off (Settings,
 Network; a managed policy can force it) ends every session on the node. After each attempt every process of the
-account is killed and its home is wiped. A session has no GUI login: the Simulator's window and UI tests need a
-logged-in session, and Virtualization-framework VMs of macOS guests probably do too; only an account set to log in
-automatically has one (one per Mac).
+account is killed and its home is wiped. A session has no GUI login: Mac tests hosted by an app and UI tests run in a
+macOS guest instead.
+
+#### macOS guests
+
+A module may name **macOS guest images** in the same request ([design/macos-guests.md](design/macos-guests.md)): its
+commands may then run in a fresh macOS virtual machine with its own desktop, cloned from an image for the attempt and
+deleted with it. The approval names the images, and says "in fresh macOS virtual machines only" for a module that runs
+nothing on the pool's accounts. Build each image once on every Mac that should run it (Apple silicon, macOS 27 or later,
+a system install, Xcode, 50 GB free and 20 GB more for each simulator); nobody needs to be at the screen:
+
+```sh
+sudo oarbank-node macos-guest build xcode --runtime ios    # from Apple's restore image and this Mac's Xcode
+oarbank-node macos-guest list
+sudo oarbank-node macos-guest remove xcode                 # refused while a guest runs from it
+```
+
+The images are in `/Library/Oarbank/guests`. The build runs as a system job for as long as its command does: Ctrl-C,
+or a closed terminal, ends it and deletes what it had made. After an update of Xcode, build the image again under the
+same name: the new one takes the old one's place once it is complete. An update of Oarbank may ask for the same: a
+command then fails with "rebuild the image". A guest gets a copy of the job's work directory on its own disk, which
+counts towards the pool's `--home-max-gb`. Removing the node keeps the images; `oarbank-uninstall --purge` deletes
+them.
+
+`oarbank host-session list`, `oarbank node show <node>` and the node page show each node's images; a job waits with
+`MACOS_GUEST_IMAGE_MISSING` where one is missing. A Mac runs at most two guests at a time.
 
 ## Updating
 
@@ -555,7 +578,7 @@ krunkit is installed; their VM starts with the first GPU job.
 ## Linux nodes
 
 Built for x86-64 and arm64; the sandbox needs Linux 6.2 or later (6.12 for every capability: see the SDK's
-spec/sandbox/backends/linux.md), and `systemd`. The published 2.13.13 Linux binaries require glibc 2.39 or newer; they are built and checked on Ubuntu 24.04.
+spec/sandbox/backends/linux.md), and `systemd`. The published 2.14.0 Linux binaries require glibc 2.39 or newer; they are built and checked on Ubuntu 24.04.
 
 ```bash
 scripts/package-linux.sh                     # on a Linux machine with nFPM: dist/*.deb, *.rpm and a tarball

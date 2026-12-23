@@ -639,6 +639,12 @@ fn the_command_runs_in_test_mode() {
     assert_eq!(main(&args(&[])).unwrap(), 2, "--once is required");
     assert_eq!(main(&args(&["--once", "--dry-run"])).unwrap(), 0);
     assert!(!w.registry.exists() && !w.result.exists());
+    // the lock of the run before: another test's child holds a copy of it until it runs, and a run that finds it taken
+    // does nothing
+    let settled = || while lock(t.path()).unwrap().is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    settled();
     assert_eq!(main(&args(&["--once"])).unwrap(), 0);
     let reg = Registry::load(&w.registry).unwrap();
     assert_eq!(reg.pools[0].slots.len(), 2);
@@ -650,6 +656,7 @@ fn the_command_runs_in_test_mode() {
                          "pools": {"ci": {"ok": true, "error": null, "slots": 2}}}));
     // refused: exit 1, the result says why
     request(&w, &statement(1, json!({"host_session_pools": {}})), &OWNER);
+    settled();
     assert_eq!(main(&args(&["--once"])).unwrap(), 1);
     let r: Value = serde_json::from_slice(&std::fs::read(&w.result).unwrap()).unwrap();
     assert!(r["error"].as_str().unwrap().starts_with(REPLAY), "{r}");

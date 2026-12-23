@@ -274,7 +274,35 @@ pub async fn run(ctx: Arc<Ctx>, grant: Value, deadline: Option<Instant>) {
     let images = ran_images.into_inner().unwrap_or_default();
     report(&ctx, aid, &ws, outcome, started.elapsed(), images, &secrets_of(&grant)).await;
     ctx.table.lock().unwrap().remove(&aid);
-    let _ = std::fs::remove_dir_all(&ws);
+    remove_workdir(ws, REMOVE_RETRY).await;
+}
+
+/// How long to wait before each further try to remove an ended attempt's work directory; the last one repeats.
+const REMOVE_RETRY: &[Duration] = &[Duration::from_secs(5), Duration::from_secs(30), Duration::from_secs(120), Duration::from_secs(600)];
+/// How many tries before it is left to the next start (`clear_workdirs`): about a day.
+const REMOVE_TRIES: usize = 150;
+
+/// Remove an ended attempt's work directory, and keep trying while it will not go. A killed host session's files are
+/// the slot account's until the root helper has cleaned the slot and given them back, which is after the attempt ends
+/// here (longer when the slot is quarantined); nothing else would remove the directory before the agent's next start.
+async fn remove_workdir(ws: PathBuf, wait: &[Duration]) {
+    for n in 0..REMOVE_TRIES {
+        let d = ws.clone();
+        let err = match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&d)).await {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(e) => Some(e.to_string()),
+        };
+        match err {
+            None if n == 0 => return,
+            None => return info!(path = %ws.display(), tries = n + 1, "removed the work directory"),
+            Some(e) if n == 0 => warn!(path = %ws.display(), "could not remove the work directory yet: {e}"),
+            Some(_) => {}
+        }
+        tokio::time::sleep(wait[n.min(wait.len() - 1)]).await;
+    }
+    warn!(path = %ws.display(), "the work directory is still there: the next start removes it");
 }
 
 fn strings(v: &Value) -> Vec<String> {
@@ -457,7 +485,14 @@ async fn execute(ctx: &Ctx, grant: &Value, ws: &Path, hard_deadline: Option<Inst
                 }
                 let accounts = crate::hostsession::helper_status().ok().and_then(|s| s["pools"].as_array()?.iter()
                     .find(|p| p["name"] == pool.as_str()).and_then(|p| p["slots"].as_i64())).unwrap_or(0);
-                crate::broker::HostSession::Leased { lease, pool, network, accounts }
+                // macOS guests (docs/design/macos-guests.md): the images the approved version names, usable only with
+                // the stage's own macos_guest token
+                let guests = crate::broker::GuestGrant {
+                    images: strings(&hs_req["guests"]), only: hs_req["guest_only"].as_bool() == Some(true),
+                    held: spec["resources"]["pools"][crate::guests::POOL].as_i64().unwrap_or(0) > 0,
+                    proxy_port: proxy.as_ref().map(|p| p.port), deadline: hard_deadline, node: Default::default(),
+                };
+                crate::broker::HostSession::Leased { lease, pool, network, accounts, guests }
             }
             Err((code, detail)) => {
                 warn!(attempt = aid, code = %code, "no host-session slot: {detail}");
@@ -1049,6 +1084,28 @@ mod tests {
         let long = "é".repeat(3000);                                                          // 6000 bytes, cut on a char
         let f = declared_failure(&json!({"reason": "mod/x", "detail": long}));
         assert_eq!(f["detail"].as_str().unwrap().len(), 4096);
+    }
+
+    /// A directory that will not go when the attempt ends (its files are still the session account's) goes once it can.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ended_attempts_work_directory_is_removed_once_it_can_be() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root is refused nothing here
+        }
+        let (_home, home) = scratch("retry");
+        let (ws, held) = (home.join("work/9"), home.join("work/9/src"));
+        std::fs::create_dir_all(&held).unwrap();
+        std::fs::write(held.join("f"), "x").unwrap();
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o500)).unwrap();
+        const SOON: &[Duration] = &[Duration::from_millis(20)];
+        let t = tokio::spawn(remove_workdir(ws.clone(), SOON));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(held.join("f").exists() && !t.is_finished(), "refused, and still trying");
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o700)).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), t).await.unwrap().unwrap();
+        assert!(!ws.exists());
     }
 
     #[test]

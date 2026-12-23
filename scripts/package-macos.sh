@@ -21,6 +21,11 @@
 # (PLAN D72: `oarbank-launcher host-session-reconcile --once` as root on the agent's request). The postinstall links /usr/local/bin/oarbank-node to the launcher, loads the jobs, registers
 # the helper's authorization rights and pins root's update trust.
 #
+# The arm64 package also has the program that runs macOS guests, /Library/Oarbank/bin/oarbank-macos-guest, and beside it
+# the agent it puts into them, oarbank-guest-agent (docs/design/macos-guests.md; scripts/build-macos-guest.sh). Intel
+# Macs run no macOS guests, so the x86_64 package has neither. Building images takes the macOS 27 SDK: a Developer ID
+# build with an older one is refused, an ad-hoc one (CI's) goes without that part.
+#
 # Signing is the owner's: nothing here holds keys.
 #   OARBANK_CODESIGN_IDENTITY   "Developer ID Application: …" for the binaries and the app (default: ad-hoc, for local
 #                               tests)
@@ -120,13 +125,22 @@ plutil -lint -s "$APP/Contents/Info.plist"
 xcrun swiftc -O -parse-as-library -target "$ARCH-apple-macos15.0" -framework AppKit -framework ServiceManagement \
     -framework Security "$REPO/deploy/macos/node/NodeApp.swift" "$REPO/deploy/macos/node/Elevation.swift" \
     "$REPO/deploy/macos/shared/MenuBar.swift" -o "$APP/Contents/MacOS/Oarbank Node"
+# macOS guests for host sessions (docs/design/macos-guests.md): the program and the agent it puts into its guests
+GUEST=()
+if [[ "$ARCH" == arm64 ]]; then
+    [[ "${OARBANK_CODESIGN_IDENTITY:--}" == "-" || "$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1)" -ge 27 ]] \
+        || { echo "a release's oarbank-macos-guest needs the macOS 27 SDK, which builds images of guests" >&2; exit 1; }
+    "$REPO/scripts/build-macos-guest.sh" build "$PAYLOAD"
+    GUEST=("$PAYLOAD/oarbank-macos-guest" "$PAYLOAD/oarbank-guest-agent")
+    chmod 755 "${GUEST[@]}"
+fi
 # the node runtime beside the launcher (CPython 3.12 with the module SDK, and uv; scripts/build-node-runtime.sh)
 "$REPO/scripts/build-node-runtime.sh" "$PAYLOAD/runtime" "$PLATFORM"
 # the payload holds no link out of itself and no path of this machine, every native file in it (the app's too) is for
 # the package's architecture, and the runtime runs from elsewhere
 uv run --no-project --python 3.12 python "$REPO/scripts/check-package.py" --build-path "$WORK" --build-path "$(uv python dir)" \
     --platform "$PLATFORM" --run "$PAYLOAD/runtime=bin/python3" "$WORK/root" "$PAYLOAD/oarbank-agent" "$PAYLOAD/oarbank-launcher" \
-    "$PAYLOAD/oarbank-hostsession-wipe" "$APP/Contents/MacOS/Oarbank Node"
+    "$PAYLOAD/oarbank-hostsession-wipe" "$APP/Contents/MacOS/Oarbank Node" ${GUEST[@]+"${GUEST[@]}"}
 
 ID="${OARBANK_CODESIGN_IDENTITY:--}"
 for b in oarbank-agent oarbank-launcher; do
@@ -149,6 +163,28 @@ else
     codesign --force --options runtime --timestamp --identifier dev.codonic.oarbank-hostsession-wipe --sign "$ID" "$PAYLOAD/oarbank-hostsession-wipe"
 fi
 codesign --verify --strict "$PAYLOAD/oarbank-hostsession-wipe"
+# the guest program with the one entitlement the Virtualization framework asks for, ad hoc too: without it no guest
+# starts. The agent runs inside guests and has none.
+for program in ${GUEST[@]+"${GUEST[@]}"}; do
+    b="$(basename "$program")"
+    SIGN=(--identifier "dev.codonic.$b")
+    [[ "$b" != oarbank-macos-guest ]] || SIGN+=(--entitlements "$REPO/deploy/macos/guest/virtualization.entitlements")
+    if [[ "$ID" == "-" ]]; then
+        codesign --force --options runtime "${SIGN[@]}" --sign - "$program"
+    else
+        codesign --force --options runtime --timestamp "${SIGN[@]}" --sign "$ID" "$program"
+    fi
+    codesign --verify --strict "$program"
+done
+if [[ "$ARCH" == arm64 ]]; then
+    [[ "$(codesign -d --entitlements - --xml "$PAYLOAD/oarbank-macos-guest" 2>/dev/null | plutil -convert json -o - -)" \
+        == '{"com.apple.security.virtualization":true}' ]] \
+        || { echo "oarbank-macos-guest does not carry exactly the virtualization entitlement" >&2; exit 1; }
+    # it starts as signed (a bad command line is its own answer, 2, not a kill by the system)
+    code=0
+    "$PAYLOAD/oarbank-macos-guest" exec 2>/dev/null || code=$?
+    [[ $code == 2 ]] || { echo "the signed oarbank-macos-guest does not run ($code)" >&2; exit 1; }
+fi
 # every Mach-O file of the runtime, signed like the binaries; its interpreter with deploy/macos/python.entitlements
 # (library validation off, so the hardened interpreter loads the wheels modules install from PyPI, whose code is signed
 # ad hoc or by other teams; scripts/macos-codesign.sh, docs/release-signing.md "macOS code signatures")

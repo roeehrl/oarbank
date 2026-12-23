@@ -119,6 +119,7 @@ def module_entry(name: str, version: str, digest: str, path, platform: str = pla
     module's bundle directory, modules/<name>/. Host tools are requests (id, version, arch, trust), never paths: the
     agent resolves each against what it detected (docs/design/host-tools.md)."""
     from oarbank_sdk import manifest as mf
+    from . import hostsessions
     path = Path(path)
     m = mf.load(path / "oarbank-module.toml")
     run = m.runner.for_platform(platform)
@@ -189,8 +190,9 @@ def module_entry(name: str, version: str, digest: str, path, platform: str = pla
                         # folders: ids only; where they are on each node is the node's signed statement
                         **({"folders": [{"id": f.id, "access": f.access} for f in sb.folders]} if sb.folders else {}),
                         # a host session (docs/design/host-sessions.md; only when requested, so other entries keep their
-                        # bytes): the pool's name, never account names; which nodes is the node statement's
-                        **({"host_session": {"pool": sb.host_session.pool, "network": sb.host_session.network}}
+                        # bytes): the pool's name, never account names; which nodes is the node statement's. With macOS
+                        # guest images also `guests` and `guest_only` (docs/design/macos-guests.md)
+                        **({"host_session": hostsessions.request_of(m)}
                            if getattr(sb, "host_session", None) is not None else {})}}
 
 

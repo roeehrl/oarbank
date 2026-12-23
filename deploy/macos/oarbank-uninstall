@@ -5,14 +5,16 @@
 # `sudo oarbank-node host-session-pool remove <pool> --force` first) and the root helper with its
 # authorization rights, the node's service, then (with --purge) its home with the node's keys and caches, then the
 # programs, `oarbank-node`, the status document and the update runner's state (its trust, journal, kept packages and
-# logs). Run with sudo for a
-# system install, and for everything the pkg put outside the account (the app, the jobs, the programs).
+# logs). The images of macOS guests an administrator built (docs/design/macos-guests.md) take an hour each to make and
+# hold nothing of the node's: they stay, unless --purge asks for everything. Run with sudo for a system install, and
+# for everything the pkg put outside the account (the app, the jobs, the programs).
 set -eu
 BIN=/Library/Oarbank/bin
 POLICY=dev.codonic.oarbank.agent.policy
 HELPER=dev.codonic.oarbank.agent.helper
 UPDATE=dev.codonic.oarbank.agent.update
 POOLS=dev.codonic.oarbank.agent.pools
+BUILD=dev.codonic.oarbank.agent.guest-build
 APP="/Applications/Oarbank Node.app"
 root=
 [ "$(/usr/bin/id -u)" = 0 ] && root=yes
@@ -25,6 +27,8 @@ if [ -n "$root" ]; then
     /bin/rm -f "/Library/LaunchDaemons/$UPDATE.plist"
     /bin/launchctl bootout "system/$POOLS" 2>/dev/null || true
     /bin/rm -f "/Library/LaunchDaemons/$POOLS.plist"
+    # an image being built: it cleans up as it ends (guest_job.rs)
+    /bin/launchctl bootout "system/$BUILD" 2>/dev/null || true
     /bin/launchctl bootout "system/$HELPER" 2>/dev/null || true
     /bin/rm -f "/Library/LaunchDaemons/$HELPER.plist"
     "$BIN/oarbank-node-helper" remove-rights 2>/dev/null || true
@@ -44,7 +48,22 @@ if [ -n "$root" ]; then
     /bin/rm -rf "/Library/Application Support/Oarbank/status"
     /bin/rm -rf "/Library/Application Support/Oarbank/update"
     /bin/rm -f /var/log/oarbank-policy.log
-    /bin/rm -rf /Library/Oarbank
+    guests=/Library/Oarbank/guests
+    keep=
+    case " $* " in
+        *" --purge "*) case " $* " in *" --dry-run "*) keep=yes ;; esac ;;
+        *) keep=yes ;;
+    esac
+    # the images stay unless --purge; the coordinator's programs, when this Mac runs one too, are never the node's
+    if [ -d /Library/Oarbank ]; then
+        if [ -n "$keep" ] && [ -d "$guests" ]; then
+            /usr/bin/find /Library/Oarbank -mindepth 1 -maxdepth 1 ! -name guests ! -name Coordinator -exec /bin/rm -rf {} +
+            echo "The images of macOS guests stay in $guests; delete them with: sudo rm -rf $guests"
+        else
+            /usr/bin/find /Library/Oarbank -mindepth 1 -maxdepth 1 ! -name Coordinator -exec /bin/rm -rf {} +
+        fi
+        /bin/rmdir /Library/Oarbank 2>/dev/null || true
+    fi
     /usr/sbin/pkgutil --forget dev.codonic.oarbank.agent >/dev/null 2>&1 || true
 else
     echo "Oarbank Node.app, the managed-policy job, the update runner, the helper and the programs in /Library/Oarbank stay; remove them with: sudo $0"

@@ -208,7 +208,7 @@ def classes_running(db: DB, module: str, stages, mix: str, online: bool = False,
     (_serving) runs it (its platforms) and holds its pools, capabilities and GPU APIs. `online`: only active nodes that heartbeat
     recently (a unit's class able to take its work now). Binding, the capacity choice and the stranded check all use this
     one test, so a unit never binds where a stage of its work can never run."""
-    from . import core
+    from . import core, hostsessions
     stages = tuple(sorted(set(stages)))
     key = ("running", module, mix, stages, online)
     if cache is not None and key in cache:
@@ -229,6 +229,7 @@ def classes_running(db: DB, module: str, stages, mix: str, online: bool = False,
         gpus = modcalls.stage_gpu_apis(module, st)
         here = {pf.class_key(n["platform"], mix) for n, state, have in nodes
                 if serves(n, state) and (not plats or n["platform"] in plats) and core._pools_fit(n, res) and caps <= have
+                and hostsessions.guests_fit(db, n, module, res)
                 and not gpu.unmet(gpus.get(n["platform"], []), predicates.node_gpu_apis(n))}
         out = here if out is None else out & here
     out = out or set()

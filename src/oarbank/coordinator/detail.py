@@ -101,6 +101,8 @@ def node(r, nid: str, now: float, manifest_for: Callable[[str], object]) -> dict
         "modules": {m: {"state": st.get("state"), "reason": st.get("reason")} for m, st in sorted(mods.items())},
         "doctor": doctor(doc), "gpu": gpu(facts, doc), "containers": (facts.get("containers") or None),
         "containers_line": containers.line(n) if containers.shown(n) else None,
+        # the macOS guest images on it (hostsessions.guest_rows, docs/design/macos-guests.md)
+        "macos_guests": _macos_guests(n),
         "services": nodeservices.rows(n), "services_at": n.get("services_at"), "folders": folder_grants(r, n),
         # host tools: what the node found, and each enabled module's resolution per tool request (tools.py)
         "tools": tools.node_view(r, n),
@@ -124,6 +126,11 @@ def node(r, nid: str, now: float, manifest_for: Callable[[str], object]) -> dict
 def _storage(n: dict, now: float) -> dict:
     from . import modcleanup
     return modcleanup.node_doc(n, now)
+
+
+def _macos_guests(n: dict) -> list[dict]:
+    from . import hostsessions
+    return hostsessions.guest_rows(n)
 
 
 def _open_network(r, n: dict) -> dict:

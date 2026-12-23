@@ -176,8 +176,10 @@ pub fn helper_status() -> Result<Value, String> {
 /// The node's `host_session` facts (docs/design/host-sessions.md, "Facts and doctor"): only what changes rarely (the
 /// pools, their sizes and proved network modes), never how many slots are free now; `assigned` is the modules the
 /// applied statement assigns; each pool's `origin` is the helper's (`declared` by the root job, else `local`);
-/// `declared` is what root applied of the owner's declared pools (`declared` above), absent when nothing was.
-pub fn facts(system_install: bool, status: &Result<Value, String>, assigned: &[String], declared: Option<Value>) -> Value {
+/// `declared` is what root applied of the owner's declared pools (`declared` above), absent when nothing was; `guests` is
+/// the macOS guest images that are ready here (guests.rs).
+pub fn facts(system_install: bool, status: &Result<Value, String>, assigned: &[String], declared: Option<Value>,
+             guests: &[crate::guests::Image]) -> Value {
     if let Err(why) = platform_support(system_install) {
         return json!({"supported": false, "reason": why});
     }
@@ -193,6 +195,7 @@ pub fn facts(system_install: bool, status: &Result<Value, String>, assigned: &[S
         Err(why) => json!({"supported": true, "helper": if why == "absent" { "absent" } else { "unreachable" },
                            "reason": why, "assigned": assigned, "pools": []}),
     };
+    f["guests"] = guests.iter().map(crate::guests::Image::fact).collect();
     if let Some(d) = declared {
         f["declared"] = d;
     }
@@ -360,6 +363,13 @@ impl Lease {
     /// The session's processes now, by uid (`kern.proc`, readable by any account): fleet work, never the owner's.
     pub fn pids(&self) -> Vec<i32> {
         uid_pids(self.uid)
+    }
+
+    /// A lease of the account `uid` without a helper, for tests of what the agent does with its processes.
+    #[cfg(test)]
+    pub fn of_uid(uid: u32) -> Arc<Lease> {
+        Arc::new(Lease { slot: "test".into(), uid, tx: mpsc::unbounded_channel().0, usage: Default::default(), gone: Default::default(),
+                         next_id: AtomicU64::new(1), stopped: Default::default() })
     }
 
     pub fn gone(&self) -> bool {
@@ -534,13 +544,14 @@ mod tests {
         assert!(pools(false, &st).is_empty(), "the kill switch offers nothing");
         assert!(pools(true, &Err("absent".into())).is_empty());
         if platform_support(true).is_ok() {
-            let f = facts(true, &st, &["ci".into()], None);
+            let f = facts(true, &st, &["ci".into()], None, &[]);
             assert_eq!((f["helper"].as_str(), f["assigned"].clone()), (Some("running"), json!(["ci"])));
             assert!(f["pools"][0].get("free").is_none(), "facts carry no free count (it changes all the time)");
-            assert_eq!(facts(true, &Err("absent".into()), &[], None)["helper"], "absent");
+            assert_eq!(facts(true, &Err("absent".into()), &[], None, &[])["helper"], "absent");
+            assert_eq!(f["guests"], json!([]), "no macOS guest image: an empty list");
             assert!(f.get("declared").is_none(), "no result and no refusal: no declared");
         } else {
-            assert_eq!(facts(true, &st, &[], None)["supported"], false);
+            assert_eq!(facts(true, &st, &[], None, &[])["supported"], false);
         }
     }
 
@@ -639,10 +650,10 @@ mod tests {
             return;
         }
         let d = declared(None, withheld(true, false, false));
-        let f = facts(true, &st, &[], d.clone());
+        let f = facts(true, &st, &[], d.clone(), &[]);
         let origins: Vec<&str> = f["pools"].as_array().unwrap().iter().map(|p| p["origin"].as_str().unwrap()).collect();
         assert_eq!(origins, ["declared", "local", "local"], "a missing origin is local");
         assert_eq!(f["declared"], d.unwrap());
-        assert!(facts(true, &Err("absent".into()), &[], Some(json!({"seq": 1})))["declared"].is_object(), "without the helper too");
+        assert!(facts(true, &Err("absent".into()), &[], Some(json!({"seq": 1})), &[])["declared"].is_object(), "without the helper too");
     }
 }

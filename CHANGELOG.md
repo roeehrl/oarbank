@@ -4,6 +4,27 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## 2.14.0 (2026-12-23)
+
+Mac app tests and UI tests in host sessions. Uses oarbank-sdk 1.10.
+
+- **macOS guests** ([design](docs/design/macos-guests.md)). A command of a host session can run in a fresh macOS virtual
+  machine with a desktop of its own, which Mac tests hosted by an app, Mac UI tests and simulator UI tests need. A module
+  names the images it may use (`host_session = { …, guests = ["xcode"] }`) and picks one per command
+  (`host_session.run(…, guest="xcode")`), so a job builds in its session and tests in the guest. The guest is a clone,
+  deleted with the session. `guest_only = true` gives up commands on the Mac itself. Apple silicon and macOS 27 or
+  later; at most two guests run on a Mac at once.
+- **Images are built on the Mac that uses them**, unattended: `sudo oarbank-node macos-guest build xcode --runtime ios`,
+  from Apple's restore image and the Mac's own Xcode. `list` and `remove` manage them.
+- **A guest's network is exact.** With `none` it has no network device; with `allowlist` its only way out is the job's
+  egress proxy.
+- **The coordinator** sends such a job only to a node that has its images (`MACOS_GUEST_IMAGE_MISSING` says which lack
+  one), names the images in the approval, and shows each node's images in the console and `oarbank host-session list`.
+- **A killed job's work directory is removed.** Its files were still the session account's when the agent tried, and it
+  did not try again before its next start, so the directory stayed and filled the disk.
+- **The node's process list** no longer shows a host session's processes as the owner's programs.
+- **The node's uninstaller** leaves the coordinator's programs alone on a Mac that runs both.
+
 ## 2.13.13 (2026-12-23)
 
 A release for 2.13, for the coordinator.
