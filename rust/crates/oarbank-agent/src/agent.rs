@@ -106,6 +106,8 @@ pub struct Agent {
     host_session: Option<(std::time::Instant, Result<Value, String>)>,
     /// The root job's last result for declared pools (hostsession.rs `read_result`), read on the same tick.
     host_session_result: Option<Value>,
+    /// The macOS guest images ready on this node and whether their program is installed (guests.rs), read on that tick.
+    macos_guests: (Vec<crate::guests::Image>, bool),
     /// What the request to the root job was last synced under (signing mode, pools kept local): a change syncs it again
     /// on the tick, as does every accepted statement; None (start, a failed write) syncs at the next tick.
     host_session_gate: Option<(bool, bool)>,
@@ -209,7 +211,7 @@ impl Agent {
                    services: None, services_seen: Default::default(), services_caps: vec![], gpu_apis: Value::Null,
                    folders: crate::folders::Folders::load(&layout.state().join("folders.json")),
             rerun_doctors: true,                 // a release installed before a restart: its doctors run again before any claim
-            host_session: None, host_session_result: None, host_session_gate: None,
+            host_session: None, host_session_result: None, macos_guests: Default::default(), host_session_gate: None,
             services_halted: false, coord_install: Default::default(), status: Default::default(), layout,
             tools: Value::Null, tool_pins: json!({}), detect_due: true, detected: None, settings_report: Value::Null,
             settings_base: initial_directives(), managed: Default::default(), managed_by: None, managed_read: None,
@@ -2074,13 +2076,16 @@ fn runtime_name() -> String {
 
 impl Agent {
     /// Host sessions (docs/design/host-sessions.md): the helper's status every 10 s, the `host_session:<pool>` pools
-    /// (none while the `host_sessions` setting is off), the facts the coordinator places by (a change sends them again)
+    /// (none while the `host_sessions` setting is off), the macOS guests' pool, the facts the coordinator places by (a
+    /// change sends them again)
     /// and the status document's line for `oarbank-node doctor`.
     fn host_sessions(&mut self, pools: &mut std::collections::BTreeMap<String, i64>) {
         let stale = self.host_session.as_ref().is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(10));
         if stale && crate::hostsession::platform_support(self.session_hub).is_ok() {
             self.host_session = Some((std::time::Instant::now(), crate::hostsession::helper_status()));
             self.host_session_result = crate::hostsession::read_result(&crate::hostsession::result_path());
+            let node = crate::guests::Node::default();
+            self.macos_guests = (node.images(), node.program_ready());
             if self.host_session_gate != Some(self.host_session_gate_now()) {
                 self.sync_host_session_request();
             }
@@ -2090,12 +2095,15 @@ impl Agent {
         for (k, v) in crate::hostsession::pools(enabled, &st) {
             pools.insert(k, v);
         }
+        // two guests at most, for every module together; a stage reserves its token beside its host session's, whose
+        // pool carries the kill switch and the helper's state
+        pools.extend(crate::guests::pool(&self.macos_guests.0, self.macos_guests.1));
         let assigned: Vec<String> = self.folders.host_sessions.keys().cloned().collect();
         let (signing, local_only) = self.host_session_gate_now();
         let signed = signing && self.folders.signature.is_some();
         let refusal = crate::hostsession::withheld(self.folders.declares_pools(), signed, local_only);
         let declared = crate::hostsession::declared(self.host_session_result.as_ref(), refusal);
-        let f = crate::hostsession::facts(self.session_hub, &st, &assigned, declared);
+        let f = crate::hostsession::facts(self.session_hub, &st, &assigned, declared, &self.macos_guests.0);
         if !self.facts.is_null() && self.facts["host_session"] != f {
             let first = self.facts.get("host_session").is_none();
             self.facts["host_session"] = f.clone();
@@ -2108,6 +2116,7 @@ impl Agent {
             line["pools"] = s["pools"].clone();            // with the free and leased counts, for the doctor
         }
         line["enabled"] = json!(enabled);
+        line["guest_program"] = json!(self.macos_guests.1);
         self.status.put("host_session", line);
     }
 

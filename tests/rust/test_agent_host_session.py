@@ -61,7 +61,19 @@ def test_a_stage_runs_xcode_tools_in_a_host_session_and_leaves_nothing(agent_bin
         "version": 1, "agent_account": os.environ.get("USER", "me"), "agent_uid": me, "agent_gid": gid, "agent_home": str(home),
         "pools": [{"name": "e2e", "home_max_gb": 50, "modules": [], "slots": [
             {"name": "obhs-e2e-1", "uid": me, "gid": gid, "home": str(slot_home)}]}]}))
-    env = {**agent_env(), "OARBANK_HOST_SESSION_TEST_DIR": str(hsdir), "OARBANK_HOST_SESSION_TEST_NETWORK": "none"}
+    # a macOS guest image and its program, as an administrator's build leaves them (docs/design/macos-guests.md)
+    image = hsdir / "guests" / "xcode"
+    image.mkdir(parents=True)
+    (image / "disk.img").write_bytes(b"disk")
+    (image / "nvram.bin").write_bytes(b"nvram")
+    (image / "image.json").write_text(json.dumps({"contract": 1, "name": "xcode", "build": "b1", "macos": "27.3.1", "macos_build": "26D1",
+                                                  "xcode": "27.2", "runtimes": ["iOS 27.2"], "built_at": 1700000000,
+                                                  "hardwareModel": "x", "machineIdentifier": "y", "bytes": 9}))
+    (hsdir / "guests" / "unfinished").mkdir()
+    (hsdir / "oarbank-macos-guest").write_text("#!/bin/sh\nexit 125\n")
+    (hsdir / "oarbank-macos-guest").chmod(0o755)
+    env = {**agent_env(), "OARBANK_HOST_SESSION_TEST_DIR": str(hsdir), "OARBANK_HOST_SESSION_TEST_NETWORK": "none",
+           "OARBANK_MACOS_GUEST_TEST_DIR": str(hsdir)}
     coord_home = tmp_path / "coordinator"
     coord_home.mkdir()
     tree = SpawnTree().__enter__()
@@ -80,6 +92,9 @@ def test_a_stage_runs_xcode_tools_in_a_host_session_and_leaves_nothing(agent_bin
             # the node reports its pool; nothing runs until the owner assigns the module to it
             wait(lambda: (facts(c).get("host_session") or {}).get("helper") == "running", timeout=60)
             assert facts(c)["host_session"]["pools"][0]["name"] == "e2e"
+            assert facts(c)["host_session"]["guests"] == [{"name": "xcode", "build": "b1", "macos": "27.3.1", "xcode": "27.2",
+                                                           "runtimes": ["iOS 27.2"], "built_at": 1700000000, "bytes": 9}]
+            assert wait(lambda: "macos_guest" in json.dumps(node_row(c)), timeout=60), "the node offers the guests' pool"
             r = c.api("POST", "/api/v1/ops/mod.hostci.build", json={"params": {"tag": "a"}, "reason": "e2e"},
                       headers={"idempotency-key": "hs-1"})
             cid = r["result"]["result"]["campaign_id"]
