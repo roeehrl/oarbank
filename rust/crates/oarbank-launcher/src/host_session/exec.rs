@@ -354,7 +354,11 @@ mod tests {
             let addr = l.local_addr().unwrap().to_string();
             assert_eq!(probe_main(&s(&["--as", &me.to_string(), "--connect", &addr])).unwrap(), 0);
             drop(l);
-            assert_eq!(probe_main(&s(&["--as", &me.to_string(), "--connect", &addr])).unwrap(), 1);
+            // another test's child holds a copy of the listener until it runs
+            assert!((0..100).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                probe_main(&s(&["--as", &me.to_string(), "--connect", &addr])).unwrap() == 1
+            }));
             assert_eq!(probe_main(&s(&["--as", &me.to_string()])).unwrap(), 2);
         }
         // the shim never runs a command as root

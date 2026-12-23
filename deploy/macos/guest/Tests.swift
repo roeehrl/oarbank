@@ -308,6 +308,12 @@ func testOutFiles() {
 }
 
 func testSetup() {
+    let guests = fresh("guests"), missing = guests + "/none"
+    check(throwsError { _ = try Setup.buildLock(missing) } == "\(missing)/.lock: No such file or directory", "a folder that is not there is said so")
+    let held = try! Setup.buildLock(guests)
+    check(throwsError { _ = try Setup.buildLock(guests) } == "another image is being built", "one build at a time")
+    close(held)
+    check(throwsError { close(try Setup.buildLock(guests)) } == nil, "and the next one after it")
     func u(_ s: String) -> Bool { Setup.appleURL(URL(string: s)!) }
     check(u("https://updates.cdn-apple.com/2026/x.ipsw"), "Apple's address")
     for s in ["http://updates.cdn-apple.com/x", "https://updates.cdn-apple.com.example.com/x", "https://updates.cdn-apple.com:8443/x",

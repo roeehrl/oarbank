@@ -135,6 +135,17 @@ enum Setup {
         if /usr/bin/nc -z -G 2 127.0.0.1 22 2>/dev/null; then echo 'remote login still answers' >&2; exit 1; fi
         """
 
+    /// One build at a time in a directory of images: the lock, held until the descriptor is closed.
+    static func buildLock(_ guests: String) throws -> Int32 {
+        let path = guests + "/.lock"
+        let fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw WireError("\(path): \(String(cString: strerror(errno)))") }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 { return fd }
+        let e = errno
+        close(fd)
+        throw WireError(e == EWOULDBLOCK ? "another image is being built" : "\(path): \(String(cString: strerror(e)))")
+    }
+
     // ---------------------------------------------------------------- readers
 
     /// Where a restore image may come from: Apple's own host over https, whatever the framework or a redirect says.

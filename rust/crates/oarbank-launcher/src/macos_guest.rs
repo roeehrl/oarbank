@@ -2,19 +2,24 @@
 //! guests for host sessions. The work of a build is `oarbank-macos-guest`'s, beside this program
 //! (deploy/macos/guest/Build.swift); here are the checks before it, and the images' directory:
 //!
+//! The directory is `/Library/Oarbank/guests`: beside the programs, where every directory above it is root's. The
+//! node's other data lies in a directory of the agent's own account, which could put something else in its place while
+//! root writes there.
+//!
 //! - `<images>/<name>/`: `disk.img`, `nvram.bin`, and `image.json`, there only when the rest is complete;
 //! - `<images>/.build-<name>`, `.old-<name>-<pid>`: being built, and replaced or removed (its facts are then
-//!   `retired.json`). No image can have such a name.
+//!   `retired.json`); `.job`: the running build's job (guest_job.rs). No image can have such a name.
 //!
 //! A guest holds a shared lock on its image's facts for as long as it runs. An image is deleted only under the
 //! exclusive one: without it, the guest's clone would count in full against its session's home (host_session/os.rs).
 
+use crate::guest_job;
 use crate::host_session::os::GUEST_IMAGES;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -87,12 +92,16 @@ pub fn main(rest: &[String]) -> Result<i32> {
     let images = Path::new(GUEST_IMAGES);
     match rest.first().map(String::as_str) {
         Some("build") => build(&rest[1..], images),
+        Some("build-job") => guest_job::job_main(&rest[1..]),
         Some("list") => list(&rest[1..], images),
         Some("remove") => {
             let [name] = &rest[1..] else { bail!("{USAGE}") };
             valid_name(name)?;
             if unsafe { libc::geteuid() } != 0 {
                 bail!("removing an image needs an administrator: sudo oarbank-node macos-guest remove {name}");
+            }
+            if images.exists() {
+                roots_alone(images, 0)?;
             }
             remove(name, images)?;
             println!("image {name} removed");
@@ -186,14 +195,36 @@ fn build(rest: &[String], images: &Path) -> Result<i32> {
     if !program.is_file() {
         bail!("{} is missing: install the node's package again", program.display());
     }
-    if !images.exists() {
-        std::fs::DirBuilder::new().recursive(true).mode(0o755).create(images)?;
-        std::fs::set_permissions(images, std::fs::Permissions::from_mode(0o755))?;      // whatever root's umask is
+    images_dir(images, 0)?;
+    let argv: Vec<String> = std::iter::once(program.display().to_string()).chain(args).collect();
+    guest_job::watch_signals();
+    let ended = || guest_job::signalled().or_else(|| guest_job::hung_up(2).then_some(libc::SIGHUP));
+    guest_job::run(images, &program.with_file_name("oarbank-launcher"), &argv, &guest_job::System, &ended, &mut |b| {
+        let _ = std::io::stderr().write_all(b);                      // a reader that is gone is `ended`'s to notice
+    })
+}
+
+/// Refuse `dir` unless it is a real directory of `owner`'s that nobody else may write in: root is about to.
+fn roots_alone(dir: &Path, owner: u32) -> Result<()> {
+    let m = std::fs::symlink_metadata(dir).with_context(|| dir.display().to_string())?;
+    if !m.is_dir() || m.uid() != owner || m.mode() & 0o022 != 0 {
+        bail!("{} is not a directory of root's that only root may write in: images of guests are not kept there", dir.display());
     }
-    // in place of this process, so that an interrupt reaches the build alone and its clean-up is waited for; nothing of
-    // the administrator's environment (DEVELOPER_DIR, a proxy) shapes an image
-    let e = Command::new(&program).args(args).env_clear().env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").env("HOME", "/var/root").exec();
-    Err(e).with_context(|| program.display().to_string())
+    Ok(())
+}
+
+/// The images' directory, made when missing: root:wheel 0755 whatever root's umask is, in a parent just as safe.
+fn images_dir(images: &Path, owner: u32) -> Result<()> {
+    roots_alone(images.parent().context("the images' directory has a parent")?, owner)?;
+    match std::fs::DirBuilder::new().mode(0o755).create(images) {
+        Ok(()) => {
+            std::os::unix::fs::chown(images, Some(owner), (owner == 0).then_some(0))?;
+            std::fs::set_permissions(images, std::fs::Permissions::from_mode(0o755))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).with_context(|| images.display().to_string()),
+    }
+    roots_alone(images, owner)
 }
 
 // ------------------------------------------------------------------ list
@@ -253,10 +284,14 @@ fn lock(facts: &Path) -> Result<Option<std::fs::File>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| facts.display().to_string()),
     };
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        bail!("a guest runs from it");
+    // for a second: a guest that has just ended may still be letting go
+    for _ in 0..20 {
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(f));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    Ok(Some(f))
+    bail!("a guest runs from it")
 }
 
 fn remove(name: &str, images: &Path) -> Result<()> {
@@ -322,6 +357,29 @@ mod tests {
         }
         assert_eq!(PathBuf::from("/A/Xcode.app/Contents/Developer").strip_suffix_dirs("Contents/Developer"), Some("/A/Xcode.app".into()));
         assert_eq!(PathBuf::from("/Library/Developer/CommandLineTools").strip_suffix_dirs("Contents/Developer"), None);
+    }
+
+    #[test]
+    fn images_are_kept_only_where_nobody_else_can_write() {
+        let t = tempfile::tempdir().unwrap();
+        let me = unsafe { libc::geteuid() };
+        let (top, images) = (t.path().join("top"), t.path().join("top/guests"));
+        let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        assert!(images_dir(&images, me).is_err(), "no parent, none is made up");
+        std::fs::create_dir(&top).unwrap();
+        mode(&top, 0o775);
+        assert!(images_dir(&images, me).is_err() && !images.exists(), "a parent its group may write in");
+        mode(&top, 0o755);
+        images_dir(&images, me).unwrap();
+        assert_eq!(std::fs::metadata(&images).unwrap().mode() & 0o7777, 0o755);
+        images_dir(&images, me).unwrap();
+        mode(&images, 0o757);
+        assert!(images_dir(&images, me).is_err(), "open to others");
+        mode(&images, 0o755);
+        assert!(images_dir(&images, me + 1).is_err(), "another account's");
+        std::fs::remove_dir(&images).unwrap();
+        std::os::unix::fs::symlink(t.path(), &images).unwrap();
+        assert!(images_dir(&images, me).is_err(), "a link");
     }
 
     fn make(images: &Path, dir: &str, name: &str) -> PathBuf {

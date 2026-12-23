@@ -14,6 +14,7 @@ POLICY=dev.codonic.oarbank.agent.policy
 HELPER=dev.codonic.oarbank.agent.helper
 UPDATE=dev.codonic.oarbank.agent.update
 POOLS=dev.codonic.oarbank.agent.pools
+BUILD=dev.codonic.oarbank.agent.guest-build
 APP="/Applications/Oarbank Node.app"
 root=
 [ "$(/usr/bin/id -u)" = 0 ] && root=yes
@@ -26,6 +27,8 @@ if [ -n "$root" ]; then
     /bin/rm -f "/Library/LaunchDaemons/$UPDATE.plist"
     /bin/launchctl bootout "system/$POOLS" 2>/dev/null || true
     /bin/rm -f "/Library/LaunchDaemons/$POOLS.plist"
+    # an image being built: it cleans up as it ends (guest_job.rs)
+    /bin/launchctl bootout "system/$BUILD" 2>/dev/null || true
     /bin/launchctl bootout "system/$HELPER" 2>/dev/null || true
     /bin/rm -f "/Library/LaunchDaemons/$HELPER.plist"
     "$BIN/oarbank-node-helper" remove-rights 2>/dev/null || true
@@ -45,13 +48,18 @@ if [ -n "$root" ]; then
     /bin/rm -rf "/Library/Application Support/Oarbank/status"
     /bin/rm -rf "/Library/Application Support/Oarbank/update"
     /bin/rm -f /var/log/oarbank-policy.log
-    guests="/Library/Application Support/Oarbank/guests"
+    guests=/Library/Oarbank/guests
+    keep=
     case " $* " in
-        *" --dry-run "*) ;;
-        *" --purge "*) /bin/rm -rf "$guests" ;;
-        *) [ ! -d "$guests" ] || echo "The images of macOS guests stay in $guests; delete them with: sudo rm -rf '$guests'" ;;
+        *" --purge "*) case " $* " in *" --dry-run "*) keep=yes ;; esac ;;
+        *) keep=yes ;;
     esac
-    /bin/rm -rf /Library/Oarbank
+    if [ -n "$keep" ] && [ -d "$guests" ]; then
+        /usr/bin/find /Library/Oarbank -mindepth 1 -maxdepth 1 ! -name guests -exec /bin/rm -rf {} +
+        echo "The images of macOS guests stay in $guests; delete them with: sudo rm -rf /Library/Oarbank"
+    else
+        /bin/rm -rf /Library/Oarbank
+    fi
     /usr/sbin/pkgutil --forget dev.codonic.oarbank.agent >/dev/null 2>&1 || true
 else
     echo "Oarbank Node.app, the managed-policy job, the update runner, the helper and the programs in /Library/Oarbank stay; remove them with: sudo $0"
