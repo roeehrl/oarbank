@@ -43,7 +43,10 @@ The <a href="https://github.com/roeehrl/oarbank-sdk">module SDK</a> is open sour
 
 > **Release 2.14.0** runs Mac app tests, Mac UI tests and simulator UI tests: a host session's command can run in a fresh
 > macOS virtual machine with its own desktop, from an image built on that Mac ([docs/design/macos-guests.md](docs/design/macos-guests.md)).
-> Needs Apple silicon and macOS 27. What changed in each release: [CHANGELOG.md](CHANGELOG.md).
+> That needs Apple silicon and macOS 27. **Read the [changelog](CHANGELOG.md) before you upgrade.** Installers (macOS pkg
+> for Apple silicon and Intel, deb and rpm, Windows MSI), one-line installers and native coordinator installers are on
+> the [release page](https://github.com/roeehrl/oarbank/releases/tag/v2.14.0). [Get
+> started](https://docs.codonic.dev/oarbank/get-started) walks through the setup.
 
 ## What it does
 
