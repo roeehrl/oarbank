@@ -5,8 +5,9 @@
 # `sudo oarbank-node host-session-pool remove <pool> --force` first) and the root helper with its
 # authorization rights, the node's service, then (with --purge) its home with the node's keys and caches, then the
 # programs, `oarbank-node`, the status document and the update runner's state (its trust, journal, kept packages and
-# logs). Run with sudo for a
-# system install, and for everything the pkg put outside the account (the app, the jobs, the programs).
+# logs). The images of macOS guests an administrator built (docs/design/macos-guests.md) take an hour each to make and
+# hold nothing of the node's: they stay, unless --purge asks for everything. Run with sudo for a system install, and
+# for everything the pkg put outside the account (the app, the jobs, the programs).
 set -eu
 BIN=/Library/Oarbank/bin
 POLICY=dev.codonic.oarbank.agent.policy
@@ -44,6 +45,12 @@ if [ -n "$root" ]; then
     /bin/rm -rf "/Library/Application Support/Oarbank/status"
     /bin/rm -rf "/Library/Application Support/Oarbank/update"
     /bin/rm -f /var/log/oarbank-policy.log
+    guests="/Library/Application Support/Oarbank/guests"
+    case " $* " in
+        *" --dry-run "*) ;;
+        *" --purge "*) /bin/rm -rf "$guests" ;;
+        *) [ ! -d "$guests" ] || echo "The images of macOS guests stay in $guests; delete them with: sudo rm -rf '$guests'" ;;
+    esac
     /bin/rm -rf /Library/Oarbank
     /usr/sbin/pkgutil --forget dev.codonic.oarbank.agent >/dev/null 2>&1 || true
 else

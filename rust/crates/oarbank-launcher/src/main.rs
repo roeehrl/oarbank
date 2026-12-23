@@ -11,6 +11,8 @@
 #[cfg_attr(not(windows), allow(dead_code))]
 mod container_support;
 mod host_session;
+#[cfg(target_os = "macos")]
+mod macos_guest;
 mod node;
 #[cfg(unix)]
 mod rootfs;
@@ -537,6 +539,14 @@ fn main() -> Result<()> {
             let code = host_session::main(c, &rest[1..])?;
             std::process::exit(code);
         }
+        // images of macOS guests for host sessions (macos_guest.rs; docs/design/macos-guests.md, D76)
+        #[cfg(target_os = "macos")]
+        Some("macos-guest") => {
+            let code = macos_guest::main(&rest[1..])?;
+            std::process::exit(code);
+        }
+        #[cfg(not(target_os = "macos"))]
+        Some("macos-guest") => bail!("macOS guests need a Mac with Apple silicon and macOS 27 or later"),
         Some("setup") => return setup::setup(home.as_deref(), &rest),
         // Windows: container support after the installer (container_support.rs; the MSI and its task run it)
         Some("container-support") => {
