@@ -1,7 +1,8 @@
-// `build`: make an image from Apple's restore image and this Mac's Xcode, with nobody at a screen (docs/design/macos-guests.md,
-// D76). Started as root by `oarbank-node macos-guest build`, which has checked the Mac and the arguments. Everything
-// happens in a directory beside the finished images, whose name no image can have; it becomes the image by a rename,
-// after a clone of it has started and answered as a job would find it.
+// `build`: make an image from Apple's restore image and this Mac's Xcode, with nobody at a screen
+// (docs/design/macos-guests.md, D76). Started as root, in a job of launchd's system domain, by `oarbank-node macos-guest
+// build`, which has checked the Mac and the arguments (guest_job.rs says why a job). Everything happens in a directory
+// beside the finished images, whose name no image can have; it becomes the image by a rename, after a clone of it has
+// started and answered as a job would find it.
 import Foundation
 import Virtualization
 
@@ -16,8 +17,7 @@ final class Build {
     private init(_ o: BuildOptions) throws {
         self.o = o
         staging = "\(o.guests)/.build-\(o.name)"
-        held = open("\(o.guests)/.lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
-        guard held >= 0, flock(held, LOCK_EX | LOCK_NB) == 0 else { throw WireError("another image is being built") }
+        held = try Setup.buildLock(o.guests)
     }
 
     static func run(_ o: BuildOptions) -> Never {

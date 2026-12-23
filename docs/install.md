@@ -423,6 +423,9 @@ oarbank-node macos-guest list
 sudo oarbank-node macos-guest remove xcode                 # refused while a guest runs from it
 ```
 
+The images are in `/Library/Oarbank/guests`. The build runs as a system job for as long as its command does: Ctrl-C, or
+a closed terminal, ends it and deletes what it had made.
+
 After an update of Xcode, build the image again under the same name: the new one takes the old one's place once it is
 complete. Removing the node keeps the images; `oarbank-uninstall --purge` deletes them.
 

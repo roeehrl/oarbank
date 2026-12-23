@@ -57,7 +57,7 @@ logged in, with a small program of our own on Virtualization.framework:
   the network. With `guest_only` this is exact; without it, the limits D66 discloses for the account still apply.
 - **D76, images are built on the Mac that uses them.** `sudo oarbank-node macos-guest build <name>` makes one from
   Apple's restore image and the Mac's Xcode, with named simulator runtimes, warmed once. Root-owned, under
-  `/Library/Application Support/Oarbank/guests/<name>/`. They are never uploaded or copied between Macs: they hold
+  `/Library/Oarbank/guests/<name>/`. They are never uploaded or copied between Macs: they hold
   Apple's software. The result records the image's build id and its macOS and Xcode versions.
 - **D77, limits.** The framework runs at most two macOS guests at once: a node with an image offers the pool
   `macos_guest` with two tokens, and a stage that uses a guest reserves one beside its host session. The stage's

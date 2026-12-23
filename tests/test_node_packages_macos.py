@@ -932,27 +932,38 @@ def test_the_package_has_the_guest_program_on_apple_silicon_only():
     assert "run: scripts/build-macos-guest.sh test" in ci
 
 
-def test_the_uninstaller_keeps_the_images_of_guests_unless_it_purges():
+@pytest.mark.skipif(sys.platform == "win32", reason="a macOS shell script")
+def test_the_uninstaller_keeps_the_images_of_guests_unless_it_purges(tmp_path):
     text = UNINSTALL.read_text(encoding="utf-8")
-    start = text.index('    guests="/Library/Application Support/Oarbank/guests"')
-    block = text[start:text.index("    esac\n", start) + len("    esac\n")]
+    start, end = text.index("    guests=/Library/Oarbank/guests\n"), text.index("    /usr/sbin/pkgutil --forget")
+    assert text.count("rm -rf /Library/Oarbank") == 2 and "rm -rf /Library/Oarbank" not in text[:start] + text[end:]
+    assert '/bin/launchctl bootout "system/$BUILD"' in text[:start]
+    launcher = REPO / "rust/crates/oarbank-launcher/src"
+    label = re.search(r'LABEL: &str = "(.+)";', (launcher / "guest_job.rs").read_text(encoding="utf-8"))[1]
+    assert f"BUILD={label}\n" in text
+    assert 'GUEST_IMAGES: &str = "/Library/Oarbank/guests";' in (launcher / "host_session/os.rs").read_text(encoding="utf-8")
+    top = tmp_path / "Oarbank"
 
-    def run(tmp: Path, *args: str) -> tuple[bool, str]:
-        images = tmp / "guests"
-        (images / "xcode").mkdir(parents=True, exist_ok=True)
-        script = block.replace("/Library/Application Support/Oarbank/guests", str(images))
-        r = subprocess.run(["sh", "-eu", "-c", script, "sh", *args], capture_output=True, text=True)
+    def run(*args: str, images: bool = True) -> tuple[list[str], str]:
+        for d in ("bin/runtime", "share", *(["guests/xcode"] if images else [])):
+            (top / d).mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(["sh", "-eu", "-c", text[start:end].replace("/Library/Oarbank", str(top)), "sh", *args], capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
-        return images.exists(), r.stdout
+        return sorted(p.name for p in top.iterdir()) if top.exists() else [], r.stdout
 
-    if sys.platform == "win32":
-        return
-    import tempfile
-    with tempfile.TemporaryDirectory() as d:
-        kept, said = run(Path(d))
-        assert kept and "stay in" in said
-        assert run(Path(d), "--purge", "--dry-run") == (True, "")
-        assert run(Path(d), "--purge") == (False, "")
+    kept, said = run()
+    assert kept == ["guests"] and (top / "guests/xcode").is_dir() and "stay in" in said
+    assert run("--purge", "--dry-run")[0] == ["guests"]
+    assert run("--purge") == ([], "")
+    assert run(images=False) == ([], "")
+
+
+def test_an_upgrade_leaves_the_images_of_guests_alone():
+    # Installer removes only what the previous package's bill of materials lists; nothing of ours may do more
+    for f in (POSTINSTALL, PACKAGE, REPO / "rust/crates/oarbank-launcher/src/update.rs"):
+        assert "Oarbank/guests" not in f.read_text(encoding="utf-8"), f
+    assert not re.search(r"rm\b.*Oarbank", POSTINSTALL.read_text(encoding="utf-8"))
+    assert "/Library/Oarbank" not in (REPO / "rust/crates/oarbank-launcher/src/update.rs").read_text(encoding="utf-8")
 
 
 @pytest.mark.skipif(not os.environ.get("OARBANK_NODE_PKG"),
@@ -970,6 +981,7 @@ def test_a_built_node_package_holds_the_app_the_join_window_and_the_policy_job(t
               "./Library/LaunchDaemons/dev.codonic.oarbank.agent.helper.plist", "./Library/Oarbank/bin/oarbank-node-helper"):
         assert f in files, f
     assert not any("/Library/Oarbank/etc" in f or "/._" in f for f in files)
+    assert not any(f.startswith("./Library/Oarbank/guests") for f in files)       # the administrator's, not the package's
     subprocess.run(["pkgutil", "--expand-full", str(pkg), str(tmp_path / "x")], check=True)
     comp = next((tmp_path / "x").glob("*.pkg"))
     bom = subprocess.run(["lsbom", str(comp / "Bom")], capture_output=True, text=True, check=True).stdout

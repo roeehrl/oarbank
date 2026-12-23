@@ -362,8 +362,8 @@ fn allocated(m: &std::fs::Metadata) -> u64 {
     m.len()
 }
 
-/// The images an administrator built (macos_guest.rs): root's, one directory each.
-pub const GUEST_IMAGES: &str = "/Library/Application Support/Oarbank/guests";
+/// The images an administrator built (macos_guest.rs): root's, one directory each, below directories that are all root's.
+pub const GUEST_IMAGES: &str = "/Library/Oarbank/guests";
 
 /// The disk of a slot's macOS guest, below its home (deploy/macos/guest/Control.swift makes it).
 pub const GUEST_DISK: &str = ".oarbank-guest/disk.img";

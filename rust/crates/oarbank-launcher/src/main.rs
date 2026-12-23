@@ -10,6 +10,8 @@
 
 #[cfg_attr(not(windows), allow(dead_code))]
 mod container_support;
+#[cfg(target_os = "macos")]
+mod guest_job;
 mod host_session;
 #[cfg(target_os = "macos")]
 mod macos_guest;
