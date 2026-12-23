@@ -758,8 +758,8 @@ def _end_superseded(db: DB, node_id: str, module: str, generation: int, why: str
     """A certification ended (a new generation passed its goldens, or the goldens failed): end the node's live attempts of
     the module granted under another one. complete() would refuse their results (release_invalid), so they stop now and
     their jobs return to the queue, uncharged. Re-certification itself ends nothing: the certification an attempt was
-    granted under stands until this (or a revocation) ends it (S8). Golden jobs and stages that need no certification
-    never depended on it."""
+    granted under stands until this (or a revocation) ends it (S8), and a periodic check that passes on the same
+    software confirms it (_certify). Golden jobs and stages that need no certification never depended on it."""
     for a in db.q("SELECT a.attempt_id, a.cert_generation, a.module_version, j.stage FROM attempts a "
                   "JOIN jobs j ON j.job_id=a.job_id WHERE a.node_id=? AND a.state='live' AND j.module=? AND j.kind!='golden'",
                   (node_id, module)):
@@ -775,8 +775,11 @@ def queue_goldens(db: DB, node_id: str, module: str):
     set out of process after the commit and queues the jobs (module IPC never holds the write lock)."""
     _cancel_goldens(db, node_id, module, "superseded")      # a new set replaces any stale one (F6)
     prev = node_modules(db.one("SELECT modules_json FROM nodes WHERE node_id=?", (node_id,))).get(module, {})
+    # whether the certification stood until now, so that passing again on the same software may confirm it (_certify);
+    # after a failed doctor, a failed golden or a revocation it does not
+    stood = prev.get("state") == "certified" or (prev.get("state") == "certifying" and bool(prev.get("stood")))
     _set_module_state(db, node_id, module, state="certifying", generation=prev.get("generation", 0), reason=None,
-                      certifying_since=now(), goldens_pending=True)
+                      certifying_since=now(), goldens_pending=True, stood=stood)
 
 
 def run_pending_goldens(db: DB, node_id: str | None = None) -> int:
@@ -832,15 +835,23 @@ def _insert_goldens(db: DB, node_id: str, module: str, goldens: list[dict], vers
 
 def _certify(db: DB, node_id: str, module: str, note: str = ""):
     node = db.one("SELECT * FROM nodes WHERE node_id=?", (node_id,))
-    gen = int(db.get_state("cert_counter", 0)) + 1
-    db.set_state("cert_counter", gen)
     fp = platforms.facts_platform(jl(node["facts_json"], {}))
     digest = (releases.composition_of(db, node["release_id"]).get(module) or {}).get("digest")
     from . import containers
     # with containers off the node certified only its stages that need none: turning them on certifies it again
-    _set_module_state(db, node_id, module, state="certified", generation=gen, release=node["release_id"], digest=digest,
-                      platform=fp["platform"], os_version=fp["os_version"], certified_at=now(), reason=None, golden_failures=0,
-                      containers_off=containers.mode(node) == "off")
+    what = {"release": node["release_id"], "digest": digest, "platform": fp["platform"], "os_version": fp["os_version"],
+            "containers_off": containers.mode(node) == "off"}
+    prev = node_modules(node).get(module, {})
+    # The goldens passed again on exactly what the standing certification covers (the periodic check): it is confirmed
+    # under its own generation, and the attempts granted under it keep running and deliver. Anything else certified is
+    # a new certification, which ends the attempts granted under the old one.
+    if prev.get("stood") and (prev.get("generation") or 0) > 0 and all(k in prev and prev[k] == v for k, v in what.items()):
+        gen = prev["generation"]
+    else:
+        gen = int(db.get_state("cert_counter", 0)) + 1
+        db.set_state("cert_counter", gen)
+    _set_module_state(db, node_id, module, state="certified", generation=gen, certified_at=now(), reason=None,
+                      golden_failures=0, stood=False, **what)
     _end_superseded(db, node_id, module, gen, "certification_superseded")
     db.x("UPDATE nodes SET cert_os_version=? WHERE node_id=?", (fp["os_version"], node_id))
     db.x("UPDATE nodes SET breaker_failures=0 WHERE node_id=?", (node_id,))

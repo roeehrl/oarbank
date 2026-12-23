@@ -431,6 +431,54 @@ def test_a_canary_re_certifies_around_live_work_and_a_coordinator_update_may_pro
     assert invariants.check_all(db) == [] and self_test_of(db, tmp_path / "after")["ok"]
 
 
+def pass_goldens(db, n):
+    goldens = claim(db, n)
+    assert goldens and {g["kind"] for g in goldens} == {"golden"}
+    for g in goldens:
+        core.complete(db, fresh(db, n), g["attempt_id"], golden_result(g, db))
+
+
+def test_the_periodic_check_confirms_the_certification_and_ends_no_work(db, fake_clock):
+    """Every RECERT_EVERY the goldens run again. Passing on the same software confirms the certification: the attempts
+    granted under it, before the check, keep running and their results count (a job longer than the time left to the
+    next check could otherwise never finish)."""
+    from oarbank.coordinator import config as C, invariants
+    n = certify(db, enrolled_node(db, "steady")[1])
+    before = state(db, n)
+    beat = lambda: core.heartbeat(db, fresh(db, n), {"capacity": CAPACITY, "doctor": DOCTOR_OK, "ready_datasets": READY,
+                                                    "attempts": []})
+    fake_clock.advance(C.RECERT_EVERY - 30)
+    create_study(db, "s", [], SCENES[:3], {"label": "base", "params": PARAMS})
+    beat()
+    live = claim(db, n, 2)
+    assert live and {g["kind"] for g in live} == {"eval"}
+    fake_clock.advance(40)
+    beat()
+    assert (state(db, n)["state"], state(db, n)["generation"]) == ("certifying", before["generation"])
+    pass_goldens(db, n)
+    after = state(db, n)
+    assert (after["state"], after["generation"]) == ("certified", before["generation"])
+    assert after["certified_at"] > before["certified_at"]                        # the next check is RECERT_EVERY away
+    assert {a["state"] for a in attempts_of(db, live)} == {"live"}
+    assert not core.heartbeat(db, fresh(db, n), {"capacity": CAPACITY, "attempts": [], "ready_datasets": READY})["revoke"]
+    assert invariants.check_all(db) == []
+
+
+def test_a_certification_that_did_not_stand_is_not_confirmed(db):
+    """After a manual re-certification (which discards it) or a failed doctor, passing the goldens is a new certification."""
+    n = certify(db, enrolled_node(db, "again")[1])
+    gen = state(db, n)["generation"]
+    core.recertify(db, n["node_id"], "owner")
+    certify(db, fresh(db, n))
+    assert state(db, n)["generation"] > gen
+    gen = state(db, n)["generation"]
+    core._set_module_state(db, n["node_id"], "relay", state="doctor_failed")
+    core.queue_goldens(db, n["node_id"], "relay")
+    core.run_pending_goldens(db, n["node_id"])
+    pass_goldens(db, n)
+    assert state(db, n)["state"] == "certified" and state(db, n)["generation"] > gen
+
+
 def test_s8_and_the_self_test_still_catch_work_that_runs_uncertified(db, tmp_path):
     """Re-certification spares only the attempts granted under the certification: an attempt granted while the node was
     certifying, or one recording a version its node's release did not carry (an uncertified canary), is a violation,
