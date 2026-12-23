@@ -409,13 +409,16 @@ you do all three:
 
 `oarbank host-session list` shows every node's pools and assignments. The `host_sessions` setting off (Settings,
 Network; a managed policy can force it) ends every session on the node. After each attempt every process of the
-account is killed and its home is wiped. A session has no GUI login: tests hosted by a Mac app and UI tests need a
-macOS guest.
+account is killed and its home is wiped. A session has no GUI login: Mac tests hosted by an app and UI tests run in a
+macOS guest instead.
 
-**macOS guests** ([design/macos-guests.md](design/macos-guests.md)) are virtual machines in which a module's host-session
-commands run with a graphical login, from an image you build once on the Mac that uses it (Apple silicon, macOS 27 or
-later, a system install, Xcode, 50 GB free and 20 GB more for each simulator; most of an hour, with nobody at the
-screen):
+#### macOS guests
+
+A module may name **macOS guest images** in the same request ([design/macos-guests.md](design/macos-guests.md)): its
+commands may then run in a fresh macOS virtual machine with its own desktop, cloned from an image for the attempt and
+deleted with it. The approval names the images, and says "in fresh macOS virtual machines only" for a module that runs
+nothing on the pool's accounts. Build each image once on every Mac that should run it (Apple silicon, macOS 27 or later,
+a system install, Xcode, 50 GB free and 20 GB more for each simulator); nobody needs to be at the screen:
 
 ```sh
 sudo oarbank-node macos-guest build xcode --runtime ios    # from Apple's restore image and this Mac's Xcode
@@ -424,10 +427,12 @@ sudo oarbank-node macos-guest remove xcode                 # refused while a gue
 ```
 
 The images are in `/Library/Oarbank/guests`. The build runs as a system job for as long as its command does: Ctrl-C, or
-a closed terminal, ends it and deletes what it had made.
+a closed terminal, ends it and deletes what it had made. After an update of Xcode, build the image again under the same
+name: the new one takes the old one's place once it is complete. Removing the node keeps the images;
+`oarbank-uninstall --purge` deletes them.
 
-After an update of Xcode, build the image again under the same name: the new one takes the old one's place once it is
-complete. Removing the node keeps the images; `oarbank-uninstall --purge` deletes them.
+`oarbank host-session list`, `oarbank node show <node>` and the node page show each node's images; a job waits with
+`MACOS_GUEST_IMAGE_MISSING` where one is missing. A Mac runs at most two guests at a time.
 
 ## Updating
 

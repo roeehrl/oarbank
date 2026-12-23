@@ -415,6 +415,9 @@ def clock_offset(body: dict, t: float, prev: float | None) -> float | None:
 def hello(db: DB, node: dict, body: dict) -> dict:
     t = now()
     facts = dict(body.get("facts") or {})
+    if isinstance(facts.get("host_session"), dict):
+        from . import hostsessions
+        facts["host_session"] = hostsessions.clean_facts(facts["host_session"])
     live = [int(a) for a in body.get("live_attempts") or []]
     if facts.get("platform"):
         releases.ensure(db, platforms.facts_platform(facts)["platform"])     # a platform the fleet has no release for yet
@@ -1040,13 +1043,14 @@ def _other_node_can_take(db: DB, j: dict, nid: str) -> bool:
     f = _job_facts(db, j)
     disputed = set(f["dispute"].get("nodes", []))
     res = jl(j["resources_json"], {})
+    from . import hostsessions
     for n in db.q("SELECT node_id, platform, release_id, modules_json, capacity_json, settings_json, doctor_json, facts_json FROM nodes "
                   "WHERE lifecycle='ready' AND node_id!=?", (nid,)):
         if n["node_id"] in failed or n["node_id"] in disputed or not predicates.platform_fits(f, n["platform"]) \
                 or predicates.retry_max(f, n["platform"]) <= j["exec_failures"]:
             continue
         # it must be able to run it at all: a call-only worker cannot take a score job (sim finding)
-        if _module_serves(n, f) and _pools_fit(n, res) \
+        if _module_serves(n, f) and _pools_fit(n, res) and hostsessions.guests_fit(db, n, j["module"], res) \
                 and predicates.capabilities_fit(f, predicates.node_capabilities(n, j["module"])) \
                 and predicates.gpu_apis_fit(f, n["platform"], predicates.node_gpu_apis(n)):
             return True
@@ -1122,6 +1126,7 @@ def node_view_for_claim(db: DB, node: dict, offered: set, ready: set, free_cpu: 
         pool_jobs_only=bool(body.get("pool_jobs_only")),
         open_network_off=_open_network_off(db, node),
         host_session_pools=lambda: hostsessions.pool_states(db, node),
+        guest_images=lambda m: hostsessions.guest_images(db, node, m),
         gpu_cap=None if body.get("gpu_jobs") is None else int(body["gpu_jobs"]), gpu_use=_gpu_usage(db, nid, node.get("platform")),
         paused=frozenset(str(s) for s in body.get("paused") or ()), paused_by=body.get("paused_by"),
         # D71: the agent's full speed (an agent that does not say is never at full speed), the live attempts of each
@@ -1427,11 +1432,12 @@ def _retry_possible(db: DB, j: dict) -> bool:
     retry (stages[].retry.max_attempts, for that node's platform) above the job's failures."""
     f = _job_facts(db, j)
     res = jl(j["resources_json"], {})
+    from . import hostsessions
     for n in db.q("SELECT node_id, platform, release_id, modules_json, capacity_json, settings_json, doctor_json, facts_json "
                   "FROM nodes WHERE lifecycle='ready'"
                   + (" AND node_id=?" if j["target_node"] else ""), (j["target_node"],) if j["target_node"] else ()):
         if (predicates.retry_max(f, n["platform"]) > j["exec_failures"] and predicates.platform_fits(f, n["platform"])
-                and _module_serves(n, f) and _pools_fit(n, res)):
+                and _module_serves(n, f) and _pools_fit(n, res) and hostsessions.guests_fit(db, n, j["module"], res)):
             return True
     return False
 
@@ -1542,9 +1548,12 @@ def _can_serve(st: dict) -> bool:
 def _node_pools(node: dict):
     """Pools a node may be scheduled against: its report (none until its first heartbeat), except that pools provided
     only by services the owner disabled on the node are zero, whatever it reports (e.g. it can see a VM another agent
-    on the same machine runs), and so are the agent's container pools where the owner set containers = off."""
-    from . import containers
+    on the same machine runs), and so are the agent's container pools where the owner set containers = off. A node never
+    counts more macOS guests than macOS runs at once, whatever it reports."""
+    from . import containers, hostsessions
     cap = (jl(node.get("capacity_json"), {}) or {}).get("pools") or {}
+    if hostsessions.GUEST_POOL in cap:
+        cap = {**cap, hostsessions.GUEST_POOL: min(int(cap[hostsessions.GUEST_POOL] or 0), hostsessions.MAX_GUESTS_LIVE)}
     off = modcalls.pools_of_disabled(node_disabled_services(node)) | containers.pools_off(node)
     return {**cap, **{p: 0 for p in off}} if off else cap
 
@@ -1576,11 +1585,13 @@ def _eligible_nodes(db: DB, j: dict, exclude: set, cmp: dict | None = None) -> i
     APIs and run it where it may run (predicates.platform_fits: its stage, platforms, unit class and comparison class),
     outside `exclude`. `cmp`: the comparison class {scope, class} to use instead of the job's own dispute's (a replica
     about to be queued)."""
+    from . import hostsessions
     res, f = jl(j["resources_json"], {}), _job_facts(db, j, cmp=cmp)
-    return sum(1 for n in db.q("SELECT node_id, platform, modules_json, capacity_json, settings_json, doctor_json FROM nodes "
+    return sum(1 for n in db.q("SELECT node_id, platform, modules_json, capacity_json, settings_json, doctor_json, facts_json FROM nodes "
                                "WHERE lifecycle='ready'")
                if n["node_id"] not in exclude and _can_serve((jl(n["modules_json"], {}) or {}).get(j["module"], {}))
-               and _pools_fit(n, res) and predicates.capabilities_fit(f, predicates.node_capabilities(n, j["module"]))
+               and _pools_fit(n, res) and hostsessions.guests_fit(db, n, j["module"], res)
+               and predicates.capabilities_fit(f, predicates.node_capabilities(n, j["module"]))
                and predicates.gpu_apis_fit(f, n["platform"], predicates.node_gpu_apis(n))
                and predicates.platform_fits(f, n["platform"]))
 

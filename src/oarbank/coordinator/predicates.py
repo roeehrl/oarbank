@@ -63,6 +63,7 @@ class NodeView:
     pool_jobs_only: bool = False
     open_network_off: bool = False   # the open network kill switch or setting (D70): no open host session here
     host_session_pools: object = None  # () -> hostsessions.pool_states(node): read only when a host-session pool is missing
+    guest_images: object = None       # module -> (the guest images its version here names, those missing): read only for a job that reserves one
     gpu_cap: int | None = None        # the agent's gpu_jobs ceiling (None: not limited)
     gpu_use: int = 0                  # live GPU attempts on the node
     paused: frozenset = frozenset()   # the work active protection rules pause there (all, cpu, gpu, io): none of it is granted
@@ -361,7 +362,8 @@ def placement(job: dict, nv: NodeView, now: float, *, dep_done: bool, campaign_s
                     return out
         for p in res.get("needs_pools") or []:
             out.append(R(f"pool({p}) exists", "POOL_ABSENT", int(nv.pool_cap.get(p, 0)) > 0, nv.pool_cap.get(p, 0), "> 0"))
-        for p, k in (res.get("pools") or {}).items():
+        # a guest runs in the job's host session, so what keeps the session off the node comes first
+        for p, k in sorted((res.get("pools") or {}).items(), key=lambda x: x[0] == hostsessions.GUEST_POOL):
             free = int(nv.pool_cap.get(p, 0)) - nv.pool_use.get(p, 0)
             hs = hostsessions.pool_of(p)
             if hs is not None:                             # a host session (docs/design/host-sessions.md)
@@ -372,6 +374,12 @@ def placement(job: dict, nv: NodeView, now: float, *, dep_done: bool, campaign_s
                     return out
                 out.append(R(f"host session slot free ({hs}) >= {k}", "HOST_SESSION_BUSY", free >= int(k), free, int(k)))
                 continue
+            if p == hostsessions.GUEST_POOL:               # a macOS guest (docs/design/macos-guests.md)
+                want, missing = nv.guest_images(mod) if nv.guest_images else \
+                    hostsessions.missing_images(nv.node, job.get("host_session"))
+                if missing:
+                    out.append(R("macOS guest images", "MACOS_GUEST_IMAGE_MISSING", False, missing, want))
+                    return out
             out.append(R(f"pool({p}) >= {k}", "POOL_EXHAUSTED", free >= int(k), free, int(k)))
         return out
 

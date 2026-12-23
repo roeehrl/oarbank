@@ -185,3 +185,20 @@ def test_the_pool_form_becomes_operation_params():
 def test_remedies_for_the_pool_operations_open_the_card():
     for op in POOL_OPS:
         assert views.REMEDY_FORMS[op][0] == "/nodes/{node}#host-sessions"
+
+
+def test_the_card_lists_the_macos_guest_images(env):
+    """docs/design/macos-guests.md: an image shows the card even without a pool, and what the node wrote is escaped."""
+    db, nid = env["db"], env["node"]["node_id"]
+    image = {"name": "xcode", "build": "b1", "macos": "27.3.1", "xcode": "27.3", "runtimes": ["iOS 27.3", "<b>x</b>"],
+             "built_at": 1.7e9, "bytes": 41e9}
+    hs = {"supported": True, "helper": "running", "assigned": [], "pools": [], "guests": [image, {"name": "bare"}]}
+    db.x("UPDATE nodes SET facts_json=? WHERE node_id=?", (json.dumps({**FACTS, "host_session": hs}), nid))
+    page = card(env, nid)
+    got = page.split('id="guest-xcode"', 1)[1].split("</tr>", 1)[0]
+    for want in ("27.3.1", "<td>27.3</td>", "iOS 27.3, &lt;b&gt;x&lt;/b&gt;", "b1", "41 GB"):
+        assert want in got, (want, got)
+    assert "not reported" in page.split('id="guest-bare"', 1)[1].split("</tr>", 1)[0]
+    assert "0 of 2 guests reserved now" in page
+    report(db, nid, [pool("hand", 1)])
+    assert "macos-guests" not in card(env, nid)

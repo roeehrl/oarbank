@@ -90,14 +90,15 @@ def _waiting(db: DB, nid: str, t: float) -> list[dict]:
 def _could_run(db: DB, node: dict, j: dict) -> bool:
     """Whether the node could run the job once its runtime is up: what claim checks of the node, except the containers
     pool itself (a starting runtime offers none yet) and its free tokens and capacity now."""
-    from . import core, predicates
+    from . import core, hostsessions, predicates
     if j["kind"] == "golden":
         return j["target_node"] == node["node_id"]
     f = core._job_facts(db, j)
     return (core._module_serves(node, f) and predicates.platform_fits(f, node.get("platform"))
             and predicates.capabilities_fit(f, predicates.node_capabilities(node, j["module"]))
             and predicates.gpu_apis_fit(f, node.get("platform"), predicates.node_gpu_apis(node))
-            and core._pools_fit(node, _without_containers(jl(j["resources_json"], {}))))
+            and core._pools_fit(node, _without_containers(jl(j["resources_json"], {})))
+            and hostsessions.guests_fit(db, node, j["module"], jl(j["resources_json"], {})))
 
 
 def _without_containers(res: dict) -> dict:

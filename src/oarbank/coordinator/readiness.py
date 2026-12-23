@@ -120,6 +120,12 @@ def _stage_reasons(name: str, stage, node: dict, tool_ids: set, has_release: boo
     hs = hostsessions.request_of(man) if man is not None else None
     if hs and hostsessions.POOL in need:
         need[hostsessions.pool_key(hs["pool"])] = need.pop(hostsessions.POOL)
+    missing = hostsessions.missing_images(node, hs)[1] if hostsessions.GUEST_POOL in need else []
+    if missing:                                      # without an image the node offers no guest: the image is the reason
+        need.pop(hostsessions.GUEST_POOL)
+        out.append(f"no macOS guest image {', '.join(missing)} on this node: build "
+                   f"{'it' if len(missing) == 1 else 'them'} there ("
+                   + "; ".join(f"`sudo oarbank-node macos-guest build {i}`" for i in missing) + ")")
     for p, k in sorted(need.items()):
         if int(pools.get(p, 0)) >= int(k):
             continue

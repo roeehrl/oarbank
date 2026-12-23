@@ -216,7 +216,8 @@ def requests(manifest, bundle) -> dict:
         out["inbound"] = sorted(inbound_entries(sb), key=lambda x: x["name"])
     hs = getattr(sb, "host_session", None)
     if hs is not None:                                # host sessions (docs/design/host-sessions.md): the highest trust
-        out["host_session"] = {"pool": hs.pool, "network": hs.network}     # `open` is in network_open (D70)
+        from . import hostsessions                    # with its guest images, when it names any; `open` is in network_open (D70)
+        out["host_session"] = hostsessions.request_of(manifest)
     return out
 
 
@@ -278,8 +279,15 @@ def describe(req: dict) -> str:
     if hs:
         net = {"none": "no network", "allowlist": "network only to the module's allow list, through the agent's proxy",
                "open": "network to ANY address but loopback and link-local"}.get(hs.get("network"), hs.get("network"))
-        out.append(f"HIGHEST TRUST: runs commands OUTSIDE the sandbox as a local account of pool {hs['pool']} on nodes the "
-                   f"owner assigns ({net}; ICMP and virtual machines' own traffic unfiltered)")
+        guests = hs.get("guests") or []               # macOS guests (docs/design/macos-guests.md, D73)
+        images = f"image{'s' if len(guests) != 1 else ''} {', '.join(guests)}"
+        if hs.get("guest_only"):
+            out.append(f"HIGHEST TRUST: runs commands OUTSIDE the sandbox, in fresh macOS virtual machines only ({images}; "
+                       f"{net}), started by a local account of pool {hs['pool']} on nodes the owner assigns")
+        else:
+            out.append(f"HIGHEST TRUST: runs commands OUTSIDE the sandbox as a local account of pool {hs['pool']}"
+                       + (f", and in fresh macOS virtual machines ({images})," if guests else "")
+                       + f" on nodes the owner assigns ({net}; ICMP and virtual machines' own traffic unfiltered)")
     net = req.get("net") or {}
     if net.get("mode") == "egress-allowlist":
         out.append("network egress to " + ", ".join(net.get("allow") or []))

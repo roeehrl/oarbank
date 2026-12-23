@@ -1016,6 +1016,8 @@ def node_show(target: str, as_json: bool = False):
         print(f"    missing {m.get('what')}: {m.get('detail')}" + (f"; fix: {m['fix']}" if m.get("fix") else ""))
     if d.get("containers_line"):
         print(f"  container runtime: {d['containers_line']}")
+    for g in d.get("macos_guests") or []:
+        print(f"  macOS guest image {g['name']}: {g['text']}")
     if not d["services"]:
         print("  services: none reported")
     for sv in d["services"]:
@@ -2075,7 +2077,7 @@ def cmd_host_session(a):
             print(json.dumps(v, indent=1, default=str))
             return
         if not v["nodes"]:
-            print("no node reports a host-session pool or has an assignment (oarbank host-session assign <node> <module>)")
+            print("no node reports a host-session pool or a macOS guest image or has an assignment (oarbank host-session assign <node> <module>)")
         for d in v["nodes"]:
             off = "" if d["enabled"] else " (host_sessions is off here)"
             print(f"{d['hostname']} ({d['node_id']}){off}: {d['summary']}")
@@ -2086,6 +2088,8 @@ def cmd_host_session(a):
             for r in d.get("pools") or []:
                 if r["state"] != "local":
                     print(_pool_line(r))
+            for g in d.get("guests") or []:
+                print(f"  macOS guest image {g['name']}: {g['text']}")
         return
     if len(words) != 2:
         sys.exit(f"oarbank host-session {a.action} <node> <module>")

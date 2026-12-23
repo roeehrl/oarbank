@@ -78,6 +78,9 @@ CODES: list[ReasonCode] = [
     C("HOST_SESSION_OPEN_NETWORK_OFF", "job_pending", "Open network is off on this node (the owner's kill switch or the "
       "open_network setting): its open host sessions run elsewhere", remedies=["network.resume_open", "settings.apply"]),
     C("HOST_SESSION_BUSY", "job_pending", "Every slot of host-session pool {pool} is in use ({free} free): the job waits"),
+    # macOS guests (docs/design/macos-guests.md): after the host session's own reasons
+    C("MACOS_GUEST_IMAGE_MISSING", "job_pending", "Module {module} runs commands in macOS guests, and an image it names is "
+      "missing: {images}; an administrator builds it on the Mac (sudo oarbank-node macos-guest build <name>)"),
     C("INSUFFICIENT_CPU", "job_pending", "Needs {need} cores, {free} allocatable"),
     C("INSUFFICIENT_MEM", "job_pending", "Needs {need} GB, {free} GB allocatable"),
     C("USER_CAP_BINDING", "job_pending", "Owner cap {cap} is binding", remedies=["settings.apply"]),
