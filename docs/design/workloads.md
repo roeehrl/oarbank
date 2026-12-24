@@ -155,7 +155,7 @@ arrived. Then the agent:
 3. runs `<exec> run` through the sandbox launcher in a lasting process container (`sys::spawn_workload`), with
    `OARBANK_WORKLOAD`, `OARBANK_WORKLOAD_RUN`, `OARBANK_MODULE_DATA`, `OARBANK_CONTROL_FILE`, `OARBANK_EVENTS_FILE`,
    `OARBANK_SECRETS_FILE` (when it has secrets), `OARBANK_SETTINGS_FILE`, `OARBANK_TOOLS_FILE`, `OARBANK_LIMITS_FILE`,
-   `OARBANK_NODE_ID`, `OARBANK_SEAT_ID` and `OARBANK_SEAT_FENCE`, the egress proxy for an allowlist, the control event on
+   `OARBANK_NODE_ID`, `OARBANK_SEAT_ID` and `OARBANK_SEAT_FENCE`, the egress proxy for an allowlist (on one port for as long as the run lasts: the next agent takes the port over, and starts a workload again when it cannot; 2.14.1), the control event on
    Windows, and the endpoint channel (`OARBANK_ENDPOINT_CHANNEL`) and the listeners file (`OARBANK_LISTENERS_FILE`) when
    it serves listeners; stdout and stderr go to
    `<home>/logs/workloads/<module>.<name>.log` (appended; kept under 4 MiB, the older part in `.1`);

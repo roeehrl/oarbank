@@ -294,6 +294,8 @@ struct Run {
     record_members: usize,
     job_name: String,
     secret_values: Vec<(String, Value)>,
+    /// The egress proxy's port it was started with: the only one its sandbox lets it reach.
+    proxy_port: Option<u16>,
 }
 
 #[derive(Debug, Default)]
@@ -427,6 +429,8 @@ pub struct WorkloadManager {
     changed: Arc<Changed>,
     ctxs: BTreeMap<String, Arc<Ctx>>,
     proxies: HashMap<String, (Vec<String>, ProxySlot)>,
+    /// Module -> the port of an earlier agent's proxy, which the workloads adopted from it still use.
+    earlier_ports: HashMap<String, u16>,
     node_id: String,
     /// The node's `workloads` setting (a machine's managed policy may force it off).
     allowed: bool,
@@ -489,7 +493,7 @@ impl WorkloadManager {
     pub fn new(layout: Layout, runtime: Runtime, registry: Option<Arc<SpawnRegistry>>) -> Self {
         let _ = std::fs::create_dir_all(layout.state().join("workloads"));
         WorkloadManager { layout, runtime, registry, shared: SharedRef::default(), changed: Arc::default(), ctxs: BTreeMap::new(),
-                          proxies: HashMap::new(), node_id: String::new(), allowed: true, gpu_apis: vec![],
+                          proxies: HashMap::new(), earlier_ports: HashMap::new(), node_id: String::new(), allowed: true, gpu_apis: vec![],
                           disabled_modules: BTreeSet::new(), limits: json!({}), last_scan: None }
     }
 
@@ -573,7 +577,11 @@ impl WorkloadManager {
                             private, run_dir: PathBuf::from(rec["run_dir"].as_str().unwrap_or("")), seat: seat.clone(), fence,
                             deadline, members, channel: None, channel_lost: Arc::default(), adopted: true,
                             started_wall: rec["started_at"].as_f64().unwrap_or(0.0), applied: Applied::default(),
-                            doc: json!({}), record_deadline: deadline, record_members: 0, job_name: name, secret_values: vec![] };
+                            doc: json!({}), record_deadline: deadline, record_members: 0, job_name: name, secret_values: vec![],
+                            proxy_port: rec["proxy_port"].as_u64().and_then(|p| u16::try_from(p).ok()) };
+            if let (Some(p), Some((m, _))) = (run.proxy_port, key.split_once('/')) {
+                self.earlier_ports.insert(m.to_string(), p);
+            }
             let mut w = Wl::new(decl);
             w.phase = Phase::Running;
             w.want = Want { running: true, seat, fence, deadline, ..Default::default() };
@@ -614,8 +622,9 @@ impl WorkloadManager {
         match tokio::runtime::Handle::try_current() {
             Ok(h) => {
                 let (s2, a2, m) = (slot.clone(), allow.clone(), module.to_string());
+                let port = self.earlier_ports.remove(module);
                 h.spawn(async move {
-                    match crate::proxy::start(a2).await {
+                    match crate::proxy::start_at(a2, port).await {
                         Ok(p) => *lock(&s2) = Some(p),
                         Err(e) => warn!(module = %m, error = %e, "cannot start the workloads' egress proxy"),
                     }
@@ -852,8 +861,16 @@ impl WorkloadManager {
                         let Some(run) = w.run.as_ref() else { continue };
                         let moved = w.decl.per_node && (w.want.seat != run.seat || w.want.fence != run.fence);
                         let restart = w.want.restart_seq > w.restart_seq;
-                        if !should || moved || restart {
-                            let why = if restart { "WORKLOAD_RESTART" } else if moved { "WORKLOAD_SEAT_ELSEWHERE" }
+                        // its proxy is gone for good: an earlier agent's whose port could not be had again (or was not
+                        // recorded, before 2.14.1), or one replaced with the module's allow list. Its sandbox reaches no
+                        // other, so it would run on without a network until someone restarted it.
+                        let cut_off = self.ctxs.get(&w.decl.module).and_then(|c| c.proxy.as_ref())
+                            .and_then(|s| lock(s).as_ref().map(|p| p.port)).is_some_and(|p| run.proxy_port != Some(p));
+                        if cut_off && should && !moved && !restart {
+                            info!(workload = %k, "its egress proxy has another port now: restarting it");
+                        }
+                        if !should || moved || restart || cut_off {
+                            let why = if restart || (cut_off && should && !moved) { "WORKLOAD_RESTART" } else if moved { "WORKLOAD_SEAT_ELSEWHERE" }
                                 else if w.hold.is_some() { "WORKLOAD_HELD" } else if w.withdrawn { "WORKLOAD_WITHDRAWN" }
                                 else if w.blocked.is_some() { w.blocked.as_ref().map(|b| b.0).unwrap_or("WORKLOAD_NOT_OFFERED") }
                                 else { "WORKLOAD_UNASSIGNED" };
@@ -1322,7 +1339,7 @@ fn write_record(layout: &Layout, key: &str, run: &mut Run) {
         "seat": run.seat, "fence": run.fence, "deadline": run.deadline, "boot": boot::id(),
         "private": run.private.display().to_string(), "run_dir": run.run_dir.display().to_string(),
         "listeners": run.channel.is_some(), "job": run.job_name, "started_at": run.started_wall,
-        "agent_pid": std::process::id(),
+        "agent_pid": std::process::id(), "proxy_port": run.proxy_port,
     });
     let p = record_path(layout, key);
     let tmp = p.with_extension("tmp");
@@ -1561,7 +1578,7 @@ fn start_inner(e: &Env, ctx: &Ctx, decl: &Decl, want: &Want, secrets: &Map<Strin
     Ok(Run { n, leader, start_us, child: Some(child), control: Some(control), private, run_dir, seat: want.seat.clone(),
              fence: want.fence, deadline: want.deadline, members: vec![], channel, channel_lost, adopted: false,
              started_wall: crate::doctor::now(), applied: Applied::default(), doc: json!({}), record_deadline: None,
-             record_members: 0, job_name: name, secret_values })
+             record_members: 0, job_name: name, secret_values, proxy_port: pol.proxy_port })
 }
 
 /// Whether anything of the run still runs: its leader (as the recorded process), its container, a tracked member.
@@ -2088,6 +2105,59 @@ mod tests {
     fn state(pid: i32) -> String {
         let o = std::process::Command::new("/bin/ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
         String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    /// A workload outlives its agent, and its egress proxy does not: the next agent's proxy takes the same port, which is
+    /// all the workload's environment and sandbox know, and the workload runs on; when something else has the port by
+    /// then, or an agent before 2.14.1 recorded none, the workload is started again with the new one.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_adopted_workload_keeps_its_egress_proxy_or_is_started_again() {
+        #[cfg(target_os = "linux")]
+        if crate::cgroup::root().is_none() {
+            assert!(!crate::cgroup::required_in_tests(), "no delegated cgroup, and OARBANK_TEST_CGROUPS=required");
+            eprintln!("skipped: no delegated cgroup (workloads are not offered here)");
+            return;
+        }
+        let mut fx = Fx::new("proxy", json!({"name": "w", "exec": ["{bundle}/wl.sh"], "stop_timeout_s": 2}));
+        fx.release.modules[0]["sandbox"]["net"] = json!({"mode": "egress-allowlist", "allow": ["example.com"]});
+        let want = json!([{"key": "mod/w", "desired": "running", "restart_seq": 0}]);
+        // the leader and the proxy's port once both are there and the workload has the proxy's
+        let settle = |m: &mut WorkloadManager| -> (i64, u16) {
+            m.set_wanted(&want, boot::now_s());
+            assert!(until(40.0, || {
+                m.tick();
+                let port = m.proxies.get("mod").and_then(|(_, s)| lock(s).as_ref().map(|p| p.port));
+                port.is_some() && lock(&m.shared).w["mod/w"].run.as_ref().is_some_and(|r| r.proxy_port == port)
+            }), "{}", m.report());
+            let port = lock(&m.proxies["mod"].1).as_ref().unwrap().port;
+            (m.report()[0]["pid"].as_i64().unwrap(), port)
+        };
+        let mut m = fx.manager(None);
+        let (leader, port) = settle(&mut m);
+        drop(m);
+        let mut m = fx.manager(None);
+        assert_eq!(settle(&mut m), (leader, port), "the same process, and its proxy where it knows it");
+        drop(m);
+        let taken = until(5.0, || std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+        let other = std::net::TcpListener::bind(("127.0.0.1", port));
+        assert!(taken && other.is_ok(), "the port is still the old proxy's");
+        let mut m = fx.manager(None);
+        let (again, elsewhere) = settle(&mut m);
+        assert!(again != leader && elsewhere != port, "started again, on the new port");
+        // a record from before the port was kept
+        drop(m);
+        let rec = record_path(&fx.layout(), "mod/w");
+        let mut v: Value = serde_json::from_slice(&std::fs::read(&rec).unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("proxy_port");
+        std::fs::write(&rec, v.to_string()).unwrap();
+        let mut m = fx.manager(None);
+        assert_ne!(settle(&mut m).0, again);
+        m.set_wanted(&json!([]), boot::now_s());
+        assert!(until(20.0, || {
+            m.tick();
+            m.running().is_empty()
+        }), "{}", m.report());
     }
 
     /// The whole life of a workload on this OS, through the agent's own code: started sandboxed in its container when
