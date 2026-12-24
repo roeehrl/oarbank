@@ -290,7 +290,9 @@ pub fn probe_main(rest: &[String]) -> Result<i32> {
         }
     };
     let t0 = Instant::now();
-    match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(1000)) {
+    // connect_timeout may answer Ok for a connection the packet filter dropped (its poll wakes with no error to read):
+    // only a socket that has a peer is connected
+    match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(1000)).and_then(|s| s.peer_addr()) {
         Ok(_) => Ok(0),
         Err(e) => {
             eprintln!("host-session-probe: {addr}: {e} after {} ms", t0.elapsed().as_millis());

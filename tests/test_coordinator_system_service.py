@@ -3,6 +3,7 @@ channel outside the home with the owners' group, the setup journal in the person
 directories only: the system paths are pointed into pytest's temporary directory."""
 import os
 import socket
+import subprocess
 import sys
 from pathlib import Path
 
@@ -11,6 +12,8 @@ import pytest
 
 from oarbank import paths, setup
 from oarbank.platform import localchannel
+
+REPO = Path(__file__).resolve().parent.parent
 
 if sys.platform != "win32":
     import grp
@@ -225,3 +228,31 @@ def test_the_installer_adds_root_s_update_runner_and_a_refresh_can_name_the_buil
         assert "systemctl disable --now dev.codonic.oarbank.oarbankd.update.path" in r.stdout
         assert f"rm -f {root}/etc/systemd/system/dev.codonic.oarbank.oarbankd.update.service" in r.stdout
     assert [p for p in root.rglob("*") if not p.is_dir()] == [record]           # a dry run writes nothing
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a shell script")
+def test_reloading_a_service_waits_for_the_old_one_to_go(tmp_path):
+    """launchd refuses the new job (error 5) while the old process is still closing down, which takes a coordinator many
+    seconds: giving up after one more try left a Mac with no coordinator at all."""
+    text = (REPO / "deploy/oarbankd/install-oarbankd.sh").read_text(encoding="utf-8")
+    start = text.index("reload() {")
+    body = text[start:text.index("\n}\n", start) + 3].replace("/bin/launchctl", str(tmp_path / "launchctl"))
+    fake = tmp_path / "launchctl"
+    fake.write_text(f"""#!/bin/sh
+echo "$1" >> {tmp_path}/calls
+[ "$1" = bootstrap ] || exit 0
+[ "$(grep -c bootstrap {tmp_path}/calls)" -gt "$REFUSALS" ] || {{ echo 'Bootstrap failed: 5: Input/output error' >&2; exit 5; }}
+""", encoding="utf-8")
+    fake.chmod(0o755)
+
+    def reload(refusals: int) -> subprocess.CompletedProcess:
+        (tmp_path / "calls").unlink(missing_ok=True)
+        script = 'set -euo pipefail\nrun() { "$@"; }\nsleep() { :; }\nDEFS=/defs\n' + body + "\nreload a.job\necho loaded\n"
+        return subprocess.run(["/bin/bash", "-c", script], env={"PATH": "/usr/bin:/bin", "REFUSALS": str(refusals)},
+                              capture_output=True, text=True)
+
+    r = reload(45)
+    assert (r.returncode, r.stdout, r.stderr) == (0, "loaded\n", "")
+    r = reload(1000)
+    assert r.returncode != 0 and "loaded" not in r.stdout and r.stderr.count("error") == 1      # the last refusal is shown
+    assert text.count("launchctl bootstrap") == 2, "every service goes through reload()"
