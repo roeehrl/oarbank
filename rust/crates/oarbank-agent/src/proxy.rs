@@ -20,7 +20,26 @@ impl Drop for Proxy {
 }
 
 pub async fn start(allow: Vec<String>) -> std::io::Result<Proxy> {
-    let l = TcpListener::bind("127.0.0.1:0").await?;
+    start_at(allow, None).await
+}
+
+/// `start`, on `port` when it can be had: processes that outlived an earlier agent know its proxy by that port, in their
+/// environment and in their sandbox. The earlier agent may still be going away, so it is asked for a few times.
+pub async fn start_at(allow: Vec<String>, port: Option<u16>) -> std::io::Result<Proxy> {
+    let mut l = None;
+    if let Some(p) = port {
+        for _ in 0..10 {
+            if let Ok(x) = TcpListener::bind(("127.0.0.1", p)).await {
+                l = Some(x);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    let l = match l {
+        Some(l) => l,
+        None => TcpListener::bind("127.0.0.1:0").await?,
+    };
     let port = l.local_addr()?.port();
     let allow = Arc::new(allow);
     let task = tokio::spawn(async move {

@@ -41,11 +41,11 @@ The <a href="https://github.com/roeehrl/oarbank-sdk">module SDK</a> is open sour
   <sub>The console with a made-up demo fleet. <a href="https://codonic.dev/apps/oarbank#inside">Watch the 20-second clip on codonic.dev</a>.</sub>
 </p>
 
-> **Release 2.14.0** runs Mac app tests, Mac UI tests and simulator UI tests: a host session's command can run in a fresh
+> **Release 2.14.1** runs Mac app tests, Mac UI tests and simulator UI tests: a host session's command can run in a fresh
 > macOS virtual machine with its own desktop, from an image built on that Mac ([docs/design/macos-guests.md](docs/design/macos-guests.md)).
 > That needs Apple silicon and macOS 27. **Read the [changelog](CHANGELOG.md) before you upgrade.** Installers (macOS pkg
 > for Apple silicon and Intel, deb and rpm, Windows MSI), one-line installers and native coordinator installers are on
-> the [release page](https://github.com/roeehrl/oarbank/releases/tag/v2.14.0). [Get
+> the [release page](https://github.com/roeehrl/oarbank/releases/tag/v2.14.1). [Get
 > started](https://docs.codonic.dev/oarbank/get-started) walks through the setup.
 
 ## What it does
@@ -114,7 +114,7 @@ the reference module above, sums integers and checks each answer.
 
 ## Install
 
-Download the packages for your computers from the [2.14.0 release](https://github.com/roeehrl/oarbank/releases/tag/v2.14.0), check the
+Download the packages for your computers from the [2.14.1 release](https://github.com/roeehrl/oarbank/releases/tag/v2.14.1), check the
 [Requirements](https://docs.codonic.dev/oarbank/operate/requirements), and follow
 [Get started](https://docs.codonic.dev/oarbank/get-started) or [docs/install.md](docs/install.md). To build the
 packages yourself: `scripts/package-macos.sh`, `scripts/package-linux.sh`, `scripts/package-windows.ps1` for agents;
@@ -188,7 +188,7 @@ jobs. If you already run a cluster scheduler on dedicated servers, keep it.
 
 ## FAQ
 
-**Can I install it today?** Yes: the [2.14.0 release](https://github.com/roeehrl/oarbank/releases/tag/v2.14.0) has the installers for macOS, Linux and Windows.
+**Can I install it today?** Yes: the [2.14.1 release](https://github.com/roeehrl/oarbank/releases/tag/v2.14.1) has the installers for macOS, Linux and Windows.
 [Get started](https://docs.codonic.dev/oarbank/get-started) has the requirements and the steps.
 
 **What do I need?** Two or more computers that can reach one another: a Mac, a Linux machine or a Windows PC for the

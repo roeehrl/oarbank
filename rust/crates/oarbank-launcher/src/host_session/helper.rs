@@ -159,10 +159,22 @@ impl Helper {
         self.prove();
     }
 
+    /// Prove the network of every pool that offers no mode yet, on a free slot. At the start, and again every few minutes
+    /// (`retry_loop`): a proof that failed once, for a passing reason or because no slot was free, would otherwise keep
+    /// the pool from every job until the helper's next start. The proof loads rules of its own in place of the leases',
+    /// so it runs only while there are none, and holds their lock: a lease granted meanwhile waits for it, and loads its
+    /// rules, before its first command.
     fn prove(&self) {
+        let nets = self.nets.lock().unwrap();
+        if !nets.is_empty() {
+            return;
+        }
         let pools: Vec<(String, Vec<String>)> = self.reg.lock().unwrap().pools.iter()
             .map(|p| (p.name.clone(), p.slots.iter().map(|s| s.name.clone()).collect())).collect();
         for (pool, slots) in pools {
+            if self.network.lock().unwrap().get(&pool).is_some_and(|m| !m.is_empty()) {
+                continue;
+            }
             let free = slots.iter().find(|s| self.slots.lock().unwrap().state(s) == Some(&State::Free)).cloned();
             let modes = free.and_then(|s| self.slot(&s)).map(|(_, slot, _)| self.os.network_modes(&slot)).unwrap_or_default();
             self.network.lock().unwrap().insert(pool, modes);
@@ -192,6 +204,7 @@ impl Helper {
         let h = self.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(QUARANTINE_RETRY);
+            h.prove();
             let names: Vec<String> = h.slots.lock().unwrap().states().keys().cloned().collect();
             for n in names {
                 if h.slots.lock().unwrap().retry(&n) {
@@ -785,6 +798,23 @@ mod tests {
         send(&mut s, json!({"op": "status"}));
         let st = read_line(&mut r).unwrap();
         assert_eq!((st["supported"].as_bool(), st["pools"][0]["network"].clone()), (Some(true), json!(["none"])));
+    }
+
+    /// A pool whose network could not be proved when the helper started is proved later, but never while a lease's rules
+    /// are loaded: the proof replaces them.
+    #[test]
+    fn an_unproved_network_is_proved_again_only_while_nothing_is_leased() {
+        let (_t, work, data, h) = world(2, &["none"]);
+        wait_free(&h, 2);
+        let (mut s, _r, v) = acquire(&h, &work, &data, "none");
+        assert_eq!(v["ok"], true, "{v}");
+        h.network.lock().unwrap().insert("ci".into(), vec![]);
+        h.prove();
+        assert_eq!(h.status()["pools"][0]["network"], json!([]), "a lease is on: its rules stay");
+        send(&mut s, json!({"op": "release"}));
+        wait_free(&h, 2);
+        h.prove();
+        assert_eq!(h.status()["pools"][0]["network"], json!(["none"]));
     }
 
     /// The owner's release (D72): root asks, the pool's quarantined slots are cleaned again now, not in 5 minutes.

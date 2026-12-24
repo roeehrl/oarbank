@@ -4,6 +4,21 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## 2.14.1 (2026-12-24)
+
+2.14.0 with three fixes found while installing it; 2.14.0 was not published.
+
+- **A coordinator upgrade on macOS waits for the old service to end.** The installer tried to start the new one, tried
+  once more a second later, and gave up, which left the Mac without a coordinator when the old one took longer to close
+  its database. It now tries for two minutes.
+- **A workload keeps its network when the agent restarts.** A workload outlives the agent, but its egress proxy came
+  back on another port, so after every node update a workload with an allow list had no network and still showed as
+  running. The next agent takes the same port over, or starts the workload again when it cannot.
+- **A host-session pool recovers from a failed network proof.** The helper proves its packet filter when it starts. A
+  dropped connection could look like one that got through, and the pool then offered no network mode, so no job, until
+  the helper's next start. The proof now checks that the connection has a peer, is repeated every few minutes while a
+  pool offers no mode, and never runs while a session is on, since it replaces the sessions' rules for a moment.
+
 ## 2.14.0 (2026-12-23)
 
 Mac app tests and UI tests in host sessions. Uses oarbank-sdk 1.10.

@@ -340,6 +340,19 @@ write() {   # path body: root's, 0644
     fi
 }
 
+# Replace a loaded job by the plist now in place. launchd refuses the new one (error 5) for as long as the old process is
+# still going away, and a coordinator closing its database takes many seconds: asked again every second for two minutes,
+# since giving up here leaves the Mac with no coordinator. The last refusal is shown.
+reload() {
+    local n
+    run /bin/launchctl bootout "system/$1" 2>/dev/null || true
+    for ((n = 0; n < 120; n++)); do
+        run /bin/launchctl bootstrap system "$DEFS/$1.plist" 2>/dev/null && return 0
+        sleep 1
+    done
+    run /bin/launchctl bootstrap system "$DEFS/$1.plist"
+}
+
 if [[ "$OS" == Darwin ]]; then
     run install -d -m 0700 "$STATE" "$STATE/logs"
     for job in oarbankd console; do
@@ -352,10 +365,7 @@ if [[ "$OS" == Darwin ]]; then
         fi
         write "$DEFS/$label.plist" "$body"
         [[ $DRY == 1 ]] || chown root:wheel "$DEFS/$label.plist"
-        run /bin/launchctl bootout "system/$label" 2>/dev/null || true
-        # a bootstrap right after a bootout can find the old job still going away (error 5): once more after a moment
-        run /bin/launchctl bootstrap system "$DEFS/$label.plist" 2>/dev/null \
-            || { sleep 1; run /bin/launchctl bootstrap system "$DEFS/$label.plist"; }
+        reload "$label"
     done
     # root's update runner: on oarbankd's request (WatchPaths), and at load to finish an interrupted update. It stops and
     # starts the services above, so it is a job of its own, never reloaded by the runner's own --refresh.
@@ -376,9 +386,7 @@ PL
     write "$DEFS/$UPDATE.plist" "$body"
     [[ $DRY == 1 ]] || chown root:wheel "$DEFS/$UPDATE.plist"
     if [[ "${OARBANK_COORDUPDATE_RUNNING:-}" != 1 ]]; then
-        run /bin/launchctl bootout "system/$UPDATE" 2>/dev/null || true
-        run /bin/launchctl bootstrap system "$DEFS/$UPDATE.plist" 2>/dev/null \
-            || { sleep 1; run /bin/launchctl bootstrap system "$DEFS/$UPDATE.plist"; }
+        reload "$UPDATE"
     fi
 else
     write "$DEFS/dev.codonic.oarbank.oarbankd.service" "$(unit oarbankd on-failure oarbank-coordinator "${OARBANKD[@]}")"
