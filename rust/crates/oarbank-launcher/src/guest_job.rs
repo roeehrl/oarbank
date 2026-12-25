@@ -4,22 +4,29 @@
 //! administrator's command bootstraps a job for this one build, shows what it prints as it comes, ends it when the
 //! person or the terminal goes, answers with its exit status and always boots it out.
 //!
+//! **The build program has to be the job's own process.** macOS refuses the key with the same error to a child of the
+//! job's process, whatever that is (tried on macOS 27.0.1 with this launcher and with /bin/sh; exec'd, both work). So
+//! the launcher becomes the program instead of starting it, and nobody is left to wait for it.
+//!
 //! All of it is in `<images>/.job`, root's alone and gone afterwards: `job.plist` (never in /Library/LaunchDaemons,
-//! where a restart would start it again), `log`, `status` (the exit status, written last) and `running`, which the
-//! job holds locked while it lives. What the job runs is this launcher (`macos-guest build-job`), which starts the
-//! program and keeps its status: launchctl's own report of one is "NOT API" (launchctl(1)).
+//! where a restart would start it again), `log`, `status` (the exit status, which the program writes last, where
+//! `STATUS` in its environment says: launchctl's own report of one is "NOT API", launchctl(1)) and `running`, which the
+//! job holds locked while it lives, and marks once it does. What launchd starts is this launcher (`macos-guest build-job`), which takes the
+//! lock and becomes the program.
 
 use anyhow::{bail, Context, Result};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 pub const LABEL: &str = "dev.codonic.oarbank.agent.guest-build";
+/// Where the program writes its exit status (deploy/macos/guest/Main.swift, `leave`).
+const STATUS: &str = "OARBANK_BUILD_STATUS";
 /// How long the build may take to stop its guest and delete what it made; launchd kills it after that.
 const EXIT_S: u64 = 120;
 /// How long launchd may take to start the job.
@@ -169,10 +176,11 @@ pub fn run(images: &Path, launcher: &Path, program: &[String], os: &dyn Launchd,
         }
     };
     loop {
-        // the status is looked for before the lock, and the lock before the output's last part: nothing is missed
+        // in this order nothing is missed: the job's mark, which it makes under its lock; the status; the lock; the
+        // output's last part
+        alive |= std::fs::metadata(dir.join("running")).is_ok_and(|m| m.len() > 0);
         let over = dir.join("status").exists();
-        let free = !over && dir.join("running").exists() && try_lock(&dir.join("running"))?.is_some();
-        alive |= !over && !free && dir.join("running").exists();
+        let free = !over && alive && try_lock(&dir.join("running"))?.is_some();
         drain(show);
         if over {
             let s = std::fs::read_to_string(dir.join("status"))?;
@@ -257,47 +265,41 @@ pub fn hung_up(fd: i32) -> bool {
 
 // ------------------------------------------------------------------ the job's side
 
-/// `macos-guest build-job <dir> <program> <args>...`, what launchd runs: the program, its output in the log, its exit
-/// status in `status`. SIGTERM (a bootout) is passed on, and the program's own clean-up waited for.
+/// `macos-guest build-job <dir> <program> <args>...`, what launchd runs: it becomes the program, which gets a bootout's
+/// SIGTERM itself.
 pub fn job_main(rest: &[String]) -> Result<i32> {
     let [dir, program @ ..] = rest else { bail!("build-job is launchd's") };
     if program.is_empty() || unsafe { libc::geteuid() } != 0 {
         bail!("build-job is launchd's");
     }
-    watch_signals();
-    job(&PathBuf::from(dir), program, &signalled)
+    let (_running, mut c) = job(&PathBuf::from(dir), program)?;
+    let e = c.exec();
+    eprintln!("{}: {e}", program[0]);
+    write_status(&PathBuf::from(dir), 127)?;
+    Ok(127)
 }
 
-fn job(dir: &Path, program: &[String], ended: &dyn Fn() -> Option<i32>) -> Result<i32> {
+/// The program as the job's process, and the lock it holds until it ends.
+fn job(dir: &Path, program: &[String]) -> Result<(std::fs::File, Command)> {
     // waited for: the command's look at this lock holds it for a moment
     let running = lock_file(&dir.join("running"))?;
     if unsafe { libc::flock(running.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(std::io::Error::last_os_error()).context("running");
     }
-    let log = std::fs::OpenOptions::new().append(true).open(dir.join("log"))?;
-    let code = match Command::new(&program[0]).args(&program[1..]).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?).spawn() {
-        Err(e) => {
-            let _ = writeln!(&log, "{}: {e}", program[0]);
-            127
-        }
-        Ok(mut child) => {
-            let mut told = false;
-            loop {
-                if let Some(s) = child.try_wait()? {
-                    break s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0));
-                }
-                if !told && ended().is_some() {
-                    told = true;
-                    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-    };
+    (&running).write_all(b"1")?;                                     // it was started, however soon it ends
+    let mut c = Command::new(&program[0]);
+    c.args(&program[1..]).env(STATUS, dir.join("status")).stdin(Stdio::null());
+    let fd = running.as_raw_fd();
+    unsafe {
+        c.pre_exec(move || if libc::fcntl(fd, libc::F_SETFD, 0) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) });
+    }
+    Ok((running, c))
+}
+
+fn write_status(dir: &Path, code: i32) -> Result<()> {
     let tmp = dir.join("status.tmp");
     std::fs::write(&tmp, code.to_string())?;
-    std::fs::rename(tmp, dir.join("status"))?;
-    Ok(code)
+    Ok(std::fs::rename(tmp, dir.join("status"))?)
 }
 
 #[cfg(test)]
@@ -327,9 +329,22 @@ mod tests {
             *self.job.lock().unwrap() = Some(std::thread::spawn(move || {
                 let dir = PathBuf::from(&argv[3]);
                 if dead {
-                    drop(try_lock(&dir.join("running")).unwrap().inspect(|_| std::thread::sleep(Duration::from_millis(400))));
+                    let mut running = try_lock(&dir.join("running")).unwrap().unwrap();
+                    running.write_all(b"1").unwrap();
+                    std::thread::sleep(Duration::from_millis(400));
                 } else {
-                    job(&dir, &argv[4..], &|| term.load(Ordering::SeqCst).then_some(libc::SIGTERM)).unwrap();
+                    let log = std::fs::OpenOptions::new().append(true).open(dir.join("log")).unwrap();
+                    let (running, mut c) = job(&dir, &argv[4..]).unwrap();
+                    let mut child = c.stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap();
+                    drop(running);                                  // the program's alone, as after an exec
+                    let mut told = false;
+                    while child.try_wait().unwrap().is_none() {
+                        if term.load(Ordering::SeqCst) && !told {
+                            told = true;
+                            unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
                 }
                 // as launchd does, loaded until it is booted out
                 while !term.load(Ordering::SeqCst) {
@@ -346,8 +361,10 @@ mod tests {
         }
     }
 
+    /// A program that keeps its side: its exit status, written last.
     fn sh(script: &str) -> Vec<String> {
-        ["/bin/sh", "-c", script, "sh", "a & <b>"].map(String::from).to_vec()
+        let script = format!("trap 'echo $? > \"$OARBANK_BUILD_STATUS.tmp\"; mv \"$OARBANK_BUILD_STATUS.tmp\" \"$OARBANK_BUILD_STATUS\"' EXIT; {script}");
+        ["/bin/sh", "-c", &script, "sh", "a & <b>"].map(String::from).to_vec()
     }
 
     fn go(t: &Path, os: &Fake, script: &str, ended: &dyn Fn(&str) -> Option<i32>) -> (Result<i32>, String) {
@@ -366,7 +383,8 @@ mod tests {
         let (r, out) = go(t.path(), &os, "echo \"$1\"; echo err >&2; exit 7", &|_| None);
         assert_eq!((r.unwrap(), out.as_str()), (7, "a & <b>\nerr\n"));
         assert_eq!(go(t.path(), &os, "true", &|_| None).0.unwrap(), 0);
-        assert_eq!(go(t.path(), &os, "kill -9 $$", &|_| None).0.unwrap(), 137);
+        let killed = go(t.path(), &os, "kill -9 $$", &|_| None).0.unwrap_err().to_string();
+        assert!(killed.contains("killed"), "it could not say how it ended: {killed}");
         // the output comes while it runs: this one waits for its reader
         let flag = t.path().join("flag");
         let (r, _) = go(t.path(), &os, &format!("echo first; until [ -e '{}' ]; do sleep 0.05; done", flag.display()), &|seen| {
@@ -376,6 +394,28 @@ mod tests {
             None
         });
         assert_eq!(r.unwrap(), 0);
+    }
+
+    #[test]
+    fn the_program_takes_the_jobs_process_and_its_lock() {
+        let t = tempfile::tempdir().unwrap();
+        // as launchd starts it, but for the check that it is root: a process that becomes the program
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            let Ok((_running, mut c)) = job(t.path(), &sh("echo $$ > \"$OARBANK_BUILD_STATUS.pid\"; sleep 0.5")) else { unsafe { libc::_exit(99) } };
+            c.exec();
+            unsafe { libc::_exit(98) };
+        }
+        let mine = t.path().join("status.pid");
+        while std::fs::read_to_string(&mine).map_or(true, |s| s.is_empty()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read_to_string(&mine).unwrap().trim(), pid.to_string(), "not a child of the job's process");
+        assert!(try_lock(&t.path().join("running")).unwrap().is_none(), "held by the program");
+        let mut st = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid);
+        assert_eq!((st, std::fs::read_to_string(t.path().join("status")).unwrap().trim()), (0, "0"));
+        assert!(lock_soon(&t.path().join("running")).unwrap().is_some(), "and gone with it");
     }
 
     #[test]

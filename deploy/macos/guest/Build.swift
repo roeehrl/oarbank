@@ -32,7 +32,7 @@ final class Build {
                 source.setEventHandler {
                     b.say("stopped; nothing is left behind")
                     b.discard()
-                    exit(128 + s)
+                    leave(128 + s)
                 }
                 source.resume()
                 return source
@@ -41,14 +41,14 @@ final class Build {
                 do { try b.build() } catch {
                     b.say("failed: \(error)")
                     b.discard()
-                    exit(1)
+                    leave(1)
                 }
-                withExtendedLifetime((sources, awake)) { exit(0) }
+                withExtendedLifetime((sources, awake)) { leave(0) }
             }
             dispatchMain()
         } catch {
             FileHandle.standardError.write(Data("oarbank-macos-guest: \(error)\n".utf8))
-            exit(1)
+            leave(1)
         }
     }
 

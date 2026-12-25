@@ -4,6 +4,15 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## 2.14.2 (2026-12-25)
+
+2.14.1 with one fix; 2.14.0 and 2.14.1 were not published.
+
+- **`sudo oarbank-node macos-guest build` builds images.** In 2.14.0 and 2.14.1 every build ended after a second with
+  "The virtual machine failed to start". macOS gives a virtual machine its identity key only when the program that
+  starts it is a system job's own process, and the build ran as a child of that process. It is now the process itself.
+  A build that dies in its first moments is also reported at once, as killed.
+
 ## 2.14.1 (2026-12-24)
 
 2.14.0 with three fixes found while installing it; 2.14.0 was not published.
