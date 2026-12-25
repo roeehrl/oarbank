@@ -6,35 +6,61 @@
 # authorization rights, the node's service, then (with --purge) its home with the node's keys and caches, then the
 # programs, `oarbank-node`, the status document and the update runner's state (its trust, journal, kept packages and
 # logs). The images of macOS guests an administrator built (docs/design/macos-guests.md) take an hour each to make and
-# hold nothing of the node's: they stay, unless --purge asks for everything. Run with sudo for a system install, and
+# hold nothing of the node's: they stay, unless --purge asks for everything. With --purge the host-session helper's
+# state goes too, unless a pool is still there, and the node's service account. Run with sudo for a system install, and
 # for everything the pkg put outside the account (the app, the jobs, the programs).
 set -eu
+usage() {
+    echo "usage: sudo oarbank-uninstall [--purge] [--dry-run]"
+    echo "  Remove the Oarbank node from this Mac: its service, app and programs."
+    echo "  --purge    also delete the node's keys, certificate, caches and logs, its service account, and the images"
+    echo "             of macOS guests"
+    echo "  --dry-run  print what would be done and change nothing"
+}
+# every argument is read before anything is touched: an unknown one removes nothing
+purge= dry=
+for a in "$@"; do
+    case "$a" in
+        --purge) purge=yes ;;
+        --dry-run) dry=yes ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "oarbank-uninstall: unknown argument $a" >&2; usage >&2; exit 2 ;;
+    esac
+done
+# everything that changes this Mac goes through here (the launcher has a --dry-run of its own)
+run() {
+    if [ -n "$dry" ]; then echo "$*"; else "$@"; fi
+}
 BIN=/Library/Oarbank/bin
+SUPPORT="/Library/Application Support/Oarbank"
+AGENT=dev.codonic.oarbank.agent
 POLICY=dev.codonic.oarbank.agent.policy
 HELPER=dev.codonic.oarbank.agent.helper
 UPDATE=dev.codonic.oarbank.agent.update
 POOLS=dev.codonic.oarbank.agent.pools
+SESSIONS=dev.codonic.oarbank.agent.hostsession
 BUILD=dev.codonic.oarbank.agent.guest-build
+ACCOUNT=_oarbank
 APP="/Applications/Oarbank Node.app"
 root=
 [ "$(/usr/bin/id -u)" = 0 ] && root=yes
 # the app quits on SIGTERM; its own instance only, by its executable's name (every account's as root)
-/usr/bin/pkill -x "Oarbank Node" 2>/dev/null || true
+run /usr/bin/pkill -x "Oarbank Node" 2>/dev/null || true
 if [ -n "$root" ]; then
-    /bin/launchctl bootout "system/$POLICY" 2>/dev/null || true
-    /bin/rm -f "/Library/LaunchDaemons/$POLICY.plist"
-    /bin/launchctl bootout "system/$UPDATE" 2>/dev/null || true
-    /bin/rm -f "/Library/LaunchDaemons/$UPDATE.plist"
-    /bin/launchctl bootout "system/$POOLS" 2>/dev/null || true
-    /bin/rm -f "/Library/LaunchDaemons/$POOLS.plist"
+    run /bin/launchctl bootout "system/$POLICY" 2>/dev/null || true
+    run /bin/rm -f "/Library/LaunchDaemons/$POLICY.plist"
+    run /bin/launchctl bootout "system/$UPDATE" 2>/dev/null || true
+    run /bin/rm -f "/Library/LaunchDaemons/$UPDATE.plist"
+    run /bin/launchctl bootout "system/$POOLS" 2>/dev/null || true
+    run /bin/rm -f "/Library/LaunchDaemons/$POOLS.plist"
     # an image being built: it cleans up as it ends (guest_job.rs)
-    /bin/launchctl bootout "system/$BUILD" 2>/dev/null || true
-    /bin/launchctl bootout "system/$HELPER" 2>/dev/null || true
-    /bin/rm -f "/Library/LaunchDaemons/$HELPER.plist"
-    "$BIN/oarbank-node-helper" remove-rights 2>/dev/null || true
+    run /bin/launchctl bootout "system/$BUILD" 2>/dev/null || true
+    run /bin/launchctl bootout "system/$HELPER" 2>/dev/null || true
+    run /bin/rm -f "/Library/LaunchDaemons/$HELPER.plist"
+    run "$BIN/oarbank-node-helper" remove-rights 2>/dev/null || true
 fi
 scope=personal
-[ -f "/Library/LaunchDaemons/dev.codonic.oarbank.agent.plist" ] && scope=system
+[ -f "/Library/LaunchDaemons/$AGENT.plist" ] && scope=system
 if [ "$scope" = personal ] && [ -n "$root" ]; then
     user=$(/usr/bin/stat -f%Su /dev/console)
     /bin/launchctl asuser "$(/usr/bin/id -u "$user")" /usr/bin/sudo -u "$user" "$BIN/oarbank-launcher" remove "$@"
@@ -42,29 +68,47 @@ else
     "$BIN/oarbank-launcher" remove --scope "$scope" "$@"
 fi
 if [ -n "$root" ]; then
-    /bin/rm -rf "$APP"
+    run /bin/rm -rf "$APP"
     # oarbank-node only while it is ours: a name someone else's tool took stays
-    [ "$(/usr/bin/readlink /usr/local/bin/oarbank-node 2>/dev/null)" = "$BIN/oarbank-launcher" ] && /bin/rm -f /usr/local/bin/oarbank-node
-    /bin/rm -rf "/Library/Application Support/Oarbank/status"
-    /bin/rm -rf "/Library/Application Support/Oarbank/update"
-    /bin/rm -f /var/log/oarbank-policy.log
+    if [ "$(/usr/bin/readlink /usr/local/bin/oarbank-node 2>/dev/null)" = "$BIN/oarbank-launcher" ]; then
+        run /bin/rm -f /usr/local/bin/oarbank-node
+    fi
+    run /bin/rm -rf "$SUPPORT/status"
+    run /bin/rm -rf "$SUPPORT/update"
+    run /bin/rm -f /var/log/oarbank-policy.log
+    if [ -n "$purge" ]; then
+        # a pool's accounts and its helper are still there: what the helper knows of them stays with them
+        if [ -f "/Library/LaunchDaemons/$SESSIONS.plist" ]; then
+            echo "A host-session pool is still on this Mac: its helper and $SUPPORT/host-sessions stay"
+        else
+            run /bin/rm -rf "$SUPPORT/host-sessions"
+        fi
+        # the account the system install made (setup.rs, ensure_account), known by the name it gave it. launchd keeps a
+        # few processes of an account's own running
+        case "$(/usr/bin/dscl . -read "/Users/$ACCOUNT" RealName 2>/dev/null)" in
+            *"Oarbank agent"*)
+                run /usr/bin/pkill -U "$ACCOUNT" 2>/dev/null || true
+                run /usr/bin/dscl . -delete "/Users/$ACCOUNT"
+                # macOS deletes a group of the same name with some accounts, and not with others
+                if /usr/bin/dscl . -read "/Groups/$ACCOUNT" >/dev/null 2>&1; then
+                    run /usr/bin/dscl . -delete "/Groups/$ACCOUNT"
+                fi ;;
+        esac
+    fi
+    # the coordinator's state is here too when this Mac runs one: only an empty directory goes
+    run /bin/rmdir "$SUPPORT" 2>/dev/null || true
     guests=/Library/Oarbank/guests
-    keep=
-    case " $* " in
-        *" --purge "*) case " $* " in *" --dry-run "*) keep=yes ;; esac ;;
-        *) keep=yes ;;
-    esac
     # the images stay unless --purge; the coordinator's programs, when this Mac runs one too, are never the node's
     if [ -d /Library/Oarbank ]; then
-        if [ -n "$keep" ] && [ -d "$guests" ]; then
-            /usr/bin/find /Library/Oarbank -mindepth 1 -maxdepth 1 ! -name guests ! -name Coordinator -exec /bin/rm -rf {} +
+        if [ -z "$purge" ] && [ -d "$guests" ]; then
+            run /usr/bin/find /Library/Oarbank -mindepth 1 -maxdepth 1 ! -name guests ! -name Coordinator -exec /bin/rm -rf {} +
             echo "The images of macOS guests stay in $guests; delete them with: sudo rm -rf $guests"
         else
-            /usr/bin/find /Library/Oarbank -mindepth 1 -maxdepth 1 ! -name Coordinator -exec /bin/rm -rf {} +
+            run /usr/bin/find /Library/Oarbank -mindepth 1 -maxdepth 1 ! -name Coordinator -exec /bin/rm -rf {} +
         fi
-        /bin/rmdir /Library/Oarbank 2>/dev/null || true
+        run /bin/rmdir /Library/Oarbank 2>/dev/null || true
     fi
-    /usr/sbin/pkgutil --forget dev.codonic.oarbank.agent >/dev/null 2>&1 || true
+    run /usr/sbin/pkgutil --forget "$AGENT" 2>/dev/null || true
 else
     echo "Oarbank Node.app, the managed-policy job, the update runner, the helper and the programs in /Library/Oarbank stay; remove them with: sudo $0"
 fi

@@ -533,7 +533,7 @@ home, with its keys in their login Keychain (macOS). Installing the 2.9 package 
 - A node: `sudo oarbank-node leave` forgets its coordinator (the node's key, certificate, caches and logs go, and so
   does root's update trust, so a join to another coordinator pins that fleet's owner keys); retire the node on the
   Fleet page. To remove the programs too: `sudo /Library/Oarbank/bin/oarbank-uninstall --purge` on
-  macOS (also **Oarbank Node.app**), your package manager on Linux (`apt remove` keeps `/var/lib/oarbank`, `apt purge`
+  macOS (also **Oarbank Node.app** and the `_oarbank` account; `--dry-run` prints it all and changes nothing), your package manager on Linux (`apt remove` keeps `/var/lib/oarbank`, `apt purge`
   deletes it), Installed apps on Windows.
 - The coordinator: `sudo bash "/Applications/Oarbank Coordinator.app/Contents/Resources/coordinator/install-oarbankd.sh"
   --uninstall --keep-programs` stops and removes the two daemons. Its state stays in

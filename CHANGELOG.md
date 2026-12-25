@@ -4,6 +4,17 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## Unreleased
+
+- **A workload restarted by hand is restarted once.** The agent did not record which restart it had carried out, so
+  after an owner's restart of a workload every later start of the agent, each node update among them, restarted the
+  workload again.
+- **`oarbank-uninstall` on macOS reads its arguments first.** `--dry-run` removed the app, the jobs and the programs
+  all the same, and any other argument, `--help` too, started the removal. `--dry-run` now prints what would be done and
+  changes nothing, `--help` prints the usage, and an unknown argument is refused.
+- **`oarbank-uninstall --purge` leaves nothing of the node behind.** The host-session helper's state and the `_oarbank`
+  service account stayed. The state is kept while a host-session pool is still on the Mac.
+
 ## 2.14.2 (2026-12-25)
 
 2.14.1 with one fix; 2.14.0 and 2.14.1 were not published.
