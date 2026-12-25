@@ -461,31 +461,110 @@ def test_the_policy_job_lints():
         assert subprocess.run(["plutil", "-lint", str(job)], capture_output=True).returncode == 0, job
 
 
-def test_the_uninstaller_removes_the_app_the_policy_job_and_oarbank_node():
-    assert subprocess.run(["sh", "-n", str(UNINSTALL)]).returncode == 0
+def fake_mac(tmp_path: Path, *, pool: bool = False, account: str = "Oarbank agent", coordinator: bool = False, root: bool = True):
+    """A Mac in a directory for the whole uninstaller: its paths there, and its tools stand-ins that log their calls."""
+    mac = tmp_path / "mac"
+    jobs = [f"dev.codonic.oarbank.agent{x}" for x in ("", ".policy", ".helper", ".update", ".pools")]
+    support, lib = mac / "Library/Application Support/Oarbank", mac / "Library/Oarbank"
+    for f in [*(f"Library/LaunchDaemons/{j}.plist" for j in [*jobs, *(["dev.codonic.oarbank.agent.hostsession"] if pool else [])]),
+              "Applications/Oarbank Node.app/Contents/Info.plist", "var/log/oarbank-policy.log", "Library/Oarbank/share/x",
+              "Library/Oarbank/guests/xcode/disk.img", *(f"Library/Application Support/Oarbank/{d}/x" for d in ("status", "update", "host-sessions")),
+              *(["Library/Oarbank/Coordinator/x", "Library/Application Support/Oarbank/coordinator/x"] if coordinator else [])]:
+        (mac / f).parent.mkdir(parents=True, exist_ok=True)
+        (mac / f).write_text("x")
+    log, tools = tmp_path / "log", tmp_path / "tools"
+    log.write_text("")
+    tools.mkdir()
+
+    def tool(path: Path, body: str = ""):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"#!/bin/sh\necho \"$(basename \"$0\") $*\" >> '{log}'\n{body}\n")
+        path.chmod(0o755)
+
+    tool(lib / "bin/oarbank-launcher")
+    tool(lib / "bin/oarbank-node-helper")
+    (mac / "usr/local/bin").mkdir(parents=True)
+    (mac / "usr/local/bin/oarbank-node").symlink_to(lib / "bin/oarbank-launcher")
     text = UNINSTALL.read_text(encoding="utf-8")
-    assert 'APP="/Applications/Oarbank Node.app"' in text and '/bin/rm -rf "$APP"' in text
-    assert '/usr/bin/pkill -x "Oarbank Node"' in text and text.index("pkill") < text.index('rm -rf "$APP"')
-    assert '/bin/launchctl bootout "system/$POLICY"' in text and '/bin/rm -f "/Library/LaunchDaemons/$POLICY.plist"' in text
-    # the helper goes, and its authorization rights with it, before the programs (remove-rights is the helper's)
-    assert "HELPER=dev.codonic.oarbank.agent.helper" in text
-    assert '/bin/launchctl bootout "system/$HELPER"' in text and '/bin/rm -f "/Library/LaunchDaemons/$HELPER.plist"' in text
-    assert '"$BIN/oarbank-node-helper" remove-rights' in text
-    # the update runner's job goes before the node does (no update starts on the way out), and its state after it
-    assert "UPDATE=dev.codonic.oarbank.agent.update" in text
-    assert '/bin/launchctl bootout "system/$UPDATE"' in text and '/bin/rm -f "/Library/LaunchDaemons/$UPDATE.plist"' in text
-    assert text.index('bootout "system/$UPDATE"') < text.index("oarbank-launcher\" remove")
-    assert '/bin/rm -rf "/Library/Application Support/Oarbank/update"' in text
-    assert "POOLS=dev.codonic.oarbank.agent.pools" in text
-    assert '/bin/launchctl bootout "system/$POOLS"' in text and '/bin/rm -f "/Library/LaunchDaemons/$POOLS.plist"' in text
-    assert text.index('bootout "system/$POOLS"') < text.index("oarbank-launcher\" remove")
-    assert text.index("remove-rights") < text.index("/usr/bin/find /Library/Oarbank")
-    # the policy job goes before the node's removal, so no profile joins it again on the way out
-    assert text.index("bootout") < text.index("oarbank-launcher\" remove")
-    assert '[ "$(/usr/bin/readlink /usr/local/bin/oarbank-node 2>/dev/null)" = "$BIN/oarbank-launcher" ] && /bin/rm -f /usr/local/bin/oarbank-node' in text
-    assert '/bin/rm -rf "/Library/Application Support/Oarbank/status"' in text
-    assert "/usr/bin/find /Library/Oarbank -mindepth 1 -maxdepth 1 ! -name Coordinator -exec /bin/rm -rf {} +" in text
-    assert "pkgutil --forget dev.codonic.oarbank.agent" in text
+    for t, body in {"/bin/launchctl": "", "/usr/bin/pkill": "", "/usr/sbin/pkgutil": "", "/usr/bin/id": f"echo {0 if root else 501}",
+                    "/usr/bin/dscl": f"[ \"$2\" = -read ] || exit 0; [ -n '{account}' ] || exit 56; echo 'RealName: {account}'"}.items():
+        tool(tools / Path(t).name, body)
+        text = text.replace(t + " ", f"{tools / Path(t).name} ")
+    for d in ("/Library/", "/Applications/", "/usr/local/", "/var/log/"):
+        text = re.sub(rf"(?<![\w.]){d}", f"{mac}{d}", text)
+    script = tmp_path / "oarbank-uninstall"
+    script.write_text(text)
+
+    def go(*args: str):
+        r = subprocess.run(["sh", str(script), *args], capture_output=True, text=True)
+        return r, log.read_text()
+
+    return mac, go
+
+
+def files(d: Path) -> set[str]:
+    return {str(p.relative_to(d)) for p in d.rglob("*")}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a macOS shell script")
+def test_the_uninstaller_removes_the_node_and_with_purge_everything_of_it(tmp_path):
+    (tmp_path / "a").mkdir()
+    mac, go = fake_mac(tmp_path / "a")
+    r, log = go()
+    assert r.returncode == 0, r.stderr
+    assert {f for f in files(mac) if not (mac / f).is_dir()} == {
+        "Library/Oarbank/guests/xcode/disk.img", "Library/Application Support/Oarbank/host-sessions/x",
+        "Library/LaunchDaemons/dev.codonic.oarbank.agent.plist"}                   # the last is the launcher's to remove
+    assert "dscl . -delete" not in log and "stay in" in r.stdout
+    # nothing starts on the way out: the jobs go before the node, and the rights while their helper is there
+    order = [log.index(x) for x in ("agent.policy", "agent.update", "agent.pools", "remove-rights", "oarbank-launcher remove --scope system", "pkgutil --forget")]
+    assert order == sorted(order)
+
+    (tmp_path / "b").mkdir()
+    mac, go = fake_mac(tmp_path / "b")
+    r, log = go("--purge")
+    assert r.returncode == 0, r.stderr
+    assert {f for f in files(mac) if not (mac / f).is_dir()} == {"Library/LaunchDaemons/dev.codonic.oarbank.agent.plist"}
+    assert not (mac / "Library/Oarbank").exists() and not (mac / "Library/Application Support/Oarbank").exists()
+    assert "remove --scope system --purge" in log
+    assert log.index("oarbank-launcher remove") < log.index("pkill -U _oarbank") < log.index("dscl . -delete /Users/_oarbank")
+    assert "dscl . -delete /Groups/_oarbank" in log
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a macOS shell script")
+def test_the_uninstaller_leaves_what_is_not_the_nodes(tmp_path):
+    mac, go = fake_mac(tmp_path, pool=True, account="Someone else", coordinator=True)
+    (mac / "usr/local/bin/oarbank-node").unlink()
+    (mac / "usr/local/bin/oarbank-node").write_text("another tool")
+    r, log = go("--purge")
+    assert r.returncode == 0, r.stderr
+    left = files(mac)
+    assert {"Library/Oarbank/Coordinator/x", "Library/Application Support/Oarbank/coordinator/x", "usr/local/bin/oarbank-node",
+            "Library/Application Support/Oarbank/host-sessions/x"} <= left
+    assert "Library/Oarbank/bin" not in left and "A host-session pool is still on this Mac" in r.stdout
+    assert "-delete" not in log and "pkill -U" not in log
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a macOS shell script")
+@pytest.mark.parametrize("args, code", [(["--help"], 0), (["-h"], 0), (["--purge", "--help"], 0), (["--prune"], 2), (["--purge", "x"], 2), ([""], 2)])
+def test_the_uninstaller_reads_its_arguments_before_it_touches_anything(tmp_path, args, code):
+    mac, go = fake_mac(tmp_path)
+    before = files(mac)
+    r, log = go(*args)
+    assert (r.returncode, files(mac), log) == (code, before, "")
+    assert "usage: sudo oarbank-uninstall [--purge] [--dry-run]" in (r.stderr if code else r.stdout)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a macOS shell script")
+@pytest.mark.parametrize("args", [["--dry-run"], ["--purge", "--dry-run"], ["--dry-run", "--purge"]])
+def test_the_uninstallers_dry_run_changes_nothing(tmp_path, args):
+    mac, go = fake_mac(tmp_path)
+    before = files(mac)
+    r, log = go(*args)
+    assert r.returncode == 0 and files(mac) == before, r.stderr
+    # only questions, and the launcher with its own --dry-run
+    assert all(x.startswith(("id ", "dscl . -read ")) or (x.startswith("oarbank-launcher remove") and "--dry-run" in x) for x in log.splitlines()), log
+    assert "Oarbank Node.app" in r.stdout and ("dscl . -delete /Users/_oarbank" in r.stdout) == ("--purge" in args)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -933,32 +1012,13 @@ def test_the_package_has_the_guest_program_on_apple_silicon_only():
     assert "run: scripts/build-macos-guest.sh test" in ci
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="a macOS shell script")
-def test_the_uninstaller_keeps_the_images_of_guests_unless_it_purges(tmp_path):
-    text = UNINSTALL.read_text(encoding="utf-8")
-    start, end = text.index("    guests=/Library/Oarbank/guests\n"), text.index("    /usr/sbin/pkgutil --forget")
-    assert "rm -rf /Library/Oarbank" not in text
-    assert '/bin/launchctl bootout "system/$BUILD"' in text[:start]
-    launcher = REPO / "rust/crates/oarbank-launcher/src"
-    label = re.search(r'LABEL: &str = "(.+)";', (launcher / "guest_job.rs").read_text(encoding="utf-8"))[1]
-    assert f"BUILD={label}\n" in text
+def test_the_uninstaller_knows_the_launchers_names():
+    text, launcher = UNINSTALL.read_text(encoding="utf-8"), REPO / "rust/crates/oarbank-launcher/src"
+    for name, f in (("BUILD", "guest_job.rs"), ("SESSIONS", "host_session/mod.rs")):
+        label = re.search(r'\bLABEL: &str = "(.+)";', (launcher / f).read_text(encoding="utf-8"))[1]
+        assert f"{name}={label}\n" in text
     assert 'GUEST_IMAGES: &str = "/Library/Oarbank/guests";' in (launcher / "host_session/os.rs").read_text(encoding="utf-8")
-    top = tmp_path / "Oarbank"
-
-    def run(*args: str, images: bool = True) -> tuple[list[str], str]:
-        for d in ("bin/runtime", "share", *(["guests/xcode"] if images else [])):
-            (top / d).mkdir(parents=True, exist_ok=True)
-        r = subprocess.run(["sh", "-eu", "-c", text[start:end].replace("/Library/Oarbank", str(top)), "sh", *args], capture_output=True, text=True)
-        assert r.returncode == 0, r.stderr
-        return sorted(p.name for p in top.iterdir()) if top.exists() else [], r.stdout
-
-    kept, said = run()
-    assert kept == ["guests"] and (top / "guests/xcode").is_dir() and "stay in" in said
-    assert run("--purge", "--dry-run")[0] == ["guests"]
-    assert run("--purge") == ([], "")
-    assert run(images=False) == ([], "")
-    (top / "Coordinator/current").mkdir(parents=True)                             # this Mac runs the coordinator too
-    assert run()[0] == ["Coordinator", "guests"] and run("--purge")[0] == ["Coordinator"]
+    assert '"RealName".into(), "Oarbank agent".into()' in (launcher / "setup.rs").read_text(encoding="utf-8")
 
 
 def test_an_upgrade_leaves_the_images_of_guests_alone():

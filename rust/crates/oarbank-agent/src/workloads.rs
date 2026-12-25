@@ -296,6 +296,8 @@ struct Run {
     secret_values: Vec<(String, Value)>,
     /// The egress proxy's port it was started with: the only one its sandbox lets it reach.
     proxy_port: Option<u16>,
+    /// The last restart asked for when it was started: a later agent does not carry that one out again.
+    restart_seq: i64,
 }
 
 #[derive(Debug, Default)]
@@ -578,13 +580,15 @@ impl WorkloadManager {
                             deadline, members, channel: None, channel_lost: Arc::default(), adopted: true,
                             started_wall: rec["started_at"].as_f64().unwrap_or(0.0), applied: Applied::default(),
                             doc: json!({}), record_deadline: deadline, record_members: 0, job_name: name, secret_values: vec![],
-                            proxy_port: rec["proxy_port"].as_u64().and_then(|p| u16::try_from(p).ok()) };
+                            proxy_port: rec["proxy_port"].as_u64().and_then(|p| u16::try_from(p).ok()),
+                            restart_seq: rec["restart_seq"].as_i64().unwrap_or(0) };
             if let (Some(p), Some((m, _))) = (run.proxy_port, key.split_once('/')) {
                 self.earlier_ports.insert(m.to_string(), p);
             }
             let mut w = Wl::new(decl);
             w.phase = Phase::Running;
-            w.want = Want { running: true, seat, fence, deadline, ..Default::default() };
+            w.want = Want { running: true, seat, fence, deadline, restart_seq: run.restart_seq, ..Default::default() };
+            w.restart_seq = run.restart_seq;
             w.started_at = run.started_wall;
             w.events.offset = std::fs::metadata(run.run_dir.join("events.ndjson")).map(|m| m.len()).unwrap_or(0);
             let mut run = run;
@@ -1339,7 +1343,7 @@ fn write_record(layout: &Layout, key: &str, run: &mut Run) {
         "seat": run.seat, "fence": run.fence, "deadline": run.deadline, "boot": boot::id(),
         "private": run.private.display().to_string(), "run_dir": run.run_dir.display().to_string(),
         "listeners": run.channel.is_some(), "job": run.job_name, "started_at": run.started_wall,
-        "agent_pid": std::process::id(), "proxy_port": run.proxy_port,
+        "agent_pid": std::process::id(), "proxy_port": run.proxy_port, "restart_seq": run.restart_seq,
     });
     let p = record_path(layout, key);
     let tmp = p.with_extension("tmp");
@@ -1578,7 +1582,8 @@ fn start_inner(e: &Env, ctx: &Ctx, decl: &Decl, want: &Want, secrets: &Map<Strin
     Ok(Run { n, leader, start_us, child: Some(child), control: Some(control), private, run_dir, seat: want.seat.clone(),
              fence: want.fence, deadline: want.deadline, members: vec![], channel, channel_lost, adopted: false,
              started_wall: crate::doctor::now(), applied: Applied::default(), doc: json!({}), record_deadline: None,
-             record_members: 0, job_name: name, secret_values, proxy_port: pol.proxy_port })
+             record_members: 0, job_name: name, secret_values, proxy_port: pol.proxy_port,
+             restart_seq: want.restart_seq })
 }
 
 /// Whether anything of the run still runs: its leader (as the recorded process), its container, a tracked member.
@@ -2153,6 +2158,51 @@ mod tests {
         std::fs::write(&rec, v.to_string()).unwrap();
         let mut m = fx.manager(None);
         assert_ne!(settle(&mut m).0, again);
+        m.set_wanted(&json!([]), boot::now_s());
+        assert!(until(20.0, || {
+            m.tick();
+            m.running().is_empty()
+        }), "{}", m.report());
+    }
+
+    /// A restart the owner asked for happens once: the agents after the one that did it leave the workload running, and
+    /// the next one asked for happens again.
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_is_not_repeated_by_the_next_agent() {
+        #[cfg(target_os = "linux")]
+        if crate::cgroup::root().is_none() {
+            assert!(!crate::cgroup::required_in_tests(), "no delegated cgroup, and OARBANK_TEST_CGROUPS=required");
+            eprintln!("skipped: no delegated cgroup (workloads are not offered here)");
+            return;
+        }
+        let fx = Fx::new("restart", json!({"name": "w", "exec": ["{bundle}/wl.sh"], "stop_timeout_s": 2}));
+        let ask = |m: &mut WorkloadManager, seq: i64| {
+            m.set_wanted(&json!([{"key": "mod/w", "desired": "running", "restart_seq": seq}]), boot::now_s());
+        };
+        // the leader once it runs and is not `old`
+        let leader = |m: &mut WorkloadManager, old: i64| -> i64 {
+            assert!(until(40.0, || {
+                m.tick();
+                m.report()[0]["pid"].as_i64().is_some_and(|p| p > 0 && p != old)
+            }), "{}", m.report());
+            m.report()[0]["pid"].as_i64().unwrap()
+        };
+        let mut m = fx.manager(None);
+        ask(&mut m, 0);
+        let first = leader(&mut m, 0);
+        ask(&mut m, 1);
+        let second = leader(&mut m, first);
+        drop(m);
+        let mut m = fx.manager(None);
+        ask(&mut m, 1);
+        for _ in 0..20 {
+            m.tick();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(leader(&mut m, 0), second, "restarted again by an agent that only took it over");
+        ask(&mut m, 2);
+        assert_ne!(leader(&mut m, second), second);
         m.set_wanted(&json!([]), boot::now_s());
         assert!(until(20.0, || {
             m.tick();
