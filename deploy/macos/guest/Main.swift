@@ -18,6 +18,15 @@ func programPath() -> String {
     return String(cString: real)
 }
 
+/// The end of a build. Its command is not its parent and cannot see its status (oarbank-launcher's guest_job.rs): it is
+/// written, last of all, where the environment says.
+func leave(_ code: Int32) -> Never {
+    if let path = ProcessInfo.processInfo.environment["OARBANK_BUILD_STATUS"] {
+        try? Data(String(code).utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
+    }
+    exit(code)
+}
+
 @main
 enum Program {
     static func main() {
@@ -54,7 +63,7 @@ enum Program {
             }
         } catch {
             FileHandle.standardError.write(Data("oarbank-macos-guest: \(error)\n".utf8))
-            exit(2)
+            leave(2)
         }
     }
 
