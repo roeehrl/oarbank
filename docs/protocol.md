@@ -250,10 +250,13 @@ their process groups, deletes their workspaces, and does not report them.
   after `send_processes`. `comm` is the kernel's short name (the Windows image name); a null `path` or `argv` could
   not be read (another account's process), and a rule key that needs it counts as holding (a rule's `unreadable`
   counts the processes it matched that way).
-- **Leases.** oarbankd extends `expires_at = now + 60 s` for each listed attempt that is live server-side and
-  shows progress: `cpu_s` or `log_bytes` advanced, the attempt is `staging`, it is `paused` by host protection or its
-  site, it is `checkpointing` (uploading a checkpoint before it releases), or it is `uploading` its results (an upload
-  its site holds may wait out an uplink phase). The agent bounds a pause at 10 minutes (less with the
+- **Leases.** oarbankd extends `expires_at = now + 60 s` for each listed attempt that is live server-side, so a lease
+  runs out only when the node goes silent or no longer has the attempt. Progress (`cpu_s` or `log_bytes` advanced, or
+  the attempt is `staging`, `paused`, `checkpointing` or `uploading`) is recorded, and `oarbank explain` shows how long an
+  attempt has been quiet, but quiet does not end it: work in a container or a macOS guest shows no CPU time to the
+  agent. An attempt that hangs ends at its `hard_deadline`, as a failure of the job. An attempt that is over
+  server-side (revoked, killed, or expired with a job that takes no result any more) and is still listed is put in
+  `revoke` again on every heartbeat until the node stops listing it. The agent bounds a pause at 10 minutes (less with the
   node's protection `[node] max_pause_s`, 10 to 600 s), then releases the attempt: after a checkpoint when the stage
   keeps them (see Checkpoints).
 
