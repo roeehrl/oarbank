@@ -4,7 +4,7 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
-## Unreleased
+## 2.14.3 (2026-12-26)
 
 - **A workload restarted by hand is restarted once.** The agent did not record which restart it had carried out, so
   after an owner's restart of a workload every later start of the agent, each node update among them, restarted the
