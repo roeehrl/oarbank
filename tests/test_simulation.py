@@ -98,7 +98,9 @@ def test_a_thousand_jobs_on_a_mixed_fleet_verify_clean():
     OS per group, with a nondeterministic node; at the end the invariant report (`oarbank verify`) is clean."""
     import dataclasses
     from oarbank.coordinator import invariants
-    f = dataclasses.replace(sim.Faults(), placement=GROUPS_BY_OS, group_by="dataset")
+    # every job must end done: at the usual 5% of failing runs, one job in some runs of a thousand fails all three of its
+    # attempts by chance and is quarantined, as it should be
+    f = dataclasses.replace(sim.Faults(p_exec_fail=0.01), placement=GROUPS_BY_OS, group_by="dataset")
     s = sim.Simulation(7, n_nodes=9, n_configs=24, n_datasets=40, faults=f, max_hours=48)
     r = s.run(keep=True)
     try:
