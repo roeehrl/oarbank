@@ -525,7 +525,11 @@ def heartbeat(db: DB, node: dict, body: dict, peer_ip: str = "") -> dict:
             db.x("DELETE FROM node_samples WHERE node_id=? AND ts<?", (nid, t - 7 * 86400))
         for a in body.get("attempts") or []:
             row = db.one("SELECT * FROM attempts WHERE attempt_id=?", (int(a["attempt_id"]),))
-            if not row or row["state"] != "live" or row["node_id"] != nid:
+            if not row or row["node_id"] != nid:
+                continue
+            if row["state"] != "live":
+                if _still_unwanted(db, row):
+                    _push(db, nid, "revoke", row["attempt_id"])      # said again until the node stops it: a reply can be lost
                 continue
             progressed = (a.get("cpu_s", 0) > (row["cpu_s"] or 0) + 0.01 or
                           a.get("log_bytes", 0) > (row["log_bytes"] or 0) or a.get("phase") in ("staging", "paused", "checkpointing", "uploading")
@@ -535,7 +539,9 @@ def heartbeat(db: DB, node: dict, body: dict, peer_ip: str = "") -> dict:
             db.x("UPDATE attempts SET phase=?, cpu_s=?, log_bytes=?, rss_gb=?, expires_at=?, last_progress_at=?"
                  " WHERE attempt_id=?",
                  (a.get("phase"), a.get("cpu_s", 0), a.get("log_bytes", 0), a.get("rss_gb"),
-                  t + C.LEASE_TTL if progressed else row["expires_at"],
+                  # the node has it, quiet or not: a job in a container or a macOS guest shows no CPU time here, and one
+                  # that hangs is its hard deadline's to end (stopped on the node, a failure of the job)
+                  max(row["expires_at"], t + C.LEASE_TTL),
                   t if progressed else row["last_progress_at"], row["attempt_id"]))
         agentbuilds.observe(db, node, body)
         fleetupdates.observe(db, node, body, heartbeat=True)
@@ -907,6 +913,17 @@ def clear_quarantine(db: DB, node_id: str, actor: str):
 def recertify(db: DB, node_id: str, actor: str):
     db.x("UPDATE nodes SET modules_json='{}', want_doctor=1, doctor_json=NULL WHERE node_id=?", (node_id,))
     db.event("recertify", actor=actor, node_id=node_id, reason="manual (all modules)")
+
+
+def _still_unwanted(db: DB, a: dict) -> bool:
+    """Whether an attempt that is over here, and that its node still runs, must stop there. One that merely expired (the
+    node slept, or its heartbeats were lost) may still deliver, unless nothing would take its result any more."""
+    if a["state"] in ("revoked", "killed"):
+        return True
+    if a["state"] != "expired":
+        return False                            # completed, failed, released: the node ended it itself
+    j = db.one("SELECT state, generation FROM jobs WHERE job_id=?", (a["job_id"],))
+    return not j or j["state"] in ("cancelled", "quarantined", "failed") or j["generation"] != a["generation"]
 
 
 def _push(db: DB, node_id: str, which: str, attempt_id: int):

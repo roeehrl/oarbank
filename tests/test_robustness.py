@@ -3,7 +3,7 @@ and invalidation, soft anti-affinity and stranded disputes. Each test pins a bug
 seeded fault-injecting simulator (oarbank.sim) found; see docs/verification.md."""
 import pytest
 
-from oarbank.coordinator import clock, core, invariants
+from oarbank.coordinator import clock, config as C, core, explain, invariants
 
 from helpers import CAPACITY, release_id, create_study, tick, SCENES, PARAMS, READY, certified_fleet, certify, enrolled_node, fresh, golden_result, make_db, relay_result
 from helpers import set_fleet
@@ -93,6 +93,62 @@ def test_late_result_from_convicted_node_is_rejected(db):
     r = core.complete(db, fresh(db, n1), g["attempt_id"], RIGHT)
     assert not r["canonical"] and r["reason"] == "node_quarantined"
     assert db.one("SELECT state FROM jobs WHERE job_id=?", (g["job_id"],))["state"] == "pending" and ok(db)
+
+
+def beat(db, node, *grants, cpu=5.0, phase="running"):
+    return core.heartbeat(db, fresh(db, node), {"capacity": CAPACITY, "attempts": [
+        {"attempt_id": g["attempt_id"], "phase": phase, "cpu_s": cpu, "log_bytes": 10} for g in grants]})
+
+
+def test_a_hung_job_keeps_its_node_until_its_time_limit_and_then_ends_there(db):
+    """A job that hung expired after 60 quiet seconds and its node was never told: it ran on, held the slot, was granted
+    again without end and explain named nothing. It is its time limit's to end: stopped on the node, a failure."""
+    n1, = certified_fleet(db, ("n1",))
+    study(db, SCENES[:1])
+    g = claim(db, n1, free=1)[0]
+    limit = db.one("SELECT hard_deadline-granted_at s FROM attempts WHERE attempt_id=?", (g["attempt_id"],))["s"]
+    waiting = db.one("SELECT job_id FROM jobs WHERE state='pending' ORDER BY priority DESC, job_id")["job_id"]
+    revoked = []
+    for _ in range(int(limit // 10) + 2):
+        assert db.one("SELECT state FROM attempts WHERE attempt_id=?", (g["attempt_id"],))["state"] == "live"
+        revoked = beat(db, n1, g)["revoke"]
+        assert revoked == []
+        if clock.now() - 1_900_000_000.0 > 600 and not db.get_state("explained"):
+            db.set_state("explained", True)
+            doc = explain.job_doc(db, waiting, now=clock.now())
+            assert f"job {g['job_id']} on n1 (attempt {g['attempt_id']}" in doc.headline.text
+            assert "no CPU time or output for 1" in doc.headline.text and "stopped at its time limit in" in doc.headline.text
+        clock.advance(10)
+        core.reap(db)
+        if db.one("SELECT state FROM attempts WHERE attempt_id=?", (g["attempt_id"],))["state"] != "live":
+            break
+    a = db.one("SELECT state, end_reason FROM attempts WHERE attempt_id=?", (g["attempt_id"],))
+    assert (a["state"], a["end_reason"]) == ("killed", "timeout") and db.get_state("explained")
+    assert db.one("SELECT exec_failures n FROM jobs WHERE job_id=?", (g["job_id"],))["n"] == 1       # its retries end
+    # told on every heartbeat until the node stops listing it: the first reply may be lost
+    assert [beat(db, n1, g)["revoke"] for _ in range(3)] == [[g["attempt_id"]]] * 3
+    assert beat(db, n1)["revoke"] == [] and ok(db)
+
+
+def test_a_silent_nodes_job_expires_and_its_late_run_stops_only_when_nothing_takes_its_result(db):
+    n1, = certified_fleet(db, ("n1",))
+    study(db, SCENES[:1])
+    g = claim(db, n1, free=1)[0]
+    beat(db, n1, g)
+    clock.advance(C.LEASE_TTL + 1)                                               # asleep
+    core.reap(db)
+    assert db.one("SELECT state FROM attempts WHERE attempt_id=?", (g["attempt_id"],))["state"] == "expired"
+    assert beat(db, n1, g)["revoke"] == []                                       # awake again: it may still deliver
+    core.cancel_job(db, g["job_id"], "test")
+    assert [beat(db, n1, g)["revoke"] for _ in range(2)] == [[g["attempt_id"]]] * 2
+
+
+def test_an_attempt_the_node_ended_itself_is_not_revoked(db):
+    n1, = certified_fleet(db, ("n1",))
+    study(db, SCENES[:1])
+    g = claim(db, n1, free=1)[0]
+    assert core.complete(db, fresh(db, n1), g["attempt_id"], RIGHT)["canonical"]
+    assert beat(db, n1, g, phase="uploading")["revoke"] == []                    # a heartbeat that crossed the completion
 
 
 def test_failure_anti_affinity_is_soft(db):

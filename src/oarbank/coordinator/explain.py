@@ -239,9 +239,15 @@ def job_doc(db: DB, job_id: int, bodies: dict | None = None, now: float | None =
     if eligible_nodes:
         ahead = db.one("SELECT COUNT(*) n FROM jobs WHERE state='pending' AND (priority>? OR (priority=? AND job_id<?))",
                        (j["priority"] or 0, j["priority"] or 0, job_id))["n"]
+        running = _running_on(db, eligible_nodes, now)
         summary.insert(0, X.SummaryRow(code="QUEUED_BEHIND", nodes=[n["hostname"] for n in eligible_nodes],
-                                       detail={"best_position": ahead + 1}))
-        head = X.Headline(code="QUEUED_BEHIND", text=RC.REGISTRY["QUEUED_BEHIND"].render(ahead=ahead))
+                                       detail={"best_position": ahead + 1, "running": running}))
+        text = RC.REGISTRY["QUEUED_BEHIND"].render(ahead=ahead)
+        if not ahead:
+            text = "Eligible and next in line: " + ("waiting for room beside " + "; ".join(_running_text(r) for r in running[:3])
+                                                    + (f"; and {len(running) - 3} more" if len(running) > 3 else "")
+                                                    if running else "a node takes it when it next asks for work")
+        head = X.Headline(code="QUEUED_BEHIND", text=text)
     elif not nodes:
         head = X.Headline(code="NO_ELIGIBLE_NODE", text="There are no nodes")
     else:
@@ -253,6 +259,27 @@ def job_doc(db: DB, job_id: int, bodies: dict | None = None, now: float | None =
         clauses=[X.Clause(predicate=p, matched=m, of=o) for p, (m, o) in clause.items()], matrix=matrix,
         next_trigger="Re-evaluated on every claim (agents claim each heartbeat)", system_actions=actions,
         remedies=_remedies([s.code for s in summary], _job_ids(j)), evidence=evidence)
+
+
+QUIET_S = 120.0         # an attempt without CPU time or output for this long is said to be quiet
+
+
+def _running_on(db: DB, nodes: list, now: float) -> list[dict]:
+    """What the nodes that could take a job are running, the quietest first: it may be what the job waits for."""
+    names = {n["node_id"]: n["hostname"] for n in nodes}
+    rows = [{"attempt_id": a["attempt_id"], "job_id": a["job_id"], "node": names[a["node_id"]], "phase": a["phase"],
+             "running_s": max(0, round(now - a["granted_at"])), "quiet_s": max(0, round(now - (a["last_progress_at"] or a["granted_at"]))),
+             "ends_in_s": max(0, round(a["hard_deadline"] - now))}
+            for a in db.q("SELECT attempt_id, job_id, node_id, phase, granted_at, last_progress_at, hard_deadline FROM attempts "
+                          "WHERE state='live'") if a["node_id"] in names]
+    return sorted(rows, key=lambda r: -r["quiet_s"])
+
+
+def _running_text(r: dict) -> str:
+    text = f"job {r['job_id']} on {r['node']} (attempt {r['attempt_id']}, running {r['running_s'] // 60} min"
+    if r["quiet_s"] >= QUIET_S:
+        text += f", no CPU time or output for {r['quiet_s'] // 60} min, stopped at its time limit in {r['ends_in_s'] // 60} min"
+    return text + ")"
 
 
 def node_doc(db: DB, node_id: str, body: dict | None = None, now: float | None = None) -> X.ExplainDocument | None:

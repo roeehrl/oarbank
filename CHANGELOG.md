@@ -4,6 +4,22 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## 2.14.4 (2026-12-26)
+
+One fix, in the coordinator; the node packages change only their version.
+
+- **A job that hangs no longer blocks its node without end.** After 60 seconds without CPU time or output the
+  coordinator gave a job up and queued it again, but did not tell the node, which went on running it: the next job
+  waited behind it, `oarbank explain` did not say why, and the job was granted again without limit. A job now stays the
+  node's while the node reports it, and its own time limit ends it: it is stopped on the node and counts as a failed
+  attempt, so the stage's retry applies. This also ends the early requeue of healthy jobs that were only quiet, such as
+  work in a container or a macOS guest, whose CPU time the node does not see. A node that goes silent still loses its
+  jobs after 60 seconds.
+- **A node is told to stop an attempt until it has.** The order was sent once, so a lost reply left a cancelled or timed
+  out job running.
+- **`oarbank explain` names what a waiting job waits for:** the jobs running on the nodes that could take it, for how
+  long, and how long each has shown no CPU time or output.
+
 ## 2.14.3 (2026-12-26)
 
 - **A workload restarted by hand is restarted once.** The agent did not record which restart it had carried out, so
