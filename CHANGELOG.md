@@ -4,7 +4,9 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
-## Unreleased
+## 2.14.5 (2026-12-27)
+
+One fix, in the coordinator; the node packages change only their version.
 
 - **A job that keeps failing as "transient" is no longer retried without end.** A failure its runner calls transient
   (exit 75) costs the job nothing and was retried at once, however often it came back: a job that timed out after two
