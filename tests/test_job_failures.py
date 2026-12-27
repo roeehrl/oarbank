@@ -102,6 +102,54 @@ def test_transient_failures_are_unchanged(db):
     assert ok(db)
 
 
+def _transient(db, node, jid, ran_s):
+    """One attempt that runs `ran_s` and fails as transient; the job right after it."""
+    g = claim(db, node, jid)[0]
+    clock.advance(ran_s)
+    db.x("UPDATE attempts SET expires_at=? WHERE attempt_id=?", (clock.now() + 60, g["attempt_id"]))   # it kept reporting
+    core.fail(db, fresh(db, node), g["attempt_id"], {"reason": "exit_nonzero", "exit_code": 75, "fault": "transient",
+                                                     "failure": {"reason": "relay/busy", "detail": "the guest never answered"}})
+    return db.one("SELECT * FROM jobs WHERE job_id=?", (jid,))
+
+
+def test_a_transient_failure_that_keeps_coming_back_quarantines_the_job(db):
+    """A CI job whose runner timed out after 111 minutes and called it transient was retried without end, and held its
+    node while other jobs waited."""
+    n1, n2 = certified_fleet(db, ("n1", "n2"))
+    study(db)
+    jid = first_eval(db)
+    for _ in range(core.TRANSIENT_MAX - 1):
+        j = _transient(db, n1, jid, 6660)
+        assert (j["state"], j["exec_failures"], j["failure_json"]) == ("pending", 0, None)
+        clock.advance(700)
+    j = _transient(db, n1, jid, 6660)
+    assert (j["state"], j["exec_failures"]) == ("quarantined", 1)
+    f = detail.job(db, jid)["failure"]
+    assert (f["reason"], f["code"], f["detail"], f["final"]) == ("transient_limit", "relay/busy", "the guest never answered", False)
+    assert "the guest never answered" in explain.job_doc(db, jid).headline.text
+    assert breaker(db, n1) == 0 and not fresh(db, n1)["want_doctor"]
+    assert ok(db)
+    core.retry_job(db, jid, "owner")                    # a retry by hand starts the count again, on the other node first
+    assert _transient(db, n2, jid, 6660)["state"] == "pending"
+    assert ok(db)
+
+
+def test_quick_transient_failures_wait_longer_each_time_and_get_an_hour(db):
+    """A service that is down for some minutes does not cost the job: the waits grow to 10 minutes, and nothing is
+    given up before an hour has passed."""
+    n1, _ = certified_fleet(db, ("n1", "n2"))
+    study(db)
+    jid = first_eval(db)
+    t0, waits = clock.now(), []
+    while (j := _transient(db, n1, jid, 1))["state"] == "pending":
+        waits.append(round(j["not_before"] - clock.now()))
+        assert not claim(db, n1, jid)
+        clock.advance(waits[-1])
+    assert waits[:7] == [15, 30, 60, 120, 240, 480, 600] and set(waits[6:]) == {600}
+    assert j["state"] == "quarantined" and 3600 <= clock.now() - t0 < 3600 + 700
+    assert ok(db)
+
+
 def test_host_faults_are_unchanged(db):
     """fault: host re-doctors the node and sends the job elsewhere without spending its retries."""
     n1, n2 = certified_fleet(db, ("n1", "n2"))

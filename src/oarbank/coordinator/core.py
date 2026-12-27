@@ -36,6 +36,8 @@ AWAIT_MODULE_TTL = 600.0     # lease held for a completion waiting on a module f
 
 NON_FAILURE_RELEASES = {"preempt_memory", "preempt_protection", "user_cancel", "limit_mem", "limit_cpu", "limit_schedule",
                         "transient", "agent_stop", "preempt_site", "preempt_rtc", "host_session_unavailable"}
+TRANSIENT_MAX = 5            # a job's transient failures are free up to here, and for TRANSIENT_S after the first one's start
+TRANSIENT_S = 3600.0
 HOST_FAILURES = {"doctor", "mode_mismatch", "oom", "no_metrics"}   # failures that implicate the host first
 
 
@@ -1409,8 +1411,9 @@ def _end_attempt(db: DB, attempt_id: int, state: str, reason: str, count_failure
                 db.x("UPDATE jobs SET state='pending' WHERE job_id=?", (j["job_id"],))
             elif count_failure:
                 fails = j["exec_failures"] + 1
-                if j["kind"] != "golden" and not _retry_possible(db, {**j, "exec_failures": fails}):
-                    # stages[].retry spent on every node that could run it (golden failures count per node: _golden_failed)
+                if j["kind"] != "golden" and (reason == "transient_limit" or not _retry_possible(db, {**j, "exec_failures": fails})):
+                    # stages[].retry spent on every node that could run it (golden failures count per node: _golden_failed),
+                    # or a transient failure that does not pass
                     db.x("UPDATE jobs SET state='quarantined', exec_failures=? WHERE job_id=?", (fails, j["job_id"]))
                     db.event("job_quarantined", job_id=j["job_id"], campaign_id=j["campaign_id"], reason=reason)
                 else:
@@ -1469,9 +1472,31 @@ def release(db: DB, node: dict, attempt_id: int, reason: str) -> dict:
     return {"ok": True}
 
 
+def _transient(db: DB, node: dict, attempt_id: int, failure: dict) -> bool:
+    """A failure the runner calls transient: the attempt is released and the job retried after a growing wait, unless the
+    job has had TRANSIENT_MAX of them in this generation, the first started over TRANSIENT_S ago: then it does not pass
+    on its own, and fail() ends the attempt `transient_limit`. Whether it was released."""
+    with db.tx():
+        a = db.one("SELECT * FROM attempts WHERE attempt_id=? AND node_id=?", (attempt_id, node["node_id"]))
+        if not a or a["state"] != "live":
+            return True
+        p = db.one("SELECT COUNT(*) n, MIN(granted_at) first FROM attempts WHERE job_id=? AND generation=? AND "
+                   "end_reason='transient'", (a["job_id"], a["generation"]))
+        n = p["n"] + 1
+        if n >= TRANSIENT_MAX and now() - (p["first"] or a["granted_at"]) >= TRANSIENT_S:
+            return False
+        _end_attempt(db, attempt_id, "released", "transient", count_failure=False)
+        db.x("UPDATE jobs SET not_before=? WHERE job_id=? AND generation=? AND state='pending'",
+             (now() + min(600, 15 * 2 ** (n - 1)), a["job_id"], a["generation"]))
+    db.event("released", node_id=node["node_id"], attempt_id=attempt_id, job_id=a["job_id"], reason="transient",
+             failure=failure_summary(failure)[:300], transient_failures=n)
+    return True
+
+
 def fail(db: DB, node: dict, attempt_id: int, body: dict) -> dict:
     """A failed attempt. `fault` and `retryable` come from the runner's failure.json (runner protocol, "Exit codes"):
-    - `transient` (or `retryable: true` with no fault) is no failure at all: the attempt is released, the job retried;
+    - `transient` (or `retryable: true` with no fault) is no failure at all: the attempt is released, the job retried; one
+      that keeps coming back (_transient) quarantines the job, and never trips a node's breaker;
     - `host` implicates this node (re-doctor) and sends the job elsewhere without spending its retries;
     - `job` means the job can never succeed: it never trips this node's breaker and the job ends `failed` at once,
       not retried and not quarantined (unless `retryable: true`, which keeps the stage's retry);
@@ -1480,16 +1505,17 @@ def fail(db: DB, node: dict, attempt_id: int, body: dict) -> dict:
     _record_images(db, node, attempt_id, body)
     fault = body.get("fault") if body.get("fault") in ("job", "host", "transient") else None
     retryable = declared_retryable(body)
-    if fault == "transient" or (retryable is True and fault is None):
-        return release(db, node, attempt_id, "transient")
-    reason = body.get("reason") or "exit_nonzero"
+    transient = fault == "transient" or (retryable is True and fault is None)
+    reason = "transient_limit" if transient else body.get("reason") or "exit_nonzero"
     if fault == "host" and reason not in HOST_FAILURES:
         reason = "doctor"
-    final = retryable is False or (retryable is None and fault == "job" and reason not in AGENT_JOB_FAULTS)
+    final = (retryable is False and not transient) or (retryable is None and fault == "job" and reason not in AGENT_JOB_FAULTS)
     code, detail = declared_failure(body)
     failure = {"reason": reason, "code": code, "detail": detail or (body.get("stderr_tail") or "")[-1000:],
                "fault": fault, "retryable": retryable, "final": final, "attempt_id": attempt_id,
                "node_id": node["node_id"], "at": now()}
+    if transient and _transient(db, node, attempt_id, failure):
+        return {"ok": True}
     tripped = False
     with db.tx():
         a = db.one("SELECT * FROM attempts WHERE attempt_id=? AND node_id=?", (attempt_id, node["node_id"]))
@@ -1498,7 +1524,7 @@ def fail(db: DB, node: dict, attempt_id: int, body: dict) -> dict:
         j = db.one("SELECT module FROM jobs WHERE job_id=?", (a["job_id"],))
         # a job that already failed on another host is the job's fault (e.g. a parameter combination
         # that crashes the tool), not this host's: it must not trip the breaker on healthy nodes
-        job_fault = fault == "job" or (final and fault != "host") or (reason not in HOST_FAILURES and bool(db.one(
+        job_fault = transient or fault == "job" or (final and fault != "host") or (reason not in HOST_FAILURES and bool(db.one(
             "SELECT 1 FROM attempts WHERE job_id=? AND node_id!=? AND state='failed'", (a["job_id"], node["node_id"]))))
         _end_attempt(db, attempt_id, "failed", reason, count_failure=True, failure=failure)
         n = db.one("SELECT breaker_failures b FROM nodes WHERE node_id=?", (node["node_id"],))["b"] + (0 if job_fault else 1)
