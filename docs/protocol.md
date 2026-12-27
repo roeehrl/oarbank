@@ -425,7 +425,9 @@ throttle a running job, but only as the runner declares it tolerates: `cancellab
   `fault`, `retryable` and `failure` come from the runner's `failure.json` (`failure`: its `reason`, its `detail` cut
   to 4 KiB with secret values redacted; an agent without it heads `stderr_tail` with `"<reason>": <detail>`, which
   oarbankd reads instead). `transient`, or `retryable: true` with no fault, is no failure at all (the attempt is
-  released and the job retried); `host` implicates this node; `job` never trips its breaker. `doctor`,
+  released and the job retried after a wait that grows from 15 s to 10 min), until it is the job's fifth or later and the
+  first one's attempt was granted at least an hour ago: then it does not pass on its own, and the job is quarantined
+  (`transient_limit`) with the runner's reason; `host` implicates this node; `job` never trips its breaker. `doctor`,
   `mode_mismatch`, `oom` and `no_metrics` implicate the host first.
 - **A job that can never succeed.** `fault: "job"` (exit 2 with `failure.json`, or `failure.fault`) or
   `retryable: false` ends the job `failed` at once: it is not retried elsewhere and not quarantined, whatever its

@@ -197,6 +197,8 @@ holds the hard limits; the Job Object's idle priority class and EcoQoS on Window
 never succeed: it ends `failed` at once, with its reason and detail kept for its views and its module. Otherwise a
 failure spends one of the job's attempts when its end reason counts against the job; the job is quarantined once no
 node that could run it has attempts left under its stage's `retry.max_attempts` (the variant for that node's platform).
+A transient failure spends nothing, but one that keeps coming back quarantines the job too (`transient_limit`:
+[protocol.md](../protocol.md)).
 
 Every coordinator time a node acts on is relative: a grant carries `issued_at` next to its deadlines and the agent times
 the attempt on its monotonic clock, and move time locks are compared with the coordinator's clock as last seen. A node

@@ -4,6 +4,15 @@ What changed in each Oarbank release, for the people who run a fleet. The module
 [roeehrl/oarbank-sdk](https://github.com/roeehrl/oarbank-sdk/blob/main/CHANGELOG.md); the documentation is at
 [docs.codonic.dev/oarbank](https://docs.codonic.dev/oarbank).
 
+## Unreleased
+
+- **A job that keeps failing as "transient" is no longer retried without end.** A failure its runner calls transient
+  (exit 75) costs the job nothing and was retried at once, however often it came back: a job that timed out after two
+  hours each time held its node for a day while others waited. Each retry now waits longer, from 15 seconds to 10 minutes,
+  and from the fifth such failure, once an hour has passed since the first of those runs started, the job is quarantined
+  with the runner's own reason (`TRANSIENT_LIMIT`). `oarbank job retry` starts the count again. A golden job's count towards
+  its node's three.
+
 ## 2.14.4 (2026-12-26)
 
 One fix, in the coordinator; the node packages change only their version.

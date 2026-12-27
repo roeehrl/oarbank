@@ -302,6 +302,8 @@ CODES: list[ReasonCode] = [
     C("INVALID_SPEC", "attempt_end", "The runner rejected the spec (exit 2)", wire=["bad_input"], node=False, job=True),
     C("MISSING_DEPENDENCY", "attempt_end", "A node dependency is missing (exit 3); re-doctoring", wire=["doctor"], node=True, job=False),
     C("RETRYABLE", "attempt_end", "Transient failure (exit 75); released and retried", wire=["transient"], node=False, job=False),
+    C("TRANSIENT_LIMIT", "attempt_end", "A transient failure that kept coming back; the job is quarantined", wire=["transient_limit"],
+      node=False, job=True),
     C("TIMEOUT", "attempt_end", "Hit the {timeout_s} s limit", wire=["timeout"], node=True, job=True),
     C("LEASE_EXPIRED", "attempt_end", "Lease expired (no heartbeat for {seconds} s)", wire=["lease_expired"], node=True, job=False),
     C("AGENT_RESTARTED", "attempt_end", "The agent restarted without the attempt", wire=["agent_restart"], node=False, job=False),

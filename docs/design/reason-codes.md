@@ -201,6 +201,7 @@ Generated from `oarbank.contracts.reason_codes`. Module codes use `<module-short
 | `INVALID_SPEC` | The runner rejected the spec (exit 2) | P1 | no / yes | – | `bad_input` |
 | `MISSING_DEPENDENCY` | A node dependency is missing (exit 3); re-doctoring | P1 | yes / no | – | `doctor` |
 | `RETRYABLE` | Transient failure (exit 75); released and retried | P1 | no / no | – | `transient` |
+| `TRANSIENT_LIMIT` | A transient failure that kept coming back; the job is quarantined | P1 | no / yes | – | `transient_limit` |
 | `TIMEOUT` | Hit the {timeout_s} s limit | P1 | yes / yes | – | `timeout` |
 | `LEASE_EXPIRED` | Lease expired (no heartbeat for {seconds} s) | P1 | yes / no | – | `lease_expired` |
 | `AGENT_RESTARTED` | The agent restarted without the attempt | P1 | no / no | – | `agent_restart` |
